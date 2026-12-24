@@ -15,6 +15,7 @@ import {
   exportSplits,
   exportVideo,
   generateSplitPlan,
+  rebuildPreview,
   transcribeProject,
   uploadMusic,
   uploadVideo,
@@ -74,6 +75,7 @@ export default function App() {
   const [project, setProject] = useState<ProjectMetadata | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [rebuildingPreview, setRebuildingPreview] = useState(false);
   const [uploadingMusic, setUploadingMusic] = useState(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -261,6 +263,20 @@ export default function App() {
       setErrorBanner(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleRebuildPreview = async () => {
+    if (!project || rebuildingPreview) return;
+    setErrorBanner(null);
+    setRebuildingPreview(true);
+    try {
+      const updated = await rebuildPreview(project.project_id);
+      setProject(updated);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to rebuild browser preview.');
+    } finally {
+      setRebuildingPreview(false);
     }
   };
 
@@ -498,6 +514,7 @@ export default function App() {
           project={project}
           uploading={uploading}
           uploadProgress={uploadProgress}
+          rebuildingPreview={rebuildingPreview}
           currentTime={currentTime}
           isPlaying={isPlaying}
           skipCuts={skipCuts}
@@ -507,6 +524,7 @@ export default function App() {
           adjustments={adjustments}
           audio={audio}
           onUploadFile={handleUploadFile}
+          onRebuildPreview={handleRebuildPreview}
           onTimeUpdate={setCurrentTime}
           onPlayStateChange={setIsPlaying}
           onToggleSkipCuts={() => setSkipCuts((v) => !v)}

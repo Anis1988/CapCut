@@ -76,6 +76,11 @@ export function uploadVideo(
   });
 }
 
+export async function rebuildPreview(projectId: string): Promise<ProjectMetadata> {
+  const res = await fetch(`/api/projects/${projectId}/rebuild-preview`, { method: 'POST' });
+  return handleJson<ProjectMetadata>(res);
+}
+
 export async function uploadMusic(
   projectId: string,
   file: File,

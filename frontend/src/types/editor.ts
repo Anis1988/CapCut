@@ -85,6 +85,10 @@ export interface ProjectMetadata {
   size_bytes: number;
   waveform: number[];
   thumbnails: string[];
+  video_codec?: string;
+  audio_codec?: string;
+  preview_transcoded?: boolean;
+  preview_note?: string | null;
 }
 
 export interface ManualSegment {

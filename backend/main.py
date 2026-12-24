@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+import re
 import shutil
 import uuid
 from pathlib import Path
+from typing import Iterator
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from models import (
@@ -37,7 +40,9 @@ BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="CapCut Studio API", version="1.1.0")
+STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024  # 2 MB bounded chunks prevent Vite proxy stalls on Chrome
+
+app = FastAPI(title="CapCut Studio API", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,6 +69,30 @@ def _load_meta(project_id: str) -> dict:
     return json.loads(meta_path.read_text(encoding="utf-8"))
 
 
+def _file_chunk_iterator(path: Path, start: int, length: int, buf_size: int = 65536) -> Iterator[bytes]:
+    with path.open("rb") as f:
+        f.seek(start)
+        remaining = length
+        while remaining > 0:
+            data = f.read(min(buf_size, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+
+
+def _guess_video_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".mp4":
+        return "video/mp4"
+    if ext == ".webm":
+        return "video/webm"
+    if ext == ".mov":
+        return "video/quicktime"
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "video/mp4"
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok", "ffmpeg": shutil.which("ffmpeg") is not None}
@@ -88,7 +117,7 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         shutil.rmtree(proj_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Invalid video file: {exc}") from exc
 
-    preview_filename = ensure_browser_preview(video_path, proj_dir, info)
+    preview_filename, preview_transcoded, preview_note = ensure_browser_preview(video_path, proj_dir, info)
     waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
     thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
     thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
@@ -98,7 +127,7 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         "filename": file.filename or video_filename,
         "video_filename": video_filename,
         "preview_filename": preview_filename,
-        "video_url": f"/media/{project_id}/{preview_filename}",
+        "video_url": f"/api/projects/{project_id}/stream",
         "duration": info["duration"],
         "width": info["width"],
         "height": info["height"],
@@ -107,7 +136,102 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         "size_bytes": info["size_bytes"],
         "waveform": waveform,
         "thumbnails": thumbnails,
+        "video_codec": info.get("video_codec", ""),
+        "audio_codec": info.get("audio_codec", ""),
+        "preview_transcoded": preview_transcoded,
+        "preview_note": preview_note,
     }
+    (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return ProjectMetadata(**meta)
+
+
+@app.api_route("/api/projects/{project_id}/stream", methods=["GET", "HEAD"])
+def stream_project_video(project_id: str, request: Request) -> Response:
+    """Explicit HTTP 206 byte-range streamer compatible with both Chrome and Safari."""
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    preview_name = meta.get("preview_filename") or meta["video_filename"]
+    file_path = proj_dir / preview_name
+    if not file_path.exists():
+        file_path = proj_dir / meta["video_filename"]
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Video file not found.")
+
+    file_size = file_path.stat().st_size
+    content_type = _guess_video_mime(file_path)
+    range_header = request.headers.get("range")
+
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+    }
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            headers={**base_headers, "Content-Length": str(file_size), "Content-Type": content_type},
+        )
+
+    if not range_header:
+        return FileResponse(path=file_path, media_type=content_type, headers=base_headers)
+
+    match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not match:
+        raise HTTPException(status_code=416, detail="Invalid Range header.")
+
+    start_str, end_str = match.groups()
+    if start_str == "" and end_str == "":
+        raise HTTPException(status_code=416, detail="Empty Range header.")
+
+    if start_str == "":
+        suffix = int(end_str)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+    else:
+        start = int(start_str)
+        if end_str:
+            end = min(int(end_str), file_size - 1)
+        else:
+            # Cap open-ended Chrome Range: bytes=0- requests to 2MB chunks
+            end = min(start + STREAM_CHUNK_MAX_BYTES - 1, file_size - 1)
+
+    if start >= file_size or start > end:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    chunk_len = end - start + 1
+    headers = {
+        **base_headers,
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Content-Length": str(chunk_len),
+    }
+    return StreamingResponse(
+        _file_chunk_iterator(file_path, start, chunk_len),
+        status_code=206,
+        media_type=content_type,
+        headers=headers,
+    )
+
+
+@app.post("/api/projects/{project_id}/rebuild-preview", response_model=ProjectMetadata)
+def rebuild_project_preview(project_id: str) -> ProjectMetadata:
+    """Forces a fresh Chrome-safe H.264/AAC preview.mp4 rebuild for an existing project."""
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    video_path = proj_dir / meta["video_filename"]
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Original source video not found.")
+
+    info = probe_video(video_path)
+    preview_filename, preview_transcoded, preview_note = ensure_browser_preview(
+        video_path, proj_dir, info, force_transcode=True
+    )
+    meta["preview_filename"] = preview_filename
+    meta["preview_transcoded"] = preview_transcoded
+    meta["preview_note"] = preview_note
+    meta["video_url"] = f"/api/projects/{project_id}/stream?v={uuid.uuid4().hex[:6]}"
     (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return ProjectMetadata(**meta)
 

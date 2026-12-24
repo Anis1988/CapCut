@@ -22,7 +22,11 @@ def probe_video(video_path: Path) -> dict[str, Any]:
     data = json.loads(result.stdout)
 
     video_stream = next(
-        (s for s in data.get("streams", []) if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")),
+        (
+            s
+            for s in data.get("streams", [])
+            if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+        ),
         None,
     )
     audio_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
@@ -74,12 +78,30 @@ def probe_video(video_path: Path) -> dict[str, Any]:
         "video_codec": (video_stream.get("codec_name") or "").lower(),
         "video_profile": (video_stream.get("profile") or "").lower(),
         "pix_fmt": (video_stream.get("pix_fmt") or "").lower(),
+        "color_transfer": (video_stream.get("color_transfer") or "").lower(),
         "audio_codec": (audio_stream.get("codec_name") or "").lower() if audio_stream else "",
         "audio_channels": int(audio_stream.get("channels", 0)) if audio_stream else 0,
     }
 
 
-def _run_preview_transcode(video_path: Path, preview_path: Path, include_audio: bool) -> subprocess.CompletedProcess:
+def _build_preview_vf(width: int, height: int) -> str:
+    """Builds a quote-free, comma-safe FFmpeg scale + yuv420p filter chain."""
+    parts: list[str] = []
+    if max(width, height) > 1280:
+        parts.append("scale=1280:1280:force_original_aspect_ratio=decrease")
+    parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    parts.append("format=yuv420p")
+    return ",".join(parts)
+
+
+def _run_preview_transcode(
+    video_path: Path,
+    preview_path: Path,
+    width: int,
+    height: int,
+    include_audio: bool,
+) -> subprocess.CompletedProcess:
+    vf = _build_preview_vf(width, height)
     cmd = [
         "ffmpeg",
         "-y",
@@ -90,14 +112,19 @@ def _run_preview_transcode(video_path: Path, preview_path: Path, include_audio: 
     if include_audio:
         cmd.extend(["-map", "0:a:0?"])
     cmd.extend([
+        "-map_metadata", "-1",
+        "-map_chapters", "-1",
         "-sn",
         "-dn",
+        "-vf", vf,
         "-c:v", "libx264",
-        "-profile:v", "main",
-        "-preset", "ultrafast",
+        "-preset", "veryfast",
         "-crf", "23",
-        "-vf", "scale='trunc(min(1280,iw)/2)*2':-2,format=yuv420p",
         "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
         "-movflags", "+faststart",
         "-max_muxing_queue_size", "1024",
     ])
@@ -105,23 +132,30 @@ def _run_preview_transcode(video_path: Path, preview_path: Path, include_audio: 
         cmd.extend(["-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k"])
     else:
         cmd.append("-an")
-    cmd.append(str(preview_path))
+    cmd.extend(["-f", "mp4", str(preview_path)])
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def ensure_browser_preview(video_path: Path, proj_dir: Path, info: dict[str, Any]) -> str:
+def ensure_browser_preview(
+    video_path: Path,
+    proj_dir: Path,
+    info: dict[str, Any],
+    force_transcode: bool = False,
+) -> tuple[str, bool, str | None]:
     """
-    Returns a browser-playable filename in proj_dir.
-    Always produces a clean H.264/yuv420p + stereo AAC faststart preview.mp4 for
-    .MOV / HEVC / 10-bit HDR / multi-channel audio / MKV files while keeping the
-    full-quality original for final FFmpeg export.
+    Returns (preview_filename, was_transcoded, error_note).
+    Produces a clean H.264/yuv420p BT.709 + stereo AAC faststart MP4 playable in BOTH
+    Chrome (FFmpegDemuxer) and Safari while keeping the original file for final export.
     """
     ext = video_path.suffix.lower()
+    is_hdr = info.get("color_transfer", "") in ("arib-std-b67", "smpte2084")
     is_browser_safe = (
-        ext == ".mp4"
+        not force_transcode
+        and ext == ".mp4"
+        and not is_hdr
         and info.get("video_codec") == "h264"
         and "10" not in info.get("video_profile", "")
-        and info.get("pix_fmt") in ("yuv420p", "yuvj420p")
+        and info.get("pix_fmt") == "yuv420p"
         and (
             not info.get("has_audio")
             or (
@@ -131,33 +165,50 @@ def ensure_browser_preview(video_path: Path, proj_dir: Path, info: dict[str, Any
         )
     )
     if is_browser_safe:
-        return video_path.name
+        return video_path.name, False, None
 
     preview_name = "preview.mp4"
     preview_path = proj_dir / preview_name
+    tmp_path = proj_dir / "preview.tmp.mp4"
+    tmp_path.unlink(missing_ok=True)
 
-    proc = _run_preview_transcode(video_path, preview_path, include_audio=bool(info.get("has_audio")))
+    proc = _run_preview_transcode(
+        video_path,
+        tmp_path,
+        width=info.get("width", 1280),
+        height=info.get("height", 720),
+        include_audio=bool(info.get("has_audio")),
+    )
+    first_err = proc.stderr.strip()
+
     if proc.returncode != 0:
         print(
-            f"[media] Preview transcode with audio failed ({proc.stderr.strip()}); retrying video-only preview.",
+            f"[media] Preview transcode with audio failed ({first_err}); retrying video-only preview.",
             file=sys.stderr,
         )
-        preview_path.unlink(missing_ok=True)
-        proc = _run_preview_transcode(video_path, preview_path, include_audio=False)
+        tmp_path.unlink(missing_ok=True)
+        proc = _run_preview_transcode(
+            video_path,
+            tmp_path,
+            width=info.get("width", 1280),
+            height=info.get("height", 720),
+            include_audio=False,
+        )
 
-    if proc.returncode == 0 and preview_path.exists() and preview_path.stat().st_size > 1000:
+    if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1000:
         try:
-            preview_info = probe_video(preview_path)
+            preview_info = probe_video(tmp_path)
             if preview_info["duration"] > 0.1:
-                return preview_name
+                tmp_path.replace(preview_path)
+                return preview_name, True, None
         except Exception as exc:
-            print(f"[media] Preview probe failed: {exc}", file=sys.stderr)
+            first_err = f"Preview probe failed: {exc}"
+            print(f"[media] {first_err}", file=sys.stderr)
 
-    print(
-        f"[media] Falling back to original file {video_path.name} (stderr: {proc.stderr.strip()})",
-        file=sys.stderr,
-    )
-    return video_path.name
+    err_msg = proc.stderr.strip() or first_err or "Unknown FFmpeg transcode error"
+    tmp_path.unlink(missing_ok=True)
+    print(f"[media] Falling back to original file {video_path.name}: {err_msg}", file=sys.stderr)
+    return video_path.name, False, err_msg
 
 
 def extract_waveform(video_path: Path, num_bars: int = 360) -> list[float]:

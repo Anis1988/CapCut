@@ -55,10 +55,20 @@ def run_smoke_tests() -> None:
         assert len(meta["thumbnails"]) >= 1
         print(f"[PASS] /api/projects/upload (id={pid}, duration={meta['duration']}s, thumbs={len(meta['thumbnails'])})")
 
-        # 3. Media streaming
-        r = client.get(meta["video_url"])
-        assert r.status_code == 200 and len(r.content) > 1000
-        print("[PASS] /media video streaming")
+        # 3. Safari & Chrome HTTP 206 byte-range video streaming
+        r_safari = client.get(meta["video_url"], headers={"Range": "bytes=0-1"})
+        assert r_safari.status_code == 206 and len(r_safari.content) == 2, f"Safari range failed: {r_safari.status_code}"
+        r_chrome = client.get(meta["video_url"], headers={"Range": "bytes=0-"})
+        assert r_chrome.status_code == 206 and r_chrome.headers.get("content-type") == "video/mp4"
+        assert r_chrome.content[4:8] == b"ftyp", "Stream did not start with valid MP4 ftyp box"
+        print("[PASS] /stream HTTP 206 Range streaming (Safari 0-1 & Chrome 0-)")
+
+        # 3b. Forced Chrome-safe preview rebuild
+        r_rebuild = client.post(f"/api/projects/{pid}/rebuild-preview")
+        assert r_rebuild.status_code == 200 and r_rebuild.json()["preview_transcoded"] is True, r_rebuild.text
+        r_rebuilt_stream = client.get(r_rebuild.json()["video_url"], headers={"Range": "bytes=0-"})
+        assert r_rebuilt_stream.status_code == 206 and r_rebuilt_stream.content[4:8] == b"ftyp"
+        print("[PASS] /rebuild-preview Chrome H.264/BT.709/AAC transcode")
 
         # 4. Silence & filler detection
         r = client.post(

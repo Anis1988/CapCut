@@ -28,6 +28,7 @@ interface VideoPreviewProps {
   project: ProjectMetadata | null;
   uploading: boolean;
   uploadProgress: number;
+  rebuildingPreview: boolean;
   currentTime: number;
   isPlaying: boolean;
   skipCuts: boolean;
@@ -37,6 +38,7 @@ interface VideoPreviewProps {
   adjustments: VideoAdjustments;
   audio: AudioSettings;
   onUploadFile: (file: File) => void;
+  onRebuildPreview: () => void;
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
   onToggleSkipCuts: () => void;
@@ -48,6 +50,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   project,
   uploading,
   uploadProgress,
+  rebuildingPreview,
   currentTime,
   isPlaying,
   skipCuts,
@@ -57,6 +60,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   adjustments,
   audio,
   onUploadFile,
+  onRebuildPreview,
   onTimeUpdate,
   onPlayStateChange,
   onToggleSkipCuts,
@@ -66,13 +70,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const blurVideoRef = useRef<HTMLVideoElement>(null);
+  const autoRebuiltForProjectRef = useRef<string | null>(null);
 
   const [dragOver, setDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
-  // Reset media error whenever a new project loads
+  // Reset media error whenever a new video URL loads
   useEffect(() => {
     setVideoError(null);
   }, [project?.video_url]);
@@ -178,8 +183,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       const playPromise = vid.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch((err: DOMException) => {
-          // AbortError happens when play() is interrupted by pause/seek/end-of-playback.
-          // Do not lock the preview player for benign interruptions.
           if (err?.name === 'AbortError') {
             onPlayStateChange(false);
             return;
@@ -194,14 +197,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       blurVideoRef.current?.pause();
       onPlayStateChange(false);
     }
-  };
-
-  const handleRetryPreview = () => {
-    const vid = videoRef.current;
-    setVideoError(null);
-    if (!vid) return;
-    vid.currentTime = 0;
-    vid.load();
   };
 
   const seekBy = (delta: number) => {
@@ -282,7 +277,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               <div className="text-base font-medium text-white">
                 {uploadProgress < 100
                   ? `Uploading video... ${uploadProgress}%`
-                  : 'Preparing preview, waveform & thumbnails...'}
+                  : 'Preparing Chrome & Safari preview, waveform & thumbnails...'}
               </div>
               <div className="w-64 h-2 rounded-full bg-studio-bg overflow-hidden border border-studio-border">
                 <div
@@ -293,7 +288,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               <div className="text-xs text-zinc-400">
                 {uploadProgress < 100
                   ? 'Sending file to local FFmpeg backend'
-                  : 'Converting non-MP4 codecs automatically if needed'}
+                  : 'Normalizing codec & color profile for smooth browser playback'}
               </div>
             </div>
           ) : (
@@ -381,6 +376,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               onPlayStateChange(false);
             }}
             onError={(e) => {
+              // Automatically trigger one Chrome-safe preview rebuild if browser rejects initial stream
+              if (!project.preview_transcoded && autoRebuiltForProjectRef.current !== project.project_id) {
+                autoRebuiltForProjectRef.current = project.project_id;
+                onRebuildPreview();
+                return;
+              }
               const mediaErr = e.currentTarget.error;
               const detail = mediaErr
                 ? `MediaError code ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''}`
@@ -398,7 +399,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           />
 
           {/* Centered Play Indicator when Paused */}
-          {!isPlaying && !videoError && (
+          {!isPlaying && !videoError && !rebuildingPreview && (
             <button
               onClick={togglePlay}
               aria-label="Play video"
@@ -408,18 +409,37 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </button>
           )}
 
+          {/* Auto-Rebuilding Chrome Preview Spinner */}
+          {rebuildingPreview && (
+            <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-2">
+              <Loader2 className="w-8 h-8 text-cyan-400 animate-spin" />
+              <div className="text-sm font-medium text-white">Optimizing Preview for Chrome...</div>
+              <div className="text-xs text-zinc-400 max-w-xs">
+                Transcoding to standard H.264 + stereo AAC
+              </div>
+            </div>
+          )}
+
           {/* Media Decode Error Overlay */}
-          {videoError && (
-            <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-3">
-              <AlertTriangle className="w-8 h-8 text-amber-400" />
+          {videoError && !rebuildingPreview && (
+            <div className="absolute inset-0 z-30 bg-black/85 flex flex-col items-center justify-center p-4 text-center gap-2.5 overflow-y-auto">
+              <AlertTriangle className="w-8 h-8 text-amber-400 shrink-0" />
               <div className="text-sm font-medium text-white">Preview Playback Error</div>
-              <div className="text-xs text-zinc-400 max-w-sm">{videoError}</div>
+              <div className="text-[11px] text-zinc-300 break-words max-w-full px-2">{videoError}</div>
+              <div className="text-[10px] font-mono text-zinc-500 break-all max-w-full px-2">
+                codec: {project.video_codec || '?'} / {project.audio_codec || 'none'} · transcoded:{' '}
+                {String(Boolean(project.preview_transcoded))}
+                {project.preview_note ? ` · ${project.preview_note}` : ''}
+              </div>
               <button
-                onClick={handleRetryPreview}
+                onClick={() => {
+                  setVideoError(null);
+                  onRebuildPreview();
+                }}
                 className="px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                Reload Preview
+                Rebuild Chrome Preview
               </button>
             </div>
           )}

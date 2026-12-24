@@ -83,6 +83,10 @@ class ProjectMetadata(BaseModel):
     size_bytes: int
     waveform: list[float]
     thumbnails: list[str]
+    video_codec: str = ""
+    audio_codec: str = ""
+    preview_transcoded: bool = False
+    preview_note: Optional[str] = None
 
 
 class TranscribeRequest(BaseModel):
