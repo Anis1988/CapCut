@@ -28,11 +28,52 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function uploadVideo(file: File): Promise<ProjectMetadata> {
-  const form = new FormData();
-  form.append('file', file);
-  const res = await fetch('/api/projects/upload', { method: 'POST', body: form });
-  return handleJson<ProjectMetadata>(res);
+export async function checkHealth(): Promise<{ status: string; ffmpeg: boolean }> {
+  const res = await fetch('/api/health');
+  return handleJson(res);
+}
+
+export function uploadVideo(
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<ProjectMetadata> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/projects/upload');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as ProjectMetadata);
+        } catch {
+          reject(new Error('Invalid server response while uploading video.'));
+        }
+      } else {
+        let msg = `Upload failed (${xhr.status})`;
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (data.detail) msg = data.detail;
+        } catch {
+          if (xhr.responseText) msg = xhr.responseText;
+        }
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Could not reach backend server at http://localhost:8000. Make sure ./start.sh is running.'));
+    };
+
+    const form = new FormData();
+    form.append('file', file);
+    xhr.send(form);
+  });
 }
 
 export async function uploadMusic(

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   FastForward,
   Loader2,
   Pause,
@@ -25,6 +26,7 @@ import { formatTime } from '../utils/time';
 interface VideoPreviewProps {
   project: ProjectMetadata | null;
   uploading: boolean;
+  uploadProgress: number;
   currentTime: number;
   isPlaying: boolean;
   skipCuts: boolean;
@@ -44,6 +46,7 @@ interface VideoPreviewProps {
 export const VideoPreview: React.FC<VideoPreviewProps> = ({
   project,
   uploading,
+  uploadProgress,
   currentTime,
   isPlaying,
   skipCuts,
@@ -60,8 +63,60 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   videoRef,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const blurVideoRef = useRef<HTMLVideoElement>(null);
+
   const [dragOver, setDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+
+  // Reset media error whenever a new project loads
+  useEffect(() => {
+    setVideoError(null);
+  }, [project?.video_url]);
+
+  // Measure available preview stage area so the video frame never collapses in flexbox
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      setStageSize({
+        width: Math.max(0, rect.width - 32),
+        height: Math.max(0, rect.height - 32),
+      });
+    };
+
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [project]);
+
+  // Compute exact fitted pixel dimensions for the active aspect ratio
+  const frameDimensions = useMemo(() => {
+    if (!project) return { width: 640, height: 360 };
+    let ratio = project.width / Math.max(1, project.height);
+    if (adjustments.aspect_ratio === '16:9') ratio = 16 / 9;
+    else if (adjustments.aspect_ratio === '9:16') ratio = 9 / 16;
+    else if (adjustments.aspect_ratio === '1:1') ratio = 1;
+    else if (adjustments.aspect_ratio === '4:5') ratio = 4 / 5;
+
+    const availW = stageSize.width > 0 ? stageSize.width : 640;
+    const availH = stageSize.height > 0 ? stageSize.height : 360;
+    const stageRatio = availW / Math.max(1, availH);
+
+    if (stageRatio > ratio) {
+      const height = Math.floor(availH);
+      const width = Math.floor(height * ratio);
+      return { width: Math.max(120, width), height: Math.max(120, height) };
+    }
+    const width = Math.floor(availW);
+    const height = Math.floor(width / ratio);
+    return { width: Math.max(120, width), height: Math.max(120, height) };
+  }, [project, stageSize, adjustments.aspect_ratio]);
 
   // Sync playback rate & volume
   useEffect(() => {
@@ -69,6 +124,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!vid) return;
     vid.playbackRate = Math.max(0.25, Math.min(4.0, adjustments.speed));
     vid.volume = muted ? 0 : Math.min(1, Math.max(0, audio.volume));
+    if (blurVideoRef.current) {
+      blurVideoRef.current.playbackRate = vid.playbackRate;
+    }
   }, [adjustments.speed, audio.volume, muted, videoRef, project]);
 
   // Real-time cut skipping + currentTime updates
@@ -77,15 +135,21 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!vid) return;
     const t = vid.currentTime;
 
+    if (blurVideoRef.current && Math.abs(blurVideoRef.current.currentTime - t) > 0.25) {
+      blurVideoRef.current.currentTime = t;
+    }
+
     if (skipCuts && !vid.paused && cutRanges.length > 0) {
       const hit = cutRanges.find((r) => t >= r.start && t < r.end - 0.03);
       if (hit) {
         if (project && hit.end >= project.duration - 0.05) {
           vid.pause();
+          blurVideoRef.current?.pause();
           onPlayStateChange(false);
           return;
         }
         vid.currentTime = hit.end + 0.01;
+        if (blurVideoRef.current) blurVideoRef.current.currentTime = hit.end + 0.01;
         onTimeUpdate(hit.end + 0.01);
         return;
       }
@@ -95,12 +159,16 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   const togglePlay = () => {
     const vid = videoRef.current;
-    if (!vid) return;
+    if (!vid || videoError) return;
     if (vid.paused) {
-      vid.play().catch(() => {});
+      vid.play().catch((err) => {
+        setVideoError(`Playback blocked or unsupported format: ${err.message}`);
+      });
+      blurVideoRef.current?.play().catch(() => {});
       onPlayStateChange(true);
     } else {
       vid.pause();
+      blurVideoRef.current?.pause();
       onPlayStateChange(false);
     }
   };
@@ -110,6 +178,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!vid || !project) return;
     const next = Math.max(0, Math.min(project.duration, vid.currentTime + delta));
     vid.currentTime = next;
+    if (blurVideoRef.current) blurVideoRef.current.currentTime = next;
     onTimeUpdate(next);
   };
 
@@ -119,7 +188,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   }, [subtitles, subtitleStyle.enabled, currentTime]);
 
   const cssFilter = useMemo(() => {
-    let b = 1 + adjustments.brightness;
+    const b = 1 + adjustments.brightness;
     let c = adjustments.contrast;
     let s = adjustments.saturation;
     let extra = '';
@@ -141,26 +210,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${extra}`;
   }, [adjustments]);
 
-  const frameAspectStyle = useMemo<React.CSSProperties>(() => {
-    if (!project) return {};
-    switch (adjustments.aspect_ratio) {
-      case '9:16':
-        return { aspectRatio: '9 / 16', height: '100%', maxHeight: '100%' };
-      case '16:9':
-        return { aspectRatio: '16 / 9', width: '100%', maxHeight: '100%' };
-      case '1:1':
-        return { aspectRatio: '1 / 1', height: '100%', maxHeight: '100%' };
-      case '4:5':
-        return { aspectRatio: '4 / 5', height: '100%', maxHeight: '100%' };
-      default:
-        return {
-          aspectRatio: `${project.width} / ${project.height}`,
-          maxHeight: '100%',
-          maxWidth: '100%',
-        };
-    }
-  }, [adjustments.aspect_ratio, project]);
-
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
@@ -174,10 +223,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="video/*"
+          accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
+            e.target.value = '';
             if (f) onUploadFile(f);
           }}
         />
@@ -198,8 +248,22 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           {uploading ? (
             <div className="flex flex-col items-center gap-3 py-6">
               <Loader2 className="w-10 h-10 text-cyan-400 animate-spin" />
-              <div className="text-base font-medium text-white">Analyzing video & generating waveform...</div>
-              <div className="text-xs text-zinc-400">Large videos may take a few seconds</div>
+              <div className="text-base font-medium text-white">
+                {uploadProgress < 100
+                  ? `Uploading video... ${uploadProgress}%`
+                  : 'Preparing preview, waveform & thumbnails...'}
+              </div>
+              <div className="w-64 h-2 rounded-full bg-studio-bg overflow-hidden border border-studio-border">
+                <div
+                  style={{ width: `${Math.max(8, uploadProgress)}%` }}
+                  className="h-full bg-cyan-400 transition-all duration-150"
+                />
+              </div>
+              <div className="text-xs text-zinc-400">
+                {uploadProgress < 100
+                  ? 'Sending file to local FFmpeg backend'
+                  : 'Converting non-MP4 codecs automatically if needed'}
+              </div>
             </div>
           ) : (
             <div className="flex flex-col items-center gap-4">
@@ -245,26 +309,46 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-studio-bg">
       {/* Stage Canvas */}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden">
+      <div
+        ref={stageRef}
+        className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden"
+      >
         <div
-          style={frameAspectStyle}
-          className="relative bg-black rounded-xl overflow-hidden shadow-2xl border border-studio-border flex items-center justify-center max-h-full max-w-full"
+          style={{ width: `${frameDimensions.width}px`, height: `${frameDimensions.height}px` }}
+          className="relative bg-black rounded-xl overflow-hidden shadow-2xl border border-studio-border flex items-center justify-center shrink-0"
         >
           {/* Blurred background preview for Blur reframe mode */}
           {adjustments.reframe_mode === 'blur' && adjustments.aspect_ratio !== 'original' && (
             <video
+              ref={blurVideoRef}
               src={project.video_url}
               muted
+              playsInline
+              preload="auto"
               className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-60 pointer-events-none"
             />
           )}
 
           <video
+            key={project.video_url}
             ref={videoRef}
             src={project.video_url}
+            preload="auto"
+            playsInline
             onTimeUpdate={handleTimeUpdate}
-            onPlay={() => onPlayStateChange(true)}
-            onPause={() => onPlayStateChange(false)}
+            onPlay={() => {
+              blurVideoRef.current?.play().catch(() => {});
+              onPlayStateChange(true);
+            }}
+            onPause={() => {
+              blurVideoRef.current?.pause();
+              onPlayStateChange(false);
+            }}
+            onError={() =>
+              setVideoError(
+                'Browser could not decode this video stream. Try refreshing or exporting via FFmpeg.',
+              )
+            }
             onClick={togglePlay}
             style={{ filter: cssFilter }}
             className={`relative z-10 w-full h-full cursor-pointer ${
@@ -273,6 +357,26 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 : 'object-contain'
             }`}
           />
+
+          {/* Centered Play Indicator when Paused */}
+          {!isPlaying && !videoError && (
+            <button
+              onClick={togglePlay}
+              aria-label="Play video"
+              className="absolute z-20 w-14 h-14 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex items-center justify-center backdrop-blur-sm transition shadow-lg"
+            >
+              <Play className="w-6 h-6 fill-current ml-0.5" />
+            </button>
+          )}
+
+          {/* Media Decode Error Overlay */}
+          {videoError && (
+            <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-2">
+              <AlertTriangle className="w-8 h-8 text-amber-400" />
+              <div className="text-sm font-medium text-white">Preview Playback Error</div>
+              <div className="text-xs text-zinc-400 max-w-sm">{videoError}</div>
+            </div>
+          )}
 
           {/* Live Animated Subtitle / Karaoke Overlay */}
           {activeCue && (

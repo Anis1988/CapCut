@@ -22,7 +22,12 @@ from models import (
     TranscribeRequest,
     TranscribeResponse,
 )
-from services.media import extract_waveform, generate_thumbnails, probe_video
+from services.media import (
+    ensure_browser_preview,
+    extract_waveform,
+    generate_thumbnails,
+    probe_video,
+)
 from services.splitter import compute_split_plan, export_split_parts
 from services.subtitle_engine import compute_keep_ranges, generate_srt, generate_vtt, remap_subtitles
 from services.transcriber import detect_filler_words, detect_silences, transcribe_video
@@ -32,7 +37,7 @@ BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="CapCut Studio API", version="1.0.0")
+app = FastAPI(title="CapCut Studio API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -65,7 +70,7 @@ def health() -> dict:
 
 
 @app.post("/api/projects/upload", response_model=ProjectMetadata)
-async def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
+def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
     project_id = uuid.uuid4().hex[:12]
     proj_dir = STORAGE_DIR / project_id
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -83,15 +88,17 @@ async def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         shutil.rmtree(proj_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Invalid video file: {exc}") from exc
 
+    preview_filename = ensure_browser_preview(video_path, proj_dir, info)
     waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
-    thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=14)
+    thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
     thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
 
     meta = {
         "project_id": project_id,
         "filename": file.filename or video_filename,
         "video_filename": video_filename,
-        "video_url": f"/media/{project_id}/{video_filename}",
+        "preview_filename": preview_filename,
+        "video_url": f"/media/{project_id}/{preview_filename}",
         "duration": info["duration"],
         "width": info["width"],
         "height": info["height"],
@@ -106,7 +113,7 @@ async def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
 
 
 @app.post("/api/projects/{project_id}/music")
-async def upload_background_music(project_id: str, file: UploadFile = File(...)) -> dict:
+def upload_background_music(project_id: str, file: UploadFile = File(...)) -> dict:
     proj_dir = _project_dir(project_id)
     ext = Path(file.filename or "music.mp3").suffix.lower() or ".mp3"
     music_filename = f"bgm{ext}"

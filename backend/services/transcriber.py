@@ -79,11 +79,14 @@ def detect_silences(
     padding_seconds: float = 0.08,
     words: Optional[list[WordToken]] = None,
 ) -> list[SilenceGap]:
-    """Detects silent gaps using FFmpeg silencedetect + inter-word dead air."""
+    """Detects silent gaps using FFmpeg silencedetect (audio-only fast path) + inter-word dead air."""
     cmd = [
         "ffmpeg",
         "-v", "info",
         "-i", str(video_path),
+        "-vn",
+        "-sn",
+        "-dn",
         "-af", f"silencedetect=noise={threshold_db}dB:d={min_silence_duration}",
         "-f", "null",
         "-",
@@ -120,7 +123,6 @@ def detect_silences(
     silences: list[SilenceGap] = []
     for idx, (s, e) in enumerate(merged):
         dur = round(e - s, 3)
-        # Keep subtle natural breathing room on each edge unless gap is at very start/end
         pad_left = 0.0 if s <= 0.1 else padding_seconds
         pad_right = 0.0 if e >= duration - 0.1 else padding_seconds
         cut_s = round(min(e, s + pad_left), 3)

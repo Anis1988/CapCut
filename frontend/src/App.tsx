@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  checkHealth,
   detectCuts,
   downloadSubtitles,
   exportSplits,
@@ -72,6 +73,7 @@ export default function App() {
 
   const [project, setProject] = useState<ProjectMetadata | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingMusic, setUploadingMusic] = useState(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -114,6 +116,21 @@ export default function App() {
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<HistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
+
+  // Verify backend & FFmpeg availability on mount
+  useEffect(() => {
+    checkHealth()
+      .then((res) => {
+        if (!res.ffmpeg) {
+          setErrorBanner('FFmpeg was not detected by the backend. Install it with: brew install ffmpeg');
+        }
+      })
+      .catch(() => {
+        setErrorBanner(
+          'Backend API is not responding on http://localhost:8000. Check your ./start.sh terminal output.',
+        );
+      });
+  }, []);
 
   const pushHistory = useCallback(() => {
     setUndoStack((prev) => [
@@ -221,8 +238,9 @@ export default function App() {
   const handleUploadFile = async (file: File) => {
     setErrorBanner(null);
     setUploading(true);
+    setUploadProgress(0);
     try {
-      const meta = await uploadVideo(file);
+      const meta = await uploadVideo(file, (pct) => setUploadProgress(pct));
       setProject(meta);
       setCurrentTime(0);
       setIsPlaying(false);
@@ -479,6 +497,7 @@ export default function App() {
         <VideoPreview
           project={project}
           uploading={uploading}
+          uploadProgress={uploadProgress}
           currentTime={currentTime}
           isPlaying={isPlaying}
           skipCuts={skipCuts}

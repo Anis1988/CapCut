@@ -38,7 +38,6 @@ def _resolve_target_dimensions(
                 w = base_short
                 h = int(round(src_h * (w / src_w)))
 
-    # Ensure even dimensions required by yuv420p / libx264
     w = max(2, w - (w % 2))
     h = max(2, h - (h % 2))
     return w, h
@@ -228,11 +227,15 @@ def render_video(
         else:
             a_label = "abgm"
 
+    # Write filtergraph to script file to avoid OS arg length limits on videos with many cuts
+    filter_script = output_video.with_suffix(".filter.txt")
+    filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
+
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(input_video)]
     if use_music:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
 
-    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", f"[{v_label}]"])
+    cmd.extend(["-filter_complex_script", str(filter_script), "-map", f"[{v_label}]"])
     if a_label:
         cmd.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", "192k"])
     else:
@@ -247,11 +250,13 @@ def render_video(
         str(output_video),
     ])
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if ass_path and ass_path.exists():
-        ass_path.unlink(missing_ok=True)
-
-    if result.returncode != 0:
-        raise RuntimeError(f"FFmpeg render failed: {result.stderr[-800:]}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"FFmpeg render failed: {result.stderr[-800:]}")
+    finally:
+        filter_script.unlink(missing_ok=True)
+        if ass_path and ass_path.exists():
+            ass_path.unlink(missing_ok=True)
 
     return output_video

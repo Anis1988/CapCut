@@ -28,7 +28,6 @@ echo "==> Setting up Python backend (using $PYTHON_BIN / Python $PY_VER)..."
 
 cd "$ROOT_DIR/backend"
 
-# Recreate .venv if it was created with a different Python version
 if [ -d ".venv" ]; then
   VENV_VER="$("$ROOT_DIR/backend/.venv/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "")"
   if [ "$VENV_VER" != "$PY_VER" ]; then
@@ -47,7 +46,6 @@ python -m pip install --upgrade pip >/dev/null 2>&1 || true
 if ! pip install -r requirements.txt; then
   echo ""
   echo "Error: Failed to install Python dependencies with Python $PY_VER."
-  echo "faster-whisper requires prebuilt wheels (Python 3.11–3.13 recommended)."
   echo "Fix on macOS: brew install python@3.12 && rm -rf backend/.venv && ./start.sh"
   exit 1
 fi
@@ -67,9 +65,25 @@ trap cleanup EXIT
 
 echo "==> Starting Backend on http://localhost:8000"
 cd "$ROOT_DIR/backend"
-"$ROOT_DIR/backend/.venv/bin/uvicorn" main:app --host 0.0.0.0 --port 8000 --reload &
+"$ROOT_DIR/backend/.venv/bin/uvicorn" main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude "storage/*" &
 
-echo "==> Starting Frontend on http://localhost:5173"
+# Wait up to 15s for backend health check
+echo "==> Waiting for backend health check..."
+BACKEND_OK=0
+for i in $(seq 1 15); do
+  if curl -sf http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
+    BACKEND_OK=1
+    break
+  fi
+  sleep 1
+done
+
+if [ "$BACKEND_OK" -ne 1 ]; then
+  echo "Error: Backend did not respond on http://127.0.0.1:8000/api/health. Check logs above."
+  exit 1
+fi
+
+echo "==> Backend healthy! Starting Frontend on http://localhost:5173"
 cd "$ROOT_DIR/frontend"
 npm run dev -- --host &
 
