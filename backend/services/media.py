@@ -4,6 +4,7 @@ import json
 import math
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,10 @@ def probe_video(video_path: Path) -> dict[str, Any]:
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(result.stdout)
 
-    video_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+    video_stream = next(
+        (s for s in data.get("streams", []) if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")),
+        None,
+    )
     audio_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     fmt = data.get("format", {})
 
@@ -31,17 +35,27 @@ def probe_video(video_path: Path) -> dict[str, Any]:
     width = int(video_stream.get("width", 1920))
     height = int(video_stream.get("height", 1080))
 
-    # Handle rotation metadata (common on iPhone/Android vertical videos)
+    # Handle rotation metadata (side_data_list in newer FFmpeg, tags.rotate in older FFmpeg)
+    rotated = False
     for sd in video_stream.get("side_data_list", []):
         rotation = sd.get("rotation")
         if rotation is not None:
             try:
-                rot_int = int(round(float(rotation)))
-                if rot_int in (90, -90, 270, -270):
-                    width, height = height, width
+                if abs(int(round(float(rotation)))) in (90, 270):
+                    rotated = True
                     break
             except (ValueError, TypeError):
                 pass
+    if not rotated:
+        tag_rot = (video_stream.get("tags") or {}).get("rotate")
+        if tag_rot is not None:
+            try:
+                if abs(int(round(float(tag_rot)))) in (90, 270):
+                    rotated = True
+            except (ValueError, TypeError):
+                pass
+    if rotated:
+        width, height = height, width
 
     fps_raw = video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or "30/1"
     if "/" in fps_raw:
@@ -58,52 +72,91 @@ def probe_video(video_path: Path) -> dict[str, Any]:
         "has_audio": audio_stream is not None,
         "size_bytes": video_path.stat().st_size,
         "video_codec": (video_stream.get("codec_name") or "").lower(),
+        "video_profile": (video_stream.get("profile") or "").lower(),
         "pix_fmt": (video_stream.get("pix_fmt") or "").lower(),
         "audio_codec": (audio_stream.get("codec_name") or "").lower() if audio_stream else "",
+        "audio_channels": int(audio_stream.get("channels", 0)) if audio_stream else 0,
     }
+
+
+def _run_preview_transcode(video_path: Path, preview_path: Path, include_audio: bool) -> subprocess.CompletedProcess:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v", "error",
+        "-i", str(video_path),
+        "-map", "0:v:0",
+    ]
+    if include_audio:
+        cmd.extend(["-map", "0:a:0?"])
+    cmd.extend([
+        "-sn",
+        "-dn",
+        "-c:v", "libx264",
+        "-profile:v", "main",
+        "-preset", "ultrafast",
+        "-crf", "23",
+        "-vf", "scale='trunc(min(1280,iw)/2)*2':-2,format=yuv420p",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        "-max_muxing_queue_size", "1024",
+    ])
+    if include_audio:
+        cmd.extend(["-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", "128k"])
+    else:
+        cmd.append("-an")
+    cmd.append(str(preview_path))
+    return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def ensure_browser_preview(video_path: Path, proj_dir: Path, info: dict[str, Any]) -> str:
     """
     Returns a browser-playable filename in proj_dir.
-    If the uploaded file is already H.264/yuv420p MP4 (with browser-safe audio),
-    streams it directly. Otherwise generates a fast H.264 preview.mp4 for HTML5 playback
-    (common for iPhone .MOV HEVC/ProRes, 10-bit HDR, .MKV, or .AVI files) while keeping
-    the full-quality original for final FFmpeg export.
+    Always produces a clean H.264/yuv420p + stereo AAC faststart preview.mp4 for
+    .MOV / HEVC / 10-bit HDR / multi-channel audio / MKV files while keeping the
+    full-quality original for final FFmpeg export.
     """
     ext = video_path.suffix.lower()
     is_browser_safe = (
         ext == ".mp4"
         and info.get("video_codec") == "h264"
+        and "10" not in info.get("video_profile", "")
         and info.get("pix_fmt") in ("yuv420p", "yuvj420p")
-        and (not info.get("has_audio") or info.get("audio_codec") in ("aac", "mp3", "opus"))
+        and (
+            not info.get("has_audio")
+            or (
+                info.get("audio_codec") in ("aac", "mp3")
+                and 0 < info.get("audio_channels", 2) <= 2
+            )
+        )
     )
     if is_browser_safe:
         return video_path.name
 
     preview_name = "preview.mp4"
     preview_path = proj_dir / preview_name
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v", "error",
-        "-i", str(video_path),
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "24",
-        "-pix_fmt", "yuv420p",
-        "-vf", "scale='min(1280,iw)':-2",
-        "-movflags", "+faststart",
-    ]
-    if info.get("has_audio"):
-        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
-    else:
-        cmd.append("-an")
-    cmd.append(str(preview_path))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode == 0 and preview_path.exists() and preview_path.stat().st_size > 0:
-        return preview_name
+    proc = _run_preview_transcode(video_path, preview_path, include_audio=bool(info.get("has_audio")))
+    if proc.returncode != 0:
+        print(
+            f"[media] Preview transcode with audio failed ({proc.stderr.strip()}); retrying video-only preview.",
+            file=sys.stderr,
+        )
+        preview_path.unlink(missing_ok=True)
+        proc = _run_preview_transcode(video_path, preview_path, include_audio=False)
+
+    if proc.returncode == 0 and preview_path.exists() and preview_path.stat().st_size > 1000:
+        try:
+            preview_info = probe_video(preview_path)
+            if preview_info["duration"] > 0.1:
+                return preview_name
+        except Exception as exc:
+            print(f"[media] Preview probe failed: {exc}", file=sys.stderr)
+
+    print(
+        f"[media] Falling back to original file {video_path.name} (stderr: {proc.stderr.strip()})",
+        file=sys.stderr,
+    )
     return video_path.name
 
 

@@ -5,6 +5,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   Rewind,
   Scissors,
   Sparkles,
@@ -159,18 +160,48 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   const togglePlay = () => {
     const vid = videoRef.current;
-    if (!vid || videoError) return;
-    if (vid.paused) {
-      vid.play().catch((err) => {
-        setVideoError(`Playback blocked or unsupported format: ${err.message}`);
-      });
+    if (!vid) return;
+
+    if (videoError) {
+      setVideoError(null);
+      vid.load();
+    }
+
+    if (vid.paused || vid.ended) {
+      const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : project?.duration || 0;
+      if (vid.ended || (mediaDur > 0 && vid.currentTime >= mediaDur - 0.1)) {
+        vid.currentTime = 0;
+        if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
+        onTimeUpdate(0);
+      }
+
+      const playPromise = vid.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err: DOMException) => {
+          // AbortError happens when play() is interrupted by pause/seek/end-of-playback.
+          // Do not lock the preview player for benign interruptions.
+          if (err?.name === 'AbortError') {
+            onPlayStateChange(false);
+            return;
+          }
+          setVideoError(`Playback blocked or unsupported format: ${err?.message || String(err)}`);
+          onPlayStateChange(false);
+        });
+      }
       blurVideoRef.current?.play().catch(() => {});
-      onPlayStateChange(true);
     } else {
       vid.pause();
       blurVideoRef.current?.pause();
       onPlayStateChange(false);
     }
+  };
+
+  const handleRetryPreview = () => {
+    const vid = videoRef.current;
+    setVideoError(null);
+    if (!vid) return;
+    vid.currentTime = 0;
+    vid.load();
   };
 
   const seekBy = (delta: number) => {
@@ -337,6 +368,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             playsInline
             onTimeUpdate={handleTimeUpdate}
             onPlay={() => {
+              setVideoError(null);
               blurVideoRef.current?.play().catch(() => {});
               onPlayStateChange(true);
             }}
@@ -344,11 +376,18 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               blurVideoRef.current?.pause();
               onPlayStateChange(false);
             }}
-            onError={() =>
-              setVideoError(
-                'Browser could not decode this video stream. Try refreshing or exporting via FFmpeg.',
-              )
-            }
+            onEnded={() => {
+              blurVideoRef.current?.pause();
+              onPlayStateChange(false);
+            }}
+            onError={(e) => {
+              const mediaErr = e.currentTarget.error;
+              const detail = mediaErr
+                ? `MediaError code ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''}`
+                : 'Browser could not decode this video stream.';
+              setVideoError(detail);
+              onPlayStateChange(false);
+            }}
             onClick={togglePlay}
             style={{ filter: cssFilter }}
             className={`relative z-10 w-full h-full cursor-pointer ${
@@ -371,10 +410,17 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
           {/* Media Decode Error Overlay */}
           {videoError && (
-            <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-2">
+            <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-3">
               <AlertTriangle className="w-8 h-8 text-amber-400" />
               <div className="text-sm font-medium text-white">Preview Playback Error</div>
               <div className="text-xs text-zinc-400 max-w-sm">{videoError}</div>
+              <button
+                onClick={handleRetryPreview}
+                className="px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Reload Preview
+              </button>
             </div>
           )}
 
