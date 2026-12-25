@@ -43,10 +43,14 @@ import {
   startExportJobWithMotion,
   StylePreset,
   StylePresetCategory,
+  transcribeVoiceover,
+  uploadVoiceover,
+  VoiceoverTrack,
   ZoomCue,
 } from './api/studioExtras';
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
+import { BeforeAfterModal } from './components/BeforeAfterModal';
 import { ExportModal } from './components/ExportModal';
 import { FxTab } from './components/FxTab';
 import { GuideModal } from './components/GuideModal';
@@ -134,6 +138,7 @@ export default function App() {
   const cancelSplitsRef = useRef<(() => Promise<void>) | null>(null);
   const skipNextAutoSaveRef = useRef(false);
   const preMaxQualityRef = useRef<MaxQualitySnapshot | null>(null);
+  const voMutedVideoRef = useRef(false);
 
   const words = useEditorStore((s) => s.words);
   const silences = useEditorStore((s) => s.silences);
@@ -173,6 +178,7 @@ export default function App() {
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
   const [showStitchModal, setShowStitchModal] = useState(false);
   const [pendingStitchFiles, setPendingStitchFiles] = useState<File[]>([]);
+  const [showBeforeAfterModal, setShowBeforeAfterModal] = useState(false);
   const [showStylesModal, setShowStylesModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [customStylePresets, setCustomStylePresets] = useState<StylePreset[]>([]);
@@ -201,6 +207,8 @@ export default function App() {
   const [zoomCues, setZoomCues] = useState<ZoomCue[]>([]);
   const [zoomPickMode, setZoomPickMode] = useState(false);
   const [repickingZoomId, setRepickingZoomId] = useState<string | null>(null);
+  const [voiceoverTracks, setVoiceoverTracks] = useState<VoiceoverTrack[]>([]);
+  const [transcribingVoId, setTranscribingVoId] = useState<string | null>(null);
 
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
@@ -312,6 +320,7 @@ export default function App() {
         videoFx,
         speedRamps,
         zoomCues,
+        voiceoverTracks,
         loopPlayback,
         loopRange,
         detectedLanguage,
@@ -351,6 +360,7 @@ export default function App() {
     videoFx,
     speedRamps,
     zoomCues,
+    voiceoverTracks,
     loopPlayback,
     loopRange,
     detectedLanguage,
@@ -684,6 +694,67 @@ export default function App() {
     [project, repickingZoomId, selectedRange, currentTime, zoomCues.length, flashToast],
   );
 
+  const handleSaveVoiceover = useCallback(
+    async (blob: Blob, startTime: number) => {
+      if (!project) return;
+      const label = `Voiceover ${voiceoverTracks.length + 1}`;
+      const track = await uploadVoiceover(project.project_id, blob, startTime, label);
+      setVoiceoverTracks((prev) => [...prev, track]);
+      flashToast(`Saved ${track.label} (${track.duration.toFixed(1)}s)`);
+    },
+    [project, voiceoverTracks.length, flashToast],
+  );
+
+  const handleTranscribeVoiceover = useCallback(
+    async (track: VoiceoverTrack) => {
+      if (!project || transcribingVoId) return;
+      setErrorBanner(null);
+      setTranscribingVoId(track.id);
+      try {
+        const res = await transcribeVoiceover(project.project_id, {
+          filename: track.filename,
+          start_time: track.start_time,
+          language: detectedLanguage,
+          model_size: modelSize,
+          engine: asrEngine,
+          max_words_per_cue: subtitleStyle.max_words_per_line,
+        });
+        if (res.subtitles.length > 0) {
+          setSubtitles((prev) => [...prev, ...res.subtitles].sort((a, b) => a.start - b.start));
+          setSubtitleStyle((prev) => ({ ...prev, enabled: true }));
+          flashToast(`Added ${res.subtitles.length} captions from ${track.label}`);
+        } else {
+          flashToast('No speech detected in voiceover.');
+        }
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Voiceover transcription failed.');
+      } finally {
+        setTranscribingVoId(null);
+      }
+    },
+    [project, transcribingVoId, detectedLanguage, modelSize, asrEngine, subtitleStyle.max_words_per_line, setSubtitles, flashToast],
+  );
+
+  const handleStartVoiceoverPlayback = useCallback((muteVideoSpeakers: boolean) => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (muteVideoSpeakers) {
+      voMutedVideoRef.current = !vid.muted;
+      vid.muted = true;
+    }
+    vid.play().catch(() => {});
+  }, []);
+
+  const handleStopVoiceoverPlayback = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.pause();
+    if (voMutedVideoRef.current) {
+      vid.muted = false;
+      voMutedVideoRef.current = false;
+    }
+  }, []);
+
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
     if (vid) vid.currentTime = time;
@@ -882,6 +953,10 @@ export default function App() {
           setShowStylesModal(false);
           return;
         }
+        if (showBeforeAfterModal) {
+          setShowBeforeAfterModal(false);
+          return;
+        }
       }
 
       if (!project) return;
@@ -949,6 +1024,7 @@ export default function App() {
     zoomPickMode,
     showGuideModal,
     showStylesModal,
+    showBeforeAfterModal,
     handleSeek,
     handleSplitAtPlayhead,
     handleDeleteRange,
@@ -977,6 +1053,7 @@ export default function App() {
     setRepickingZoomId(null);
     setSpeedRamps([]);
     setZoomCues([]);
+    setVoiceoverTracks([]);
     setExportedSplitsResult(null);
     setExportResult(null);
     setDetectedLanguage(null);
@@ -1055,6 +1132,7 @@ export default function App() {
         }
         if (Array.isArray(s.speedRamps)) setSpeedRamps(s.speedRamps as SpeedRampSegment[]);
         if (Array.isArray(s.zoomCues)) setZoomCues(s.zoomCues as ZoomCue[]);
+        if (Array.isArray(s.voiceoverTracks)) setVoiceoverTracks(s.voiceoverTracks as VoiceoverTrack[]);
         if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
         if (s.loopRange && typeof s.loopRange === 'object') {
           const lr = s.loopRange as TimeRange;
@@ -1356,6 +1434,7 @@ export default function App() {
         video_fx: videoFx,
         speed_ramps: speedRamps,
         zoom_cues: zoomCues,
+        voiceover_tracks: voiceoverTracks,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
@@ -1508,6 +1587,7 @@ export default function App() {
           setPendingStitchFiles([]);
           setShowStitchModal(true);
         }}
+        onOpenBeforeAfter={() => setShowBeforeAfterModal(true)}
         onOpenStyles={() => {
           refreshStylePresets();
           setShowStylesModal(true);
@@ -1848,12 +1928,25 @@ export default function App() {
             {activeTab === 'audio' && (
               <AudioTab
                 hasProject={Boolean(project)}
+                currentTime={currentTime}
                 noisereduceAvailable={Boolean(health?.noisereduce)}
                 deepfilterAvailable={Boolean(health?.deepfilternet)}
                 audio={audio}
                 uploadingMusic={uploadingMusic}
+                voiceoverTracks={voiceoverTracks}
+                transcribingVoId={transcribingVoId}
                 onChange={(patch) => setAudio((prev) => ({ ...prev, ...patch }))}
                 onUploadMusic={handleUploadMusic}
+                onSaveVoiceover={handleSaveVoiceover}
+                onUpdateVoiceover={(id, patch) =>
+                  setVoiceoverTracks((prev) => prev.map((v) => (v.id === id ? { ...v, ...patch } : v)))
+                }
+                onDeleteVoiceover={(id) =>
+                  setVoiceoverTracks((prev) => prev.filter((v) => v.id !== id))
+                }
+                onTranscribeVoiceover={handleTranscribeVoiceover}
+                onStartVoiceoverPlayback={handleStartVoiceoverPlayback}
+                onStopVoiceoverPlayback={handleStopVoiceoverPlayback}
               />
             )}
           </div>
@@ -1922,6 +2015,13 @@ export default function App() {
           refreshProjects();
           flashToast(`Stitched & opened: ${meta.filename}`);
         }}
+      />
+
+      <BeforeAfterModal
+        open={showBeforeAfterModal}
+        project={project}
+        currentTime={currentTime}
+        onClose={() => setShowBeforeAfterModal(false)}
       />
 
       <StylePresetsModal

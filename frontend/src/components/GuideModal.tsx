@@ -8,6 +8,7 @@ import {
   Gauge,
   Keyboard,
   Layers,
+  Mic,
   Music,
   Palette,
   Repeat,
@@ -15,6 +16,7 @@ import {
   Search,
   Sliders,
   Sparkles,
+  SplitSquareHorizontal,
   Subtitles,
   Wand2,
   X,
@@ -50,6 +52,26 @@ const GUIDE_ITEMS: GuideItem[] = [
     icon: <Layers className="w-4 h-4 text-cyan-400" />,
   },
   {
+    id: 'before-after',
+    category: 'fx',
+    title: 'Before & After Wipe / Split Reveal',
+    where: 'Top Bar → Before/After',
+    summary:
+      'Capture a bare-face Before frame and a finished-glam After frame right from your video (or upload 2 photos) to create an animated slider wipe, back-and-forth sweep, or side-by-side reveal clip.',
+    tip: 'Saves straight to Movies → CapCut Studio so you can post it alone or stitch it as your intro hook.',
+    icon: <SplitSquareHorizontal className="w-4 h-4 text-fuchsia-400" />,
+  },
+  {
+    id: 'voiceover',
+    category: 'audio',
+    title: 'Built-In Voiceover Recorder',
+    where: 'Right Panel → Audio → Voiceover Recorder',
+    summary:
+      'Record narration with your Mac microphone right while watching your video play. Automatically polishes your voice, lowers background music when you talk, and can generate Auto-Captions from your recording in one click.',
+    tip: 'Keep "Mute speakers (no echo)" checked so the video sound doesn’t leak into your microphone.',
+    icon: <Mic className="w-4 h-4 text-rose-400" />,
+  },
+  {
     id: 'styles',
     category: 'start',
     title: 'My Styles (One-Click Looks)',
@@ -75,7 +97,7 @@ const GUIDE_ITEMS: GuideItem[] = [
     title: 'Auto-Save & Recent Projects',
     where: 'Top Bar → Projects',
     summary:
-      'Every cut, caption, speed ramp, zoom cue, and setting saves automatically as you work. Open Projects anytime to jump back into an older video or clear old exported files to save Mac space.',
+      'Every cut, caption, voiceover, speed ramp, zoom cue, and setting saves automatically as you work. Open Projects anytime to jump back into an older video or clear old exported files to save Mac space.',
     icon: <FolderOpen className="w-4 h-4 text-cyan-400" />,
   },
   {
@@ -205,8 +227,8 @@ const CATEGORIES: Array<{ id: GuideCategory; label: string }> = [
   { id: 'all', label: 'All Features' },
   { id: 'start', label: 'Getting Started' },
   { id: 'cut', label: 'Editing, Speed & Cuts' },
-  { id: 'fx', label: 'Zoom, Makeup & FX' },
-  { id: 'audio', label: 'Captions & Audio' },
+  { id: 'fx', label: 'Before/After, Zoom & FX' },
+  { id: 'audio', label: 'Voiceover, Captions & Audio' },
   { id: 'export', label: 'Export & Mac Apps' },
 ];
 
@@ -278,9 +300,9 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                 </p>
               </div>
               <div className="p-2.5 rounded-lg bg-studio-bg/85 border border-studio-border">
-                <div className="text-amber-300 font-semibold mb-0.5">2. Clean, Speed &amp; Zoom</div>
+                <div className="text-amber-300 font-semibold mb-0.5">2. Clean, Narrate &amp; Zoom</div>
                 <p className="text-zinc-300 leading-relaxed">
-                  Cut pauses in <strong>Cut</strong>, speed up blending/notes or add eye/lip close-ups in <strong>Adjust</strong>.
+                  Cut pauses in <strong>Cut</strong>, record voiceover in <strong>Audio</strong>, or add timelapse &amp; eye/lip zoom in <strong>Adjust</strong>.
                 </p>
               </div>
               <div className="p-2.5 rounded-lg bg-studio-bg/85 border border-studio-border">
@@ -299,7 +321,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search features (e.g. stitch, timelapse, zoom, makeup, captions, loop, Finder)..."
+                placeholder="Search features (e.g. voiceover, before, stitch, timelapse, zoom, makeup, captions)..."
                 className="w-full bg-studio-bg border border-studio-border rounded-lg pl-8 pr-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500"
               />
             </div>
@@ -348,7 +370,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
 
           {filtered.length === 0 && (
             <div className="py-8 text-center text-xs text-zinc-500">
-              No features matched “{query}”. Try another word like “stitch”, “timelapse”, “zoom”, or “captions”.
+              No features matched “{query}”. Try another word like “voiceover”, “before”, “stitch”, or “zoom”.
             </div>
           )}
 

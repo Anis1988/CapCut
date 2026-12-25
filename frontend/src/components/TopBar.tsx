@@ -12,6 +12,7 @@ import {
   Redo2,
   Scissors,
   Shield,
+  SplitSquareHorizontal,
   Undo2,
   Upload,
   Zap,
@@ -34,6 +35,7 @@ interface TopBarProps {
   onApplyMaxQuality: () => void;
   onOpenProjects: () => void;
   onOpenStitch: () => void;
+  onOpenBeforeAfter: () => void;
   onOpenStyles: () => void;
   onOpenGuide: () => void;
   onUndo: () => void;
@@ -65,6 +67,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onApplyMaxQuality,
   onOpenProjects,
   onOpenStitch,
+  onOpenBeforeAfter,
   onOpenStyles,
   onOpenGuide,
   onUndo,
@@ -75,10 +78,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   const savedSeconds = project ? Math.max(0, project.duration - effectiveDuration) : 0;
 
   return (
-    <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3.5 flex items-center justify-between gap-3 select-none">
-      {/* Left: Brand, Projects, Stitch, Styles, Guide & Project Info */}
+    <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3 flex items-center justify-between gap-2 select-none">
+      {/* Left: Brand, Projects, Stitch, Before/After, Styles, Guide */}
       <div className="flex items-center gap-1.5 min-w-0">
-        <div className="flex items-center gap-2 shrink-0 mr-1">
+        <div className="flex items-center gap-2 shrink-0 mr-0.5">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
             <Scissors className="w-4 h-4 stroke-[2.5]" />
           </div>
@@ -104,16 +107,16 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           onClick={onOpenProjects}
-          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="Open recent auto-saved projects"
         >
           <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
-          <span className="hidden md:inline">Projects</span>
+          <span className="hidden xl:inline">Projects</span>
         </button>
 
         <button
           onClick={onOpenStitch}
-          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-cyan-200 border border-cyan-500/35 transition shrink-0"
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-cyan-200 border border-cyan-500/35 transition shrink-0"
           title="Combine multiple iPhone clips into one timeline with transitions"
         >
           <Layers className="w-3.5 h-3.5 text-cyan-400" />
@@ -121,21 +124,30 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         <button
+          onClick={onOpenBeforeAfter}
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-fuchsia-200 border border-fuchsia-500/35 transition shrink-0"
+          title="Create a Before & After animated slider wipe or side-by-side reveal"
+        >
+          <SplitSquareHorizontal className="w-3.5 h-3.5 text-fuchsia-400" />
+          <span className="hidden md:inline">Before/After</span>
+        </button>
+
+        <button
           onClick={onOpenStyles}
-          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-fuchsia-200 border border-fuchsia-500/35 transition shrink-0"
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="One-click Makeup & Nursing styles or save your own preset"
         >
           <Palette className="w-3.5 h-3.5 text-fuchsia-400" />
-          <span className="hidden md:inline">Styles</span>
+          <span className="hidden lg:inline">Styles</span>
         </button>
 
         <button
           onClick={onOpenGuide}
-          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="Open the simple plain-English feature guide"
         >
           <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-          <span className="hidden md:inline">Guide</span>
+          <span className="hidden lg:inline">Guide</span>
         </button>
 
         {project && (
@@ -143,7 +155,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div className="h-6 w-px bg-studio-border hidden 2xl:block" />
             <div className="hidden 2xl:flex items-center gap-2 min-w-0">
               <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[115px]">
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[100px]">
                 {project.filename}
               </span>
               <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0">
@@ -167,7 +179,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Center: Quick Aspect Ratio Switcher, Safe Zone & 1-Click Max Quality */}
       {project && (
         <div className="hidden lg:flex items-center gap-1.5">
-          <div className="flex items-center gap-1 bg-studio-bg p-1 rounded-lg border border-studio-border">
+          <div className="flex items-center gap-0.5 bg-studio-bg p-1 rounded-lg border border-studio-border">
             {RATIOS.map((r) => (
               <button
                 key={r.value}
@@ -215,7 +227,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="flex items-center gap-1.5 shrink-0">
         {project && (
           <>
-            <div className="flex items-center gap-0.5 mr-1">
+            <div className="flex items-center gap-0.5 mr-0.5">
               <button
                 onClick={onUndo}
                 disabled={!canUndo}

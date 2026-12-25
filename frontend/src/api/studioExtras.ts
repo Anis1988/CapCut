@@ -9,6 +9,8 @@ import {
   TimeRange,
   VideoAdjustments,
   VideoFxSettings,
+  WhisperModelSize,
+  AsrEngine,
 } from '../types/editor';
 
 export type StylePresetCategory = 'makeup' | 'nursing' | 'custom';
@@ -56,6 +58,18 @@ export interface ZoomCue {
   enabled: boolean;
 }
 
+export interface VoiceoverTrack {
+  id: string;
+  label: string;
+  filename: string;
+  url: string;
+  start_time: number;
+  duration: number;
+  volume: number;
+  mute_original: boolean;
+  enabled: boolean;
+}
+
 export type StitchTransition =
   | 'none'
   | 'fade'
@@ -66,6 +80,18 @@ export type StitchTransition =
   | 'circleopen';
 
 export type StitchOrientation = 'auto' | '9:16' | '16:9' | '1:1';
+
+export type RevealMode = 'wipe_lr' | 'wipe_bounce' | 'split_lr';
+export type RevealAspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
+export type RevealResolution = '720p' | '1080p' | '4k';
+
+export interface BeforeAfterResult {
+  filename: string;
+  download_url: string;
+  preview_url: string;
+  size_bytes: number;
+  saved_path?: string | null;
+}
 
 export const BUILT_IN_STYLE_PRESETS: StylePreset[] = [
   {
@@ -437,6 +463,97 @@ export async function revealInFinder(payload: {
   return handleJson(res);
 }
 
+export async function uploadVoiceover(
+  projectId: string,
+  blob: Blob,
+  startTime: number,
+  label: string,
+): Promise<VoiceoverTrack> {
+  const form = new FormData();
+  const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+  form.append('file', blob, `voiceover.${ext}`);
+  form.append('start_time', String(startTime));
+  form.append('label', label);
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/voiceover`, {
+    method: 'POST',
+    body: form,
+  });
+  return handleJson<VoiceoverTrack>(res);
+}
+
+export async function transcribeVoiceover(
+  projectId: string,
+  payload: {
+    filename: string;
+    start_time: number;
+    language: string | null;
+    model_size: WhisperModelSize;
+    engine: AsrEngine;
+    max_words_per_cue: number;
+  },
+): Promise<{ language: string; engine_used: string; subtitles: SubtitleCue[] }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/voiceover/transcribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function captureProjectFrame(
+  projectId: string,
+  timestamp: number,
+  slot: 'before' | 'after',
+): Promise<{ filename: string; url: string; width: number; height: number; timestamp: number }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/capture-frame`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ timestamp, slot }),
+  });
+  return handleJson(res);
+}
+
+export async function uploadBeforeAfterImage(
+  file: File,
+  slot: 'before' | 'after',
+  projectId?: string | null,
+): Promise<{ filename: string; url: string }> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  form.append('slot', slot);
+  if (projectId) form.append('project_id', projectId);
+  const res = await fetch('/api/before-after/upload', {
+    method: 'POST',
+    body: form,
+  });
+  return handleJson(res);
+}
+
+export async function startBeforeAfterJob(
+  payload: {
+    before_filename: string;
+    after_filename: string;
+    mode: RevealMode;
+    duration: number;
+    fps: number;
+    aspect_ratio: RevealAspectRatio;
+    resolution: RevealResolution;
+    before_label: string;
+    after_label: string;
+    show_labels: boolean;
+    output_name: string;
+  },
+  projectId?: string | null,
+): Promise<{ job_id: string }> {
+  const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+  const res = await fetch(`/api/before-after/jobs/render${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ job_id: string }>(res);
+}
+
 export function startStitchJob(
   payload: {
     files: File[];
@@ -505,6 +622,7 @@ export async function startExportJobWithMotion(
     video_fx: VideoFxSettings;
     speed_ramps: SpeedRampSegment[];
     zoom_cues: ZoomCue[];
+    voiceover_tracks: VoiceoverTrack[];
     resolution: ResolutionOption;
     burn_subtitles: boolean;
     output_name: string;
