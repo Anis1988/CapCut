@@ -1,4 +1,5 @@
 import {
+  AsrEngine,
   AudioSettings,
   ExportedSplitResult,
   ExportVideoResult,
@@ -16,6 +17,7 @@ import {
   SubtitleCue,
   SubtitleStyle,
   TimeRange,
+  VadMode,
   VideoAdjustments,
   WordToken,
 } from '../types/editor';
@@ -39,10 +41,6 @@ export async function checkHealth(): Promise<HealthInfo> {
   const res = await fetch('/api/health');
   return handleJson<HealthInfo>(res);
 }
-
-// ---------------------------------------------------------------------------
-// Projects & Auto-Save Persistence
-// ---------------------------------------------------------------------------
 
 export async function listProjects(): Promise<ProjectSummary[]> {
   const res = await fetch('/api/projects');
@@ -77,10 +75,6 @@ export async function cleanupProjectExports(projectId: string): Promise<{ freed_
   const res = await fetch(`/api/projects/${projectId}/cleanup-exports`, { method: 'POST' });
   return handleJson(res);
 }
-
-// ---------------------------------------------------------------------------
-// Upload & Media
-// ---------------------------------------------------------------------------
 
 export function uploadVideo(
   file: File,
@@ -140,10 +134,6 @@ export async function uploadMusic(
   return handleJson(res);
 }
 
-// ---------------------------------------------------------------------------
-// SSE Live Progress Jobs + Cancellation
-// ---------------------------------------------------------------------------
-
 export async function cancelJob(jobId: string): Promise<void> {
   await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
 }
@@ -183,7 +173,6 @@ export function subscribeJob<T>(
     es.onerror = () => {
       if (settled) return;
       es?.close();
-      // Fallback single status poll in case SSE disconnected right on completion
       fetch(`/api/jobs/${jobId}`)
         .then((r) => r.json())
         .then((data: JobProgress<T>) => {
@@ -211,6 +200,7 @@ export interface TranscribeResult {
   language: string;
   language_probability: number;
   engine_used: string;
+  vad_used: string;
   words: WordToken[];
   silences: SilenceGap[];
   retakes: RetakeGroup[];
@@ -226,7 +216,8 @@ export async function startTranscribeJob(
   payload: {
     language: string | null;
     model_size: 'tiny' | 'base' | 'small' | 'medium';
-    engine: 'auto' | 'mlx' | 'faster-whisper';
+    engine: AsrEngine;
+    vad_mode: VadMode;
     filler_words: string[];
     silence_threshold_db: number;
     min_silence_duration: number;
@@ -290,15 +281,12 @@ export async function startExportSplitsJob(
   return handleJson(res);
 }
 
-// ---------------------------------------------------------------------------
-// Cuts, Highlights, Smart Reframe & Object Removal
-// ---------------------------------------------------------------------------
-
 export async function detectCuts(
   projectId: string,
   payload: {
     words: WordToken[];
     filler_words: string[];
+    vad_mode: VadMode;
     silence_threshold_db: number;
     min_silence_duration: number;
     padding_seconds: number;
@@ -307,6 +295,7 @@ export async function detectCuts(
   words: WordToken[];
   silences: SilenceGap[];
   retakes: RetakeGroup[];
+  vad_used: string;
   filler_count: number;
   silence_count: number;
   retake_count: number;

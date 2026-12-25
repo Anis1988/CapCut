@@ -9,7 +9,9 @@ export interface NormPoint {
 }
 
 export type RemovalTool = 'lasso' | 'brush' | 'box';
-export type RemovalMethod = 'inpaint' | 'blur' | 'delogo';
+export type RemovalMethod = 'lama' | 'inpaint' | 'blur' | 'delogo';
+export type VadMode = 'silero' | 'db';
+export type AsrEngine = 'auto' | 'parakeet' | 'mlx' | 'faster-whisper';
 
 export interface RemovalRegion {
   id: string;
@@ -20,6 +22,8 @@ export interface RemovalRegion {
   start: number;
   end: number;
   method: RemovalMethod;
+  track_motion: boolean;
+  anchor_time: number;
   enabled: boolean;
 }
 
@@ -214,6 +218,8 @@ export interface VideoAdjustments {
 export interface AudioSettings {
   volume: number;
   denoise: boolean;
+  denoise_mode: 'studio' | 'ffmpeg';
+  denoise_strength: number;
   normalize: boolean;
   target_lufs: number;
   music_filename: string | null;
@@ -227,7 +233,12 @@ export interface HealthInfo {
   hardware_encoder: string | null;
   subtitle_backend: string;
   mlx_whisper: boolean;
+  parakeet_mlx: boolean;
+  silero_vad: boolean;
   opencv: boolean;
+  lama_inpainting: boolean;
+  mediapipe: boolean;
+  noisereduce: boolean;
 }
 
 export interface JobProgress<T = unknown> {
@@ -246,8 +257,8 @@ export interface ProjectMetadata {
   filename: string;
   video_url: string;
   duration: number;
-  width: number;
-  height: number;
+  width: int_or_num;
+  height: int_or_num;
   fps: number;
   has_audio: boolean;
   size_bytes: number;
@@ -260,6 +271,8 @@ export interface ProjectMetadata {
   created_at?: string | null;
   updated_at?: string | null;
 }
+
+type int_or_num = number;
 
 export interface ProjectSummary {
   project_id: string;
@@ -364,6 +377,8 @@ export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
 export const DEFAULT_AUDIO: AudioSettings = {
   volume: 1,
   denoise: false,
+  denoise_mode: 'studio',
+  denoise_strength: 0.75,
   normalize: false,
   target_lufs: -16,
   music_filename: null,
