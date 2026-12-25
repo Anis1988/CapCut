@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Crosshair,
   Eraser,
   FastForward,
+  Gauge,
+  Layers,
   Loader2,
   Pause,
   Play,
@@ -17,6 +20,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  evaluateZoomAtTime,
+  SpeedRampSegment,
+  ZoomCue,
+} from '../api/studioExtras';
 import {
   AudioSettings,
   NormPoint,
@@ -51,6 +59,9 @@ interface VideoPreviewProps {
   adjustments: VideoAdjustments;
   audio: AudioSettings;
   studioEffects: StudioEffectItem[];
+  speedRamps: SpeedRampSegment[];
+  zoomCues: ZoomCue[];
+  zoomPickMode: boolean;
   reframeKeyframes: ReframeKeyframe[];
   eraseDrawMode: boolean;
   eraseTool: RemovalTool;
@@ -61,7 +72,11 @@ interface VideoPreviewProps {
   onClearRemovalPreview: () => void;
   onClearTempSkipRange: () => void;
   onExitEraseDrawMode: () => void;
+  onPickZoomPoint: (pt: NormPoint) => void;
+  onExitZoomPickMode: () => void;
   onUploadFile: (file: File) => void;
+  onStitchFiles: (files: File[]) => void;
+  onOpenStitchModal: () => void;
   onRebuildPreview: () => void;
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
@@ -109,6 +124,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   adjustments,
   audio,
   studioEffects,
+  speedRamps,
+  zoomCues,
+  zoomPickMode,
   reframeKeyframes,
   eraseDrawMode,
   eraseTool,
@@ -119,7 +137,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onClearRemovalPreview,
   onClearTempSkipRange,
   onExitEraseDrawMode,
+  onPickZoomPoint,
+  onExitZoomPickMode,
   onUploadFile,
+  onStitchFiles,
+  onOpenStitchModal,
   onRebuildPreview,
   onTimeUpdate,
   onPlayStateChange,
@@ -139,11 +161,20 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [muted, setMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
-
   const [isDrawing, setIsDrawing] = useState(false);
   const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
 
   const effectiveNativeLoop = loopPlayback && !loopRange;
+
+  const activeSpeedRamp = useMemo(() => {
+    return (
+      speedRamps.find(
+        (r) => r.enabled && r.end > r.start + 0.05 && currentTime >= r.start && currentTime <= r.end,
+      ) || null
+    );
+  }, [speedRamps, currentTime]);
+
+  const activeZoom = useMemo(() => evaluateZoomAtTime(zoomCues, currentTime), [zoomCues, currentTime]);
 
   useEffect(() => {
     setVideoError(null);
@@ -152,17 +183,15 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-
-    const update = () => {
+    const measure = () => {
       const rect = el.getBoundingClientRect();
       setStageSize({
         width: Math.max(0, rect.width - 32),
         height: Math.max(0, rect.height - 32),
       });
     };
-
-    update();
-    const ro = new ResizeObserver(update);
+    measure();
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
   }, [project]);
@@ -175,31 +204,36 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     else if (adjustments.aspect_ratio === '1:1') ratio = 1;
     else if (adjustments.aspect_ratio === '4:5') ratio = 4 / 5;
 
-    const availW = stageSize.width > 0 ? stageSize.width : 640;
-    const availH = stageSize.height > 0 ? stageSize.height : 360;
-    const stageRatio = availW / Math.max(1, availH);
-
-    if (stageRatio > ratio) {
-      const height = Math.floor(availH);
-      const width = Math.floor(height * ratio);
-      return { width: Math.max(120, width), height: Math.max(120, height) };
+    const maxW = stageSize.width > 80 ? stageSize.width : 640;
+    const maxH = stageSize.height > 80 ? stageSize.height : 360;
+    let width = maxW;
+    let height = Math.round(width / ratio);
+    if (height > maxH) {
+      height = Math.round(maxH);
+      width = Math.round(height * ratio);
     }
-    const width = Math.floor(availW);
-    const height = Math.floor(width / ratio);
     return { width: Math.max(120, width), height: Math.max(120, height) };
   }, [project, stageSize, adjustments.aspect_ratio]);
 
+  // Sync global + per-segment speed ramp playbackRate, mute, and native loop
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
-    vid.playbackRate = Math.max(0.25, Math.min(4.0, adjustments.speed));
-    vid.volume = muted ? 0 : Math.min(1, Math.max(0, audio.volume));
+    const rampSpeed = activeSpeedRamp ? activeSpeedRamp.speed : 1.0;
+    const effRate = Math.max(0.25, Math.min(8.0, adjustments.speed * rampSpeed));
+    const rampMuted = Boolean(activeSpeedRamp?.mute_audio);
+    try {
+      vid.playbackRate = effRate;
+    } catch {
+      vid.playbackRate = Math.max(0.25, Math.min(4.0, effRate));
+    }
+    vid.volume = muted || rampMuted ? 0 : Math.min(1, Math.max(0, audio.volume));
     vid.loop = effectiveNativeLoop;
     if (blurVideoRef.current) {
       blurVideoRef.current.playbackRate = vid.playbackRate;
       blurVideoRef.current.loop = effectiveNativeLoop;
     }
-  }, [adjustments.speed, audio.volume, effectiveNativeLoop, muted, videoRef, project]);
+  }, [adjustments.speed, audio.volume, activeSpeedRamp, effectiveNativeLoop, muted, videoRef, project]);
 
   const handleTimeUpdate = () => {
     const vid = videoRef.current;
@@ -265,6 +299,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         return;
       }
     }
+
     onTimeUpdate(t);
   };
 
@@ -301,11 +336,10 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             onPlayStateChange(false);
             return;
           }
-          setVideoError(`Playback blocked or unsupported format: ${err?.message || String(err)}`);
+          setVideoError(err?.message || 'Browser could not play this video stream.');
           onPlayStateChange(false);
         });
       }
-      blurVideoRef.current?.play().catch(() => {});
     } else {
       vid.pause();
       blurVideoRef.current?.pause();
@@ -419,6 +453,17 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     setDraftPoints([]);
   };
 
+  const handleZoomPickClick = (e: React.MouseEvent) => {
+    if (!zoomPickMode) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+    const pt = getNormPoint(e.clientX, e.clientY);
+    if (pt) onPickZoomPoint(pt);
+  };
+
   const activeRegionsAtTime = useMemo(() => {
     return removalRegions.filter(
       (r) =>
@@ -431,8 +476,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) onUploadFile(file);
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length >= 2) {
+      onStitchFiles(files);
+    } else if (files.length === 1) {
+      onUploadFile(files[0]);
+    }
   };
 
   if (!project) {
@@ -441,12 +490,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v"
+          accept="video/*"
+          multiple
           className="hidden"
           onChange={(e) => {
-            const f = e.target.files?.[0];
+            const files = Array.from(e.target.files || []);
+            if (files.length >= 2) onStitchFiles(files);
+            else if (files.length === 1) onUploadFile(files[0]);
             e.target.value = '';
-            if (f) onUploadFile(f);
           }}
         />
         <div
@@ -473,7 +524,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               </div>
               <div className="w-64 h-2 rounded-full bg-studio-bg overflow-hidden border border-studio-border">
                 <div
-                  style={{ width: `${Math.max(8, uploadProgress)}%` }}
+                  style={{ width: `${Math.max(4, uploadProgress)}%` }}
                   className="h-full bg-cyan-400 transition-all duration-150"
                 />
               </div>
@@ -484,31 +535,41 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 <UploadCloud className="w-7 h-7" />
               </div>
               <div>
-                <h2 className="text-lg font-semibold text-white">Drop a video here to start editing</h2>
+                <h2 className="text-lg font-semibold text-white">Drop 1 video — or multiple iPhone clips to stitch</h2>
                 <p className="text-sm text-zinc-400 mt-1">
-                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, frei0r, Whisper & OpenCV
+                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, frei0r, Whisper &amp; OpenCV
                 </p>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full pt-3 text-left">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenStitchModal();
+                }}
+                className="px-4 py-2 rounded-lg bg-cyan-400/15 hover:bg-cyan-400/25 text-cyan-200 border border-cyan-400/40 text-xs font-semibold flex items-center gap-1.5 transition"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                Open Multi-Clip Stitcher (Combine Clips + Transitions)
+              </button>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full pt-2 text-left">
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Sparkles className="w-4 h-4 text-amber-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Auto-Cut & Retakes</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Fillers, silences & retakes</div>
+                  <div className="text-xs font-medium text-zinc-200">Auto-Cut &amp; Retakes</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Fillers, silences &amp; retakes</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Subtitles className="w-4 h-4 text-cyan-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Auto-Subtitles</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Karaoke & Hormozi captions</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Karaoke &amp; Hormozi captions</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">AI Highlights & Split</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Viral clips + parallel ZIP</div>
+                  <div className="text-xs font-medium text-zinc-200">Speed &amp; Zoom</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Timelapse &amp; close-up cues</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Eraser className="w-4 h-4 text-rose-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Object Eraser</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Circle & remove any object</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Circle &amp; remove any object</div>
                 </div>
               </div>
             </div>
@@ -524,7 +585,20 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         ref={stageRef}
         className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
       >
-        {loopRange && (
+        {zoomPickMode && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-cyan-400 text-zinc-950 text-xs font-semibold shadow-lg flex items-center gap-2">
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>Click eyes, lips, or any detail on the video to set Close-Up Zoom</span>
+            <button
+              onClick={onExitZoomPickMode}
+              className="ml-1 px-1.5 py-0.5 rounded bg-black/20 hover:bg-black/35 text-[10px] flex items-center gap-0.5"
+            >
+              <X className="w-3 h-3" /> Done
+            </button>
+          </div>
+        )}
+
+        {!zoomPickMode && loopRange && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-amber-400/95 text-zinc-950 text-[11px] font-semibold shadow-lg flex items-center gap-2">
             <span>
               A-B Loop: {formatTime(loopRange.start, true)} → {formatTime(loopRange.end, true)}
@@ -538,13 +612,13 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           </div>
         )}
 
-        {!loopRange && tempSkipRange && isPlaying && (
+        {!zoomPickMode && !loopRange && tempSkipRange && isPlaying && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-cyan-500/90 text-zinc-950 text-[11px] font-semibold shadow-lg">
             Testing cut transition ({formatTime(tempSkipRange.start, true)} → {formatTime(tempSkipRange.end, true)})
           </div>
         )}
 
-        {eraseDrawMode && (
+        {!zoomPickMode && eraseDrawMode && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-rose-500 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
             <Eraser className="w-3.5 h-3.5" />
             <span>
@@ -563,104 +637,160 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           ref={frameRef}
           style={{ width: `${frameDimensions.width}px`, height: `${frameDimensions.height}px` }}
           className={`relative bg-black rounded-xl overflow-hidden shadow-2xl border flex items-center justify-center shrink-0 ${
-            eraseDrawMode ? 'border-rose-500 ring-2 ring-rose-500/40' : 'border-studio-border'
+            zoomPickMode
+              ? 'border-cyan-400 ring-2 ring-cyan-400/50'
+              : eraseDrawMode
+              ? 'border-rose-500 ring-2 ring-rose-500/40'
+              : 'border-studio-border'
           }`}
         >
-          {adjustments.reframe_mode === 'blur' && adjustments.aspect_ratio !== 'original' && (
+          {/* Zoomable Video + Live FX Layer (keeps subtitles sharp & un-zoomed above) */}
+          <div
+            style={{
+              transform: activeZoom.scale > 1.005 ? `scale(${activeZoom.scale.toFixed(4)})` : undefined,
+              transformOrigin: `${(activeZoom.x * 100).toFixed(2)}% ${(activeZoom.y * 100).toFixed(2)}%`,
+            }}
+            className="relative w-full h-full flex items-center justify-center will-change-transform"
+          >
+            {adjustments.reframe_mode === 'blur' && adjustments.aspect_ratio !== 'original' && (
+              <video
+                ref={blurVideoRef}
+                src={project.video_url}
+                muted
+                loop={effectiveNativeLoop}
+                playsInline
+                preload="auto"
+                className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-60 pointer-events-none"
+              />
+            )}
+
             <video
-              ref={blurVideoRef}
+              key={project.video_url}
+              ref={videoRef}
               src={project.video_url}
-              muted
               loop={effectiveNativeLoop}
-              playsInline
               preload="auto"
-              className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-60 pointer-events-none"
+              playsInline
+              onTimeUpdate={handleTimeUpdate}
+              onPlay={() => {
+                onPlayStateChange(true);
+                blurVideoRef.current?.play().catch(() => {});
+              }}
+              onPause={() => {
+                blurVideoRef.current?.pause();
+                onPlayStateChange(false);
+              }}
+              onEnded={() => {
+                if (loopRange && loopRange.end > loopRange.start + 0.05) {
+                  const vid = videoRef.current;
+                  if (vid) {
+                    vid.currentTime = loopRange.start;
+                    vid.play().catch(() => {});
+                  }
+                  if (blurVideoRef.current) {
+                    blurVideoRef.current.currentTime = loopRange.start;
+                    blurVideoRef.current.play().catch(() => {});
+                  }
+                  onTimeUpdate(loopRange.start);
+                  return;
+                }
+                if (loopPlayback) {
+                  const vid = videoRef.current;
+                  if (vid) {
+                    vid.currentTime = 0;
+                    vid.play().catch(() => {});
+                  }
+                  if (blurVideoRef.current) {
+                    blurVideoRef.current.currentTime = 0;
+                    blurVideoRef.current.play().catch(() => {});
+                  }
+                  onTimeUpdate(0);
+                  return;
+                }
+                blurVideoRef.current?.pause();
+                onPlayStateChange(false);
+                if (tempSkipRange) onClearTempSkipRange();
+              }}
+              onError={(e) => {
+                if (!project.preview_transcoded && autoRebuiltForProjectRef.current !== project.project_id) {
+                  autoRebuiltForProjectRef.current = project.project_id;
+                  onRebuildPreview();
+                  return;
+                }
+                const mediaErr = e.currentTarget.error;
+                const detail = mediaErr
+                  ? `MediaError code ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''}`
+                  : 'Unable to decode video preview.';
+                setVideoError(detail);
+                onPlayStateChange(false);
+              }}
+              onClick={() => !eraseDrawMode && !zoomPickMode && togglePlay()}
+              style={{
+                filter: cssFilter,
+                objectPosition: smartObjectPosition,
+              }}
+              className={`relative z-10 w-full h-full ${
+                eraseDrawMode || zoomPickMode ? 'cursor-crosshair' : 'cursor-pointer'
+              } ${
+                (adjustments.reframe_mode === 'crop' || adjustments.reframe_mode === 'smart') &&
+                adjustments.aspect_ratio !== 'original'
+                  ? 'object-cover'
+                  : 'object-contain'
+              }`}
             />
+
+            {!removalPreviewUrl && (
+              <LiveFxCanvas
+                videoRef={videoRef}
+                width={frameDimensions.width}
+                height={frameDimensions.height}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                effects={studioEffects}
+              />
+            )}
+          </div>
+
+          {/* Active Speed Ramp / Close-Up HUD Pill */}
+          {(activeSpeedRamp || activeZoom.activeCue) && !zoomPickMode && !removalPreviewUrl && (
+            <div className="absolute top-2.5 left-2.5 z-[22] flex items-center gap-1.5 pointer-events-none">
+              {activeSpeedRamp && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-400/90 text-zinc-950 text-[10px] font-bold flex items-center gap-1 shadow">
+                  <Gauge className="w-3 h-3" />
+                  {activeSpeedRamp.speed}x {activeSpeedRamp.mute_audio ? '· Muted' : ''}
+                </span>
+              )}
+              {activeZoom.activeCue && (
+                <span className="px-2 py-0.5 rounded-full bg-cyan-400/90 text-zinc-950 text-[10px] font-bold shadow">
+                  {activeZoom.scale.toFixed(2)}x Close-Up
+                </span>
+              )}
+            </div>
           )}
 
-          <video
-            key={project.video_url}
-            ref={videoRef}
-            src={project.video_url}
-            loop={effectiveNativeLoop}
-            preload="auto"
-            playsInline
-            onTimeUpdate={handleTimeUpdate}
-            onPlay={() => {
-              setVideoError(null);
-              blurVideoRef.current?.play().catch(() => {});
-              onPlayStateChange(true);
-            }}
-            onPause={() => {
-              blurVideoRef.current?.pause();
-              onPlayStateChange(false);
-            }}
-            onEnded={() => {
-              if (loopRange && loopRange.end > loopRange.start + 0.05) {
-                const vid = videoRef.current;
-                if (vid) {
-                  vid.currentTime = loopRange.start;
-                  vid.play().catch(() => {});
-                }
-                if (blurVideoRef.current) {
-                  blurVideoRef.current.currentTime = loopRange.start;
-                  blurVideoRef.current.play().catch(() => {});
-                }
-                onTimeUpdate(loopRange.start);
-                return;
-              }
-              if (loopPlayback) {
-                const vid = videoRef.current;
-                if (vid) {
-                  vid.currentTime = 0;
-                  vid.play().catch(() => {});
-                }
-                if (blurVideoRef.current) {
-                  blurVideoRef.current.currentTime = 0;
-                  blurVideoRef.current.play().catch(() => {});
-                }
-                onTimeUpdate(0);
-                return;
-              }
-              blurVideoRef.current?.pause();
-              onPlayStateChange(false);
-              if (tempSkipRange) onClearTempSkipRange();
-            }}
-            onError={(e) => {
-              if (!project.preview_transcoded && autoRebuiltForProjectRef.current !== project.project_id) {
-                autoRebuiltForProjectRef.current = project.project_id;
-                onRebuildPreview();
-                return;
-              }
-              const mediaErr = e.currentTarget.error;
-              const detail = mediaErr
-                ? `MediaError code ${mediaErr.code}${mediaErr.message ? `: ${mediaErr.message}` : ''}`
-                : 'Browser could not decode this video stream.';
-              setVideoError(detail);
-              onPlayStateChange(false);
-            }}
-            onClick={() => !eraseDrawMode && togglePlay()}
-            style={{
-              filter: cssFilter,
-              objectPosition: smartObjectPosition,
-            }}
-            className={`relative z-10 w-full h-full ${eraseDrawMode ? 'cursor-crosshair' : 'cursor-pointer'} ${
-              (adjustments.reframe_mode === 'crop' || adjustments.reframe_mode === 'smart') &&
-              adjustments.aspect_ratio !== 'original'
-                ? 'object-cover'
-                : 'object-contain'
-            }`}
-          />
-
-          {!removalPreviewUrl && (
-            <LiveFxCanvas
-              videoRef={videoRef}
-              width={frameDimensions.width}
-              height={frameDimensions.height}
-              currentTime={currentTime}
-              isPlaying={isPlaying}
-              effects={studioEffects}
-            />
+          {/* Click-to-Zoom Focal Point Picker Overlay */}
+          {zoomPickMode && (
+            <div
+              onClick={handleZoomPickClick}
+              className="absolute inset-0 z-[26] cursor-crosshair bg-cyan-950/10"
+            >
+              {zoomCues
+                .filter((z) => z.enabled)
+                .map((z) => (
+                  <div
+                    key={z.id}
+                    style={{ left: `${z.x * 100}%`, top: `${z.y * 100}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none flex flex-col items-center"
+                  >
+                    <div className="w-7 h-7 rounded-full border-2 border-cyan-300 bg-cyan-400/25 flex items-center justify-center shadow-lg">
+                      <div className="w-1.5 h-1.5 rounded-full bg-white" />
+                    </div>
+                    <span className="mt-0.5 px-1.5 py-0.5 rounded bg-black/80 text-cyan-200 text-[9px] font-semibold whitespace-nowrap">
+                      {z.label} ({z.scale}x)
+                    </span>
+                  </div>
+                ))}
+            </div>
           )}
 
           {removalPreviewUrl && (
@@ -679,7 +809,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && (
+          {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && !zoomPickMode && (
             <svg
               viewBox="0 0 1000 1000"
               preserveAspectRatio="none"
@@ -788,11 +918,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !removalPreviewUrl && (
+          {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !zoomPickMode && !removalPreviewUrl && (
             <button
               onClick={togglePlay}
               aria-label="Play video"
-              className="absolute z-20 w-14 h-14 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex items-center justify-center backdrop-blur-sm transition shadow-lg"
+              className="absolute z-20 w-14 h-14 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex items-center justify-center backdrop-blur-sm transition shadow-xl"
             >
               <Play className="w-6 h-6 fill-current ml-0.5" />
             </button>

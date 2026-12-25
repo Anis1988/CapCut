@@ -5,7 +5,9 @@ import {
   Crown,
   Eraser,
   FolderOpen,
+  Gauge,
   Keyboard,
+  Layers,
   Music,
   Palette,
   Repeat,
@@ -16,6 +18,7 @@ import {
   Subtitles,
   Wand2,
   X,
+  ZoomIn,
 } from 'lucide-react';
 
 interface GuideModalProps {
@@ -36,6 +39,16 @@ interface GuideItem {
 }
 
 const GUIDE_ITEMS: GuideItem[] = [
+  {
+    id: 'stitch',
+    category: 'start',
+    title: 'Multi-Clip Stitcher (Combine iPhone Clips)',
+    where: 'Top Bar → Stitch (or drop 2+ videos at once)',
+    summary:
+      'Drag multiple short clips from your iPhone, arrange them in order, pick a smooth transition (Dissolve, Slide, Wipe, or Instant Cut), and merge them into one seamless high-quality timeline.',
+    tip: 'Great for GRWM makeup steps or Day-in-the-Life nursing vlogs filmed in separate takes.',
+    icon: <Layers className="w-4 h-4 text-cyan-400" />,
+  },
   {
     id: 'styles',
     category: 'start',
@@ -62,8 +75,28 @@ const GUIDE_ITEMS: GuideItem[] = [
     title: 'Auto-Save & Recent Projects',
     where: 'Top Bar → Projects',
     summary:
-      'Every cut, caption, and setting saves automatically as you work. Open Projects anytime to jump back into an older video or clear old exported files to save Mac space.',
+      'Every cut, caption, speed ramp, zoom cue, and setting saves automatically as you work. Open Projects anytime to jump back into an older video or clear old exported files to save Mac space.',
     icon: <FolderOpen className="w-4 h-4 text-cyan-400" />,
+  },
+  {
+    id: 'speed-ramps',
+    category: 'cut',
+    title: 'Speed Ramps / Timelapse Sections',
+    where: 'Right Panel → Adjust → Speed Ramps',
+    summary:
+      'Speed up only one part of your video (2x, 3x, 4x timelapse or 0.5x slow-mo) while keeping talking parts normal. You can mute the sped-up voice so background music keeps playing smoothly, and subtitles stay synced automatically.',
+    tip: 'Highlight a blending or note-writing section on the timeline first, then click + 3x Blend or + 4x Timelapse.',
+    icon: <Gauge className="w-4 h-4 text-amber-400" />,
+  },
+  {
+    id: 'zoom-cues',
+    category: 'fx',
+    title: 'Click-to-Zoom Close-Ups (Eyes, Lips & Detail)',
+    where: 'Right Panel → Adjust → Click-to-Zoom Close-Ups',
+    summary:
+      'Click Pick Focus Point on Video, then click right on your eye, lip, product, or notebook on the preview. The video smoothly glides into a sharp close-up and glides back out while keeping captions sharp on top.',
+    tip: 'Use In / Out buttons to set exactly when the close-up starts and ends.',
+    icon: <ZoomIn className="w-4 h-4 text-cyan-400" />,
   },
   {
     id: 'smart-cut',
@@ -109,7 +142,7 @@ const GUIDE_ITEMS: GuideItem[] = [
     where: 'Right Panel → AI FX',
     summary:
       'Adds soft skin glow, subtle lip/blush/eye brightening, blurred DSLR-style backgrounds (Portrait Bokeh), sparkles, and real-time studio effects like Glow, Film Grain, Glitch, and Zoom Pulse. Use In/Out to apply an effect only during part of the video.',
-    tip: 'Click Preview FX on Current Frame to inspect AI Makeup or Background Blur before exporting.',
+    tip: 'Click Snapshot AI Makeup / BG to inspect AI Makeup or Background Blur before exporting.',
     icon: <Wand2 className="w-4 h-4 text-fuchsia-400" />,
   },
   {
@@ -124,7 +157,7 @@ const GUIDE_ITEMS: GuideItem[] = [
   {
     id: 'adjust',
     category: 'fx',
-    title: 'Adjust, Reframe & Face Tracking',
+    title: 'Reframe, Face Tracking & Color',
     where: 'Right Panel → Adjust',
     summary:
       'Switch between Vertical (9:16 for TikTok/Reels) and Widescreen (16:9 for YouTube). Click Run Smart Auto-Reframe Tracking so the camera automatically keeps your face centered even if you move. Also includes brightness, contrast, color looks, and iPhone HDR fix.',
@@ -171,8 +204,8 @@ const GUIDE_ITEMS: GuideItem[] = [
 const CATEGORIES: Array<{ id: GuideCategory; label: string }> = [
   { id: 'all', label: 'All Features' },
   { id: 'start', label: 'Getting Started' },
-  { id: 'cut', label: 'Editing & Cuts' },
-  { id: 'fx', label: 'Makeup, FX & Reframe' },
+  { id: 'cut', label: 'Editing, Speed & Cuts' },
+  { id: 'fx', label: 'Zoom, Makeup & FX' },
   { id: 'audio', label: 'Captions & Audio' },
   { id: 'export', label: 'Export & Mac Apps' },
 ];
@@ -186,7 +219,7 @@ const SHORTCUTS: Array<{ keys: string; desc: string }> = [
   { keys: 'I / O', desc: 'Mark Start (In) and End (Out) of a section' },
   { keys: 'Delete', desc: 'Cut the selected section' },
   { keys: 'Cmd + Z', desc: 'Undo last change (Cmd + Shift + Z to Redo)' },
-  { keys: 'Esc', desc: 'Clear selection and stop A-B Loop' },
+  { keys: 'Esc', desc: 'Exit Pick/Draw mode, clear selection & stop A-B Loop' },
 ];
 
 export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
@@ -212,7 +245,6 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="w-full max-w-3xl max-h-[88vh] rounded-2xl bg-studio-panel border border-studio-border shadow-2xl overflow-hidden flex flex-col">
-        {/* Header */}
         <div className="px-5 py-4 border-b border-studio-border flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-cyan-400/15 border border-cyan-400/35 flex items-center justify-center text-cyan-400">
@@ -233,24 +265,22 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
           </button>
         </div>
 
-        {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* 3-Step Quick Start */}
           <div className="p-3.5 rounded-xl bg-gradient-to-r from-cyan-500/10 via-fuchsia-500/10 to-amber-500/10 border border-cyan-400/30">
             <div className="text-xs font-semibold text-white mb-2">
               Quick Start — Edit a Video in 3 Easy Steps
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
               <div className="p-2.5 rounded-lg bg-studio-bg/85 border border-studio-border">
-                <div className="text-cyan-400 font-semibold mb-0.5">1. Drop Your Video</div>
+                <div className="text-cyan-400 font-semibold mb-0.5">1. Drop or Stitch Clips</div>
                 <p className="text-zinc-300 leading-relaxed">
-                  Drag your iPhone video onto the center screen. Click <strong>Styles</strong> to pick a Makeup or Nursing look.
+                  Drop 1 video — or drop multiple iPhone clips to stitch them. Click <strong>Styles</strong> for a Makeup or Nursing look.
                 </p>
               </div>
               <div className="p-2.5 rounded-lg bg-studio-bg/85 border border-studio-border">
-                <div className="text-amber-300 font-semibold mb-0.5">2. Auto-Clean & Captions</div>
+                <div className="text-amber-300 font-semibold mb-0.5">2. Clean, Speed &amp; Zoom</div>
                 <p className="text-zinc-300 leading-relaxed">
-                  In the <strong>Cut</strong> tab, click Transcribe, then toggle <strong>Fillers</strong> &amp; <strong>Silences</strong> to trim pauses.
+                  Cut pauses in <strong>Cut</strong>, speed up blending/notes or add eye/lip close-ups in <strong>Adjust</strong>.
                 </p>
               </div>
               <div className="p-2.5 rounded-lg bg-studio-bg/85 border border-studio-border">
@@ -262,7 +292,6 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
             </div>
           </div>
 
-          {/* Search & Category Filters */}
           <div className="space-y-2.5">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -270,7 +299,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search features (e.g. makeup, captions, loop, erase, music, Finder)..."
+                placeholder="Search features (e.g. stitch, timelapse, zoom, makeup, captions, loop, Finder)..."
                 className="w-full bg-studio-bg border border-studio-border rounded-lg pl-8 pr-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500"
               />
             </div>
@@ -292,7 +321,6 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
             </div>
           </div>
 
-          {/* Feature Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {filtered.map((item) => (
               <div
@@ -320,11 +348,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
 
           {filtered.length === 0 && (
             <div className="py-8 text-center text-xs text-zinc-500">
-              No features matched “{query}”. Try another word like “captions”, “loop”, or “voice”.
+              No features matched “{query}”. Try another word like “stitch”, “timelapse”, “zoom”, or “captions”.
             </div>
           )}
 
-          {/* Keyboard Shortcuts */}
           <div className="p-3.5 rounded-xl bg-studio-bg border border-studio-border space-y-2.5">
             <div className="text-xs font-semibold text-white flex items-center gap-1.5">
               <Keyboard className="w-4 h-4 text-cyan-400" />
@@ -346,7 +373,6 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
           </div>
         </div>
 
-        {/* Footer */}
         <div className="px-5 py-3 border-t border-studio-border flex items-center justify-between text-[11px] text-zinc-400 shrink-0">
           <span>100% private &amp; local on your Mac — no subscriptions, no watermarks</span>
           <button

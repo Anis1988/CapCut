@@ -1,6 +1,12 @@
 import {
   AudioSettings,
+  ProjectMetadata,
+  ReframeKeyframe,
+  RemovalRegion,
+  ResolutionOption,
+  SubtitleCue,
   SubtitleStyle,
+  TimeRange,
   VideoAdjustments,
   VideoFxSettings,
 } from '../types/editor';
@@ -27,6 +33,39 @@ export interface StylePreset {
   showSafeZone: boolean;
   updated_at?: string;
 }
+
+export interface SpeedRampSegment {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  speed: number;
+  mute_audio: boolean;
+  enabled: boolean;
+}
+
+export interface ZoomCue {
+  id: string;
+  label: string;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  scale: number;
+  ease_sec: number;
+  enabled: boolean;
+}
+
+export type StitchTransition =
+  | 'none'
+  | 'fade'
+  | 'slideleft'
+  | 'slideright'
+  | 'wipeleft'
+  | 'wiperight'
+  | 'circleopen';
+
+export type StitchOrientation = 'auto' | '9:16' | '16:9' | '1:1';
 
 export const BUILT_IN_STYLE_PRESETS: StylePreset[] = [
   {
@@ -273,6 +312,76 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export function computeEffectiveDurationWithRamps(
+  totalDuration: number,
+  cutRanges: TimeRange[],
+  globalSpeed: number,
+  speedRamps: SpeedRampSegment[],
+): number {
+  const baseSpeed = Math.max(0.25, globalSpeed || 1);
+  const sortedCuts = [...cutRanges].sort((a, b) => a.start - b.start);
+  const keeps: TimeRange[] = [];
+  let cursor = 0;
+  for (const c of sortedCuts) {
+    if (c.start > cursor + 0.01) {
+      keeps.push({ start: cursor, end: Math.min(totalDuration, c.start) });
+    }
+    cursor = Math.max(cursor, c.end);
+  }
+  if (cursor < totalDuration - 0.01) {
+    keeps.push({ start: cursor, end: totalDuration });
+  }
+
+  const activeRamps = speedRamps.filter((r) => r.enabled && r.end > r.start + 0.05);
+  if (activeRamps.length === 0) {
+    const keptTotal = keeps.reduce((acc, k) => acc + Math.max(0, k.end - k.start), 0);
+    return keptTotal / baseSpeed;
+  }
+
+  let outTotal = 0;
+  for (const seg of keeps) {
+    const pts = new Set<number>([seg.start, seg.end]);
+    for (const r of activeRamps) {
+      if (r.start > seg.start && r.start < seg.end) pts.add(r.start);
+      if (r.end > seg.start && r.end < seg.end) pts.add(r.end);
+    }
+    const ordered = Array.from(pts).sort((a, b) => a - b);
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const a = ordered[i];
+      const b = ordered[i + 1];
+      const mid = (a + b) / 2;
+      const hit = activeRamps.find((r) => mid >= r.start && mid <= r.end);
+      const effSpeed = Math.max(0.25, Math.min(8.0, baseSpeed * (hit ? hit.speed : 1)));
+      outTotal += (b - a) / effSpeed;
+    }
+  }
+  return Math.max(0, outTotal);
+}
+
+export function evaluateZoomAtTime(
+  zoomCues: ZoomCue[],
+  t: number,
+): { scale: number; x: number; y: number; activeCue: ZoomCue | null } {
+  const active = zoomCues.find(
+    (z) => z.enabled && z.end > z.start + 0.08 && z.scale > 1.02 && t >= z.start && t <= z.end,
+  );
+  if (!active) {
+    return { scale: 1, x: 0.5, y: 0.5, activeCue: null };
+  }
+  const span = active.end - active.start;
+  const ease = Math.max(0.05, Math.min(active.ease_sec || 0.35, span / 2.2));
+  const pIn = Math.min(1, Math.max(0, (t - active.start) / ease));
+  const pOut = Math.min(1, Math.max(0, (active.end - t) / ease));
+  const p = Math.min(pIn, pOut);
+  const eased = 0.5 - 0.5 * Math.cos(Math.PI * p);
+  return {
+    scale: 1 + (active.scale - 1) * eased,
+    x: active.x,
+    y: active.y,
+    activeCue: active,
+  };
+}
+
 export async function listStylePresets(): Promise<StylePreset[]> {
   const res = await fetch('/api/style-presets');
   return handleJson<StylePreset[]>(res);
@@ -327,3 +436,86 @@ export async function revealInFinder(payload: {
   });
   return handleJson(res);
 }
+
+export function startStitchJob(
+  payload: {
+    files: File[];
+    transition: StitchTransition;
+    transitionDuration: number;
+    orientation: StitchOrientation;
+    resolution: ResolutionOption;
+    projectName: string;
+  },
+  onUploadProgress?: (pct: number) => void,
+): Promise<{ job_id: string }> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const file of payload.files) {
+      form.append('files', file, file.name);
+    }
+    form.append('transition', payload.transition);
+    form.append('transition_duration', String(payload.transitionDuration));
+    form.append('orientation', payload.orientation);
+    form.append('resolution', payload.resolution);
+    form.append('project_name', payload.projectName);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/projects/jobs/stitch');
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onUploadProgress) {
+        onUploadProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as { job_id: string });
+        } catch {
+          reject(new Error('Invalid response from stitch endpoint.'));
+        }
+      } else {
+        let msg = `Stitch upload failed (${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed?.detail) msg = String(parsed.detail);
+        } catch {
+          // ignore
+        }
+        reject(new Error(msg));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading clips to stitch.'));
+    xhr.send(form);
+  });
+}
+
+export async function startExportJobWithMotion(
+  projectId: string,
+  payload: {
+    cut_ranges: TimeRange[];
+    subtitles: SubtitleCue[];
+    subtitle_style: SubtitleStyle;
+    adjustments: VideoAdjustments;
+    audio: AudioSettings;
+    removal_regions: RemovalRegion[];
+    reframe_keyframes: ReframeKeyframe[];
+    video_fx: VideoFxSettings;
+    speed_ramps: SpeedRampSegment[];
+    zoom_cues: ZoomCue[];
+    resolution: ResolutionOption;
+    burn_subtitles: boolean;
+    output_name: string;
+  },
+): Promise<{ job_id: string }> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/jobs/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ job_id: string }>(res);
+}
+
+export type { ProjectMetadata };

@@ -27,7 +27,6 @@ import {
   rebuildPreview,
   runSmartReframe,
   saveProjectState,
-  startExportJob,
   startExportSplitsJob,
   startTranscribeJob,
   subscribeJob,
@@ -36,11 +35,15 @@ import {
   uploadVideo,
 } from './api/client';
 import {
+  computeEffectiveDurationWithRamps,
   deleteStylePreset,
   listStylePresets,
   saveStylePreset,
+  SpeedRampSegment,
+  startExportJobWithMotion,
   StylePreset,
   StylePresetCategory,
+  ZoomCue,
 } from './api/studioExtras';
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
@@ -51,6 +54,7 @@ import { ObjectEraseTab } from './components/ObjectEraseTab';
 import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
 import { SplitTab } from './components/SplitTab';
+import { StitchModal } from './components/StitchModal';
 import { StylePresetsModal } from './components/StylePresetsModal';
 import { SubtitlesTab } from './components/SubtitlesTab';
 import { Timeline } from './components/Timeline';
@@ -97,7 +101,6 @@ import {
 import {
   applyRangeCutToSegments,
   collectAllCutRanges,
-  computeEffectiveDuration,
   rebuildSubtitleCuesFromWords,
   snapEdgeToNaturalBoundary,
 } from './utils/time';
@@ -168,6 +171,8 @@ export default function App() {
   const [infoToast, setInfoToast] = useState<string | null>(null);
 
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const [showStitchModal, setShowStitchModal] = useState(false);
+  const [pendingStitchFiles, setPendingStitchFiles] = useState<File[]>([]);
   const [showStylesModal, setShowStylesModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [customStylePresets, setCustomStylePresets] = useState<StylePreset[]>([]);
@@ -192,6 +197,10 @@ export default function App() {
   const [adjustments, setAdjustments] = useState<VideoAdjustments>(DEFAULT_ADJUSTMENTS);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO);
   const [videoFx, setVideoFx] = useState<VideoFxSettings>(DEFAULT_VIDEO_FX);
+  const [speedRamps, setSpeedRamps] = useState<SpeedRampSegment[]>([]);
+  const [zoomCues, setZoomCues] = useState<ZoomCue[]>([]);
+  const [zoomPickMode, setZoomPickMode] = useState(false);
+  const [repickingZoomId, setRepickingZoomId] = useState<string | null>(null);
 
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
@@ -301,6 +310,8 @@ export default function App() {
         adjustments,
         audio,
         videoFx,
+        speedRamps,
+        zoomCues,
         loopPlayback,
         loopRange,
         detectedLanguage,
@@ -338,6 +349,8 @@ export default function App() {
     adjustments,
     audio,
     videoFx,
+    speedRamps,
+    zoomCues,
     loopPlayback,
     loopRange,
     detectedLanguage,
@@ -366,8 +379,8 @@ export default function App() {
 
   const effectiveDuration = useMemo(() => {
     if (!project) return 0;
-    return computeEffectiveDuration(project.duration, cutRanges, adjustments.speed);
-  }, [project, cutRanges, adjustments.speed]);
+    return computeEffectiveDurationWithRamps(project.duration, cutRanges, adjustments.speed, speedRamps);
+  }, [project, cutRanges, adjustments.speed, speedRamps]);
 
   const isMaxQuality = useMemo(() => {
     const codecMax =
@@ -603,6 +616,74 @@ export default function App() {
     [refreshStylePresets],
   );
 
+  const handleAddSpeedRamp = useCallback(
+    (speed: number, label: string, muteAudio: boolean) => {
+      if (!project) return;
+      const start = selectedRange
+        ? Number(selectedRange.start.toFixed(2))
+        : Number(currentTime.toFixed(2));
+      const end = selectedRange
+        ? Number(selectedRange.end.toFixed(2))
+        : Number(Math.min(project.duration, start + 5.0).toFixed(2));
+      if (end - start < 0.1) return;
+      const item: SpeedRampSegment = {
+        id: `ramp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        label,
+        start,
+        end,
+        speed,
+        mute_audio: muteAudio,
+        enabled: true,
+      };
+      setSpeedRamps((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+      flashToast(`Added ${label} (${start.toFixed(1)}s–${end.toFixed(1)}s)`);
+    },
+    [project, selectedRange, currentTime, flashToast],
+  );
+
+  const handleToggleZoomPickMode = useCallback((enabled: boolean, repickId?: string | null) => {
+    setZoomPickMode(enabled);
+    setRepickingZoomId(enabled ? repickId || null : null);
+    if (enabled) setEraseDrawMode(false);
+  }, []);
+
+  const handlePickZoomPoint = useCallback(
+    (pt: NormPoint) => {
+      if (!project) return;
+      if (repickingZoomId) {
+        setZoomCues((prev) =>
+          prev.map((z) => (z.id === repickingZoomId ? { ...z, x: pt.x, y: pt.y } : z)),
+        );
+        setRepickingZoomId(null);
+        setZoomPickMode(false);
+        flashToast('Updated close-up zoom focus point');
+        return;
+      }
+
+      const start = selectedRange
+        ? Number(selectedRange.start.toFixed(2))
+        : Number(currentTime.toFixed(2));
+      const end = selectedRange
+        ? Number(selectedRange.end.toFixed(2))
+        : Number(Math.min(project.duration, start + 4.0).toFixed(2));
+      const cue: ZoomCue = {
+        id: `zoom_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        label: `Close-Up ${zoomCues.length + 1}`,
+        start,
+        end: end > start + 0.15 ? end : Math.min(project.duration, start + 2.0),
+        x: pt.x,
+        y: pt.y,
+        scale: 1.75,
+        ease_sec: 0.35,
+        enabled: true,
+      };
+      setZoomCues((prev) => [...prev, cue].sort((a, b) => a.start - b.start));
+      setZoomPickMode(false);
+      flashToast(`Added ${cue.label} at (${Math.round(pt.x * 100)}%, ${Math.round(pt.y * 100)}%)`);
+    },
+    [project, repickingZoomId, selectedRange, currentTime, zoomCues.length, flashToast],
+  );
+
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
     if (vid) vid.currentTime = time;
@@ -788,6 +869,11 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        if (zoomPickMode) {
+          setZoomPickMode(false);
+          setRepickingZoomId(null);
+          return;
+        }
         if (showGuideModal) {
           setShowGuideModal(false);
           return;
@@ -860,6 +946,7 @@ export default function App() {
     currentTime,
     selectedRange,
     selectedSegmentId,
+    zoomPickMode,
     showGuideModal,
     showStylesModal,
     handleSeek,
@@ -886,6 +973,10 @@ export default function App() {
     setRemovalPreviewUrl(null);
     setFxPreviewUrl(null);
     setEraseDrawMode(false);
+    setZoomPickMode(false);
+    setRepickingZoomId(null);
+    setSpeedRamps([]);
+    setZoomCues([]);
     setExportedSplitsResult(null);
     setExportResult(null);
     setDetectedLanguage(null);
@@ -962,6 +1053,8 @@ export default function App() {
             studio_effects: Array.isArray(vfx.studio_effects) ? vfx.studio_effects : [],
           });
         }
+        if (Array.isArray(s.speedRamps)) setSpeedRamps(s.speedRamps as SpeedRampSegment[]);
+        if (Array.isArray(s.zoomCues)) setZoomCues(s.zoomCues as ZoomCue[]);
         if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
         if (s.loopRange && typeof s.loopRange === 'object') {
           const lr = s.loopRange as TimeRange;
@@ -1252,7 +1345,7 @@ export default function App() {
     setIsExporting(true);
     setExportProgress(null);
     try {
-      const { job_id } = await startExportJob(project.project_id, {
+      const { job_id } = await startExportJobWithMotion(project.project_id, {
         cut_ranges: cutRanges,
         subtitles,
         subtitle_style: subtitleStyle,
@@ -1261,6 +1354,8 @@ export default function App() {
         removal_regions: removalRegions,
         reframe_keyframes: reframeKeyframes,
         video_fx: videoFx,
+        speed_ramps: speedRamps,
+        zoom_cues: zoomCues,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
@@ -1409,6 +1504,10 @@ export default function App() {
           refreshProjects();
           setShowProjectsDrawer(true);
         }}
+        onOpenStitch={() => {
+          setPendingStitchFiles([]);
+          setShowStitchModal(true);
+        }}
         onOpenStyles={() => {
           refreshStylePresets();
           setShowStylesModal(true);
@@ -1420,6 +1519,7 @@ export default function App() {
           setProject(null);
           setExportResult(null);
           setEraseDrawMode(false);
+          setZoomPickMode(false);
           setSelectedRange(null);
         }}
         onOpenExport={() => {
@@ -1471,6 +1571,9 @@ export default function App() {
           adjustments={adjustments}
           audio={audio}
           studioEffects={videoFx.studio_effects || []}
+          speedRamps={speedRamps}
+          zoomCues={zoomCues}
+          zoomPickMode={zoomPickMode}
           reframeKeyframes={reframeKeyframes}
           eraseDrawMode={eraseDrawMode}
           eraseTool={eraseTool}
@@ -1484,7 +1587,20 @@ export default function App() {
           }}
           onClearTempSkipRange={() => setTempSkipRange(null)}
           onExitEraseDrawMode={() => setEraseDrawMode(false)}
+          onPickZoomPoint={handlePickZoomPoint}
+          onExitZoomPickMode={() => {
+            setZoomPickMode(false);
+            setRepickingZoomId(null);
+          }}
           onUploadFile={handleUploadFile}
+          onStitchFiles={(files) => {
+            setPendingStitchFiles(files);
+            setShowStitchModal(true);
+          }}
+          onOpenStitchModal={() => {
+            setPendingStitchFiles([]);
+            setShowStitchModal(true);
+          }}
           onRebuildPreview={handleRebuildPreview}
           onTimeUpdate={setCurrentTime}
           onPlayStateChange={setIsPlaying}
@@ -1503,6 +1619,10 @@ export default function App() {
                 onClick={() => {
                   setActiveTab(tab.id);
                   if (tab.id !== 'erase') setEraseDrawMode(false);
+                  if (tab.id !== 'adjust') {
+                    setZoomPickMode(false);
+                    setRepickingZoomId(null);
+                  }
                 }}
                 className={`py-2.5 flex flex-col items-center justify-center gap-1 text-[10px] font-medium border-b-2 transition ${
                   activeTab === tab.id
@@ -1665,7 +1785,13 @@ export default function App() {
                 regions={removalRegions}
                 isPreviewing={isPreviewingRemoval}
                 hasPreviewImage={Boolean(removalPreviewUrl)}
-                onToggleDrawMode={setEraseDrawMode}
+                onToggleDrawMode={(enabled) => {
+                  setEraseDrawMode(enabled);
+                  if (enabled) {
+                    setZoomPickMode(false);
+                    setRepickingZoomId(null);
+                  }
+                }}
                 onChangeTool={setEraseTool}
                 onChangeBrushSize={setEraseBrushSize}
                 onChangeDefaultMethod={setEraseDefaultMethod}
@@ -1690,14 +1816,32 @@ export default function App() {
               <AdjustTab
                 hasProject={Boolean(project)}
                 isHdr={Boolean(project?.is_hdr)}
+                duration={project?.duration || 0}
+                currentTime={currentTime}
+                selectedRange={selectedRange}
                 hardwareEncoder={health?.hardware_encoder || null}
                 adjustments={adjustments}
                 reframeKeyframes={reframeKeyframes}
                 reframeMeta={reframeMeta}
                 isTrackingReframe={isTrackingReframe}
+                speedRamps={speedRamps}
+                zoomCues={zoomCues}
+                zoomPickMode={zoomPickMode}
+                repickingZoomId={repickingZoomId}
                 onChange={(patch) => setAdjustments((prev) => ({ ...prev, ...patch }))}
                 onApplyPreset={handleApplyPreset}
                 onRunSmartReframe={handleRunSmartReframe}
+                onAddSpeedRamp={handleAddSpeedRamp}
+                onUpdateSpeedRamp={(id, patch) =>
+                  setSpeedRamps((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+                }
+                onDeleteSpeedRamp={(id) => setSpeedRamps((prev) => prev.filter((r) => r.id !== id))}
+                onToggleZoomPickMode={handleToggleZoomPickMode}
+                onUpdateZoomCue={(id, patch) =>
+                  setZoomCues((prev) => prev.map((z) => (z.id === id ? { ...z, ...patch } : z)))
+                }
+                onDeleteZoomCue={(id) => setZoomCues((prev) => prev.filter((z) => z.id !== id))}
+                onSeek={handleSeek}
               />
             )}
 
@@ -1762,6 +1906,22 @@ export default function App() {
         onOpenProject={handleOpenSavedProject}
         onDeleteProject={handleDeleteSavedProject}
         onCleanupExports={handleCleanupProjectExports}
+      />
+
+      <StitchModal
+        open={showStitchModal}
+        initialFiles={pendingStitchFiles}
+        onClose={() => {
+          setShowStitchModal(false);
+          setPendingStitchFiles([]);
+        }}
+        onComplete={(meta) => {
+          setShowStitchModal(false);
+          setPendingStitchFiles([]);
+          resetWorkspaceForMeta(meta);
+          refreshProjects();
+          flashToast(`Stitched & opened: ${meta.filename}`);
+        }}
       />
 
       <StylePresetsModal

@@ -7,6 +7,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  Layers,
   Palette,
   Redo2,
   Scissors,
@@ -32,6 +33,7 @@ interface TopBarProps {
   onToggleSafeZone: () => void;
   onApplyMaxQuality: () => void;
   onOpenProjects: () => void;
+  onOpenStitch: () => void;
   onOpenStyles: () => void;
   onOpenGuide: () => void;
   onUndo: () => void;
@@ -62,6 +64,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleSafeZone,
   onApplyMaxQuality,
   onOpenProjects,
+  onOpenStitch,
   onOpenStyles,
   onOpenGuide,
   onUndo,
@@ -73,9 +76,9 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3.5 flex items-center justify-between gap-3 select-none">
-      {/* Left: Brand, Projects, My Styles & Project Info */}
-      <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-2 shrink-0">
+      {/* Left: Brand, Projects, Stitch, Styles, Guide & Project Info */}
+      <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-2 shrink-0 mr-1">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
             <Scissors className="w-4 h-4 stroke-[2.5]" />
           </div>
@@ -101,7 +104,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           onClick={onOpenProjects}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="Open recent auto-saved projects"
         >
           <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
@@ -109,8 +112,17 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         <button
+          onClick={onOpenStitch}
+          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-cyan-200 border border-cyan-500/35 transition shrink-0"
+          title="Combine multiple iPhone clips into one timeline with transitions"
+        >
+          <Layers className="w-3.5 h-3.5 text-cyan-400" />
+          <span className="hidden md:inline">Stitch</span>
+        </button>
+
+        <button
           onClick={onOpenStyles}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-fuchsia-200 border border-fuchsia-500/35 transition shrink-0"
+          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-fuchsia-200 border border-fuchsia-500/35 transition shrink-0"
           title="One-click Makeup & Nursing styles or save your own preset"
         >
           <Palette className="w-3.5 h-3.5 text-fuchsia-400" />
@@ -119,7 +131,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           onClick={onOpenGuide}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="Open the simple plain-English feature guide"
         >
           <BookOpen className="w-3.5 h-3.5 text-amber-400" />
@@ -128,22 +140,22 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {project && (
           <>
-            <div className="h-6 w-px bg-studio-border hidden xl:block" />
-            <div className="hidden xl:flex items-center gap-2 min-w-0">
+            <div className="h-6 w-px bg-studio-border hidden 2xl:block" />
+            <div className="hidden 2xl:flex items-center gap-2 min-w-0">
               <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[125px]">
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[115px]">
                 {project.filename}
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0 hidden 2xl:inline">
+              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0">
                 {formatTime(project.duration)} → <strong className="text-cyan-400">{formatTime(effectiveDuration)}</strong>
               </span>
               {savedSeconds >= 0.5 && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0 hidden 2xl:inline">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                   -{formatTime(savedSeconds)}
                 </span>
               )}
               {saveStatus === 'saved' && (
-                <span className="text-[10px] text-zinc-500 hidden 2xl:flex items-center gap-0.5 shrink-0">
+                <span className="text-[10px] text-zinc-500 flex items-center gap-0.5 shrink-0">
                   <Check className="w-3 h-3 text-emerald-400" /> Saved
                 </span>
               )}
