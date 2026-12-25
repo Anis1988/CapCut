@@ -45,7 +45,6 @@ interface VideoPreviewProps {
   adjustments: VideoAdjustments;
   audio: AudioSettings;
   reframeKeyframes: ReframeKeyframe[];
-  // Object Removal interactive drawing
   eraseDrawMode: boolean;
   eraseTool: RemovalTool;
   eraseBrushSize: number;
@@ -124,7 +123,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
-  // Interactive drawing stroke state
   const [isDrawing, setIsDrawing] = useState(false);
   const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
 
@@ -283,7 +281,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${extra}`;
   }, [adjustments]);
 
-  // Smart Auto-Reframe dynamic objectPosition preview
   const smartObjectPosition = useMemo(() => {
     if (
       adjustments.reframe_mode !== 'smart' ||
@@ -298,7 +295,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return `${px}% ${py}%`;
   }, [adjustments.reframe_mode, adjustments.aspect_ratio, reframeKeyframes, currentTime]);
 
-  // Interactive Mouse / Touch Drawing Handlers for Object Removal
   const getNormPoint = (clientX: number, clientY: number): NormPoint | null => {
     const el = frameRef.current;
     if (!el) return null;
@@ -314,7 +310,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!eraseDrawMode) return;
     e.preventDefault();
     e.stopPropagation();
-    // Pause playback while user circles an object
     if (videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
     }
@@ -552,7 +547,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
           {/* Instant Object Removal Preview Frame Overlay */}
           {removalPreviewUrl && (
-            <div className="absolute inset-0 z-25 bg-black flex items-center justify-center">
+            <div className="absolute inset-0 z-[25] bg-black flex items-center justify-center">
               <img
                 src={removalPreviewUrl}
                 alt="Object removal preview"
@@ -580,7 +575,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 eraseDrawMode ? 'pointer-events-auto cursor-crosshair touch-none' : 'pointer-events-none'
               }`}
             >
-              {/* Saved Regions */}
               {activeRegionsAtTime.map((reg) => {
                 const ptsStr = reg.points.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ');
                 if (reg.tool === 'box' && reg.points.length >= 2) {
@@ -627,7 +621,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 );
               })}
 
-              {/* Live Draft Stroke */}
               {draftPoints.length >= 2 && (
                 eraseTool === 'box' ? (
                   <rect
