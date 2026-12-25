@@ -395,7 +395,6 @@ def _build_studio_effect_filters(
     items: list[StudioEffectItem],
     has_frei0r: bool,
 ) -> list[str]:
-    """Translates timeline-bounded Studio FX into native FFmpeg / frei0r filters."""
     filters: list[str] = []
     for fx in items:
         if not fx.enabled:
@@ -541,6 +540,53 @@ def _build_seamless_audio_chain(
     return "acat"
 
 
+def _extract_trimmed_intermediate(
+    input_video: Path,
+    trimmed_path: Path,
+    keep_ranges: list[TimeRange],
+    ffmpeg_bin: str,
+    script_flag: str,
+    high_prec: bool,
+    job_id: Optional[str],
+) -> Path:
+    """Pre-trims to active keep_ranges so AI FX / object removal skips deleted spans & saves SSD churn."""
+    parts: list[str] = []
+    inputs: list[str] = []
+    for idx, seg in enumerate(keep_ranges):
+        parts.append(f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]")
+        parts.append(f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]")
+        inputs.append(f"[v{idx}][a{idx}]")
+    parts.append(f"{''.join(inputs)}concat=n={len(keep_ranges)}:v=1:a=1[vout][aout]")
+
+    script = trimmed_path.with_suffix(".txt")
+    script.write_text(";\n".join(parts), encoding="utf-8")
+    crf = "10" if high_prec else "15"
+    total_keep = sum(r.end - r.start for r in keep_ranges)
+    try:
+        cmd = [
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(input_video),
+            script_flag, str(script),
+            "-map", "[vout]", "-map", "[aout]?",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", crf, "-pix_fmt", "yuv420p",
+            "-c:a", "pcm_s16le", "-ar", "48000",
+            str(trimmed_path),
+        ]
+        run_ffmpeg_with_progress(
+            cmd=cmd,
+            total_duration=total_keep,
+            job_id=job_id,
+            progress_start=0.0,
+            progress_end=12.0,
+            stage="Pre-trimming active spans for AI FX",
+        )
+        return trimmed_path
+    except Exception:
+        trimmed_path.unlink(missing_ok=True)
+        return input_video
+    finally:
+        script.unlink(missing_ok=True)
+
+
 def render_video(
     input_video: Path,
     output_video: Path,
@@ -595,6 +641,7 @@ def render_video(
     ]
 
     effective_input = input_video
+    temp_trimmed_path: Optional[Path] = None
     temp_inpaint_path: Optional[Path] = None
     temp_fx_path: Optional[Path] = None
     temp_denoised_wav: Optional[Path] = None
@@ -603,10 +650,41 @@ def render_video(
 
     do_inpaint = bool(active_inpaint and HAS_OPENCV and not skip_inpaint_pass)
     do_fx = bool(has_active_fx(video_fx) and HAS_OPENCV and not skip_fx_pass)
+    active_keep_ranges = keep_ranges
+
+    # For long/cut videos, pre-trim to active spans before running heavy OpenCV/LaMa/FX passes
+    total_span = max(0.1, w_end - window_start)
+    kept_span = sum(r.end - r.start for r in keep_ranges)
+    if (do_inpaint or do_fx) and has_audio and kept_span < total_span * 0.85 and len(keep_ranges) <= 40:
+        candidate_trim = output_video.with_suffix(".trimmed.mp4")
+        trimmed = _extract_trimmed_intermediate(
+            input_video=input_video,
+            trimmed_path=candidate_trim,
+            keep_ranges=keep_ranges,
+            ffmpeg_bin=ffmpeg_bin,
+            script_flag=script_flag,
+            high_prec=high_prec,
+            job_id=job_id,
+        )
+        if trimmed != input_video and trimmed.exists():
+            temp_trimmed_path = trimmed
+            effective_input = trimmed
+            cursor = 0.0
+            rebased: list[TimeRange] = []
+            for r in keep_ranges:
+                d = r.end - r.start
+                rebased.append(TimeRange(start=round(cursor, 3), end=round(cursor + d, 3)))
+                cursor += d
+            active_keep_ranges = rebased
+            keep_ranges = rebased
+            duration = cursor
+            window_start = 0.0
+            w_end = cursor
+            render_p_start = min(progress_end, progress_start + 12.0)
 
     if do_inpaint:
         share = 0.30 if do_fx else 0.45
-        mid_progress = progress_start + (progress_end - progress_start) * share
+        mid_progress = render_p_start + (progress_end - render_p_start) * share
         temp_inpaint_path = output_video.with_suffix(".inpaint.mp4")
         effective_input = apply_object_removal_pass(
             input_video=effective_input,
@@ -621,7 +699,7 @@ def render_video(
         render_p_start = mid_progress
 
     if do_fx and video_fx is not None:
-        mid_progress = progress_start + (progress_end - progress_start) * (0.62 if do_inpaint else 0.42)
+        mid_progress = render_p_start + (progress_end - render_p_start) * (0.62 if do_inpaint else 0.42)
         temp_fx_path = output_video.with_suffix(".fx.mp4")
         effective_input = apply_fx_pass(
             input_video=effective_input,
@@ -689,7 +767,7 @@ def render_video(
 
     filter_parts: list[str] = []
     join_overlaps: list[float] = []
-    n_segs = len(keep_ranges)
+    n_segs = len(active_keep_ranges)
 
     src_v_label = "0:v"
     v_pre: list[str] = []
@@ -708,7 +786,7 @@ def render_video(
     punch_scale = float(adjustments.punch_in_scale)
 
     if n_segs == 1:
-        seg = keep_ranges[0]
+        seg = active_keep_ranges[0]
         filter_parts.append(
             f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
         )
@@ -719,7 +797,7 @@ def render_video(
         total_pre_speed = seg.end - seg.start
     elif cut_style == "dissolve" and crossfade_sec >= 0.03:
         norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
-        for idx, seg in enumerate(keep_ranges):
+        for idx, seg in enumerate(active_keep_ranges):
             punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
                 f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
@@ -732,10 +810,10 @@ def render_video(
 
         v_prev = "v0"
         a_prev = "a0"
-        running_dur = keep_ranges[0].end - keep_ranges[0].start
+        running_dur = active_keep_ranges[0].end - active_keep_ranges[0].start
 
         for idx in range(1, n_segs):
-            seg_dur = keep_ranges[idx].end - keep_ranges[idx].start
+            seg_dur = active_keep_ranges[idx].end - active_keep_ranges[idx].start
             d = round(min(crossfade_sec, running_dur / 3.0, seg_dur / 3.0), 4)
             v_out = "vcat" if idx == n_segs - 1 else f"vx{idx}"
             a_out = "acat" if idx == n_segs - 1 else f"ax{idx}"
@@ -764,18 +842,18 @@ def render_video(
         total_pre_speed = running_dur
     elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
         v_inputs: list[str] = []
-        for idx, seg in enumerate(keep_ranges):
+        for idx, seg in enumerate(active_keep_ranges):
             punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
                 f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
             )
             v_inputs.append(f"[v{idx}]")
         filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-        _build_seamless_audio_chain(keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
-        total_pre_speed = sum(r.end - r.start for r in keep_ranges)
+        _build_seamless_audio_chain(active_keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
+        total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
     else:
         concat_inputs: list[str] = []
-        for idx, seg in enumerate(keep_ranges):
+        for idx, seg in enumerate(active_keep_ranges):
             seg_dur = seg.end - seg.start
             punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
@@ -800,7 +878,7 @@ def render_video(
             filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
         else:
             filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-        total_pre_speed = sum(r.end - r.start for r in keep_ranges)
+        total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
 
     effective_duration = total_pre_speed / speed
     v_label = "vcat"
@@ -842,7 +920,7 @@ def render_video(
         v_label = "vref"
 
     v_post: list[str] = _color_filter_chain(adjustments)
-    if video_fx and video_fx.studio_effects:
+    if video_fx and video_fx.studio_effects and temp_trimmed_path is None:
         v_post.extend(_build_studio_effect_filters(video_fx.studio_effects, has_frei0r))
 
     if adjustments.fade_in > 0.05:
@@ -1040,6 +1118,8 @@ def render_video(
             ass_path.unlink(missing_ok=True)
         if png_sub_dir and png_sub_dir.exists():
             shutil.rmtree(png_sub_dir, ignore_errors=True)
+        if temp_trimmed_path and temp_trimmed_path.exists():
+            temp_trimmed_path.unlink(missing_ok=True)
         if temp_inpaint_path and temp_inpaint_path.exists():
             temp_inpaint_path.unlink(missing_ok=True)
         if temp_fx_path and temp_fx_path.exists():
