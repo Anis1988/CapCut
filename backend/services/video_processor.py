@@ -1,11 +1,46 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from models import AudioSettings, SubtitleCue, SubtitleStyle, TimeRange, VideoAdjustments
 from services.subtitle_engine import compute_keep_ranges, remap_subtitles, write_ass_file
+
+_FILTER_SCRIPT_FLAG: Optional[str] = None
+
+
+def detect_filter_script_flag() -> str:
+    """
+    FFmpeg 7.1+ / 8.x / 9.x replaced `-filter_complex_script` with `-/filter_complex`.
+    Detects the installed FFmpeg version once so exports work across FFmpeg 5 through 9+.
+    """
+    global _FILTER_SCRIPT_FLAG
+    if _FILTER_SCRIPT_FLAG is not None:
+        return _FILTER_SCRIPT_FLAG
+
+    try:
+        ver_out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
+        match = re.search(r"ffmpeg version\s+(?:n)?(\d+)\.(\d+)", ver_out)
+        if match:
+            major, minor = int(match.group(1)), int(match.group(2))
+            if major > 7 or (major == 7 and minor >= 1):
+                _FILTER_SCRIPT_FLAG = "-/filter_complex"
+                return _FILTER_SCRIPT_FLAG
+            _FILTER_SCRIPT_FLAG = "-filter_complex_script"
+            return _FILTER_SCRIPT_FLAG
+
+        help_out = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True, text=True
+        ).stdout
+        _FILTER_SCRIPT_FLAG = (
+            "-filter_complex_script" if "-filter_complex_script" in help_out else "-/filter_complex"
+        )
+    except Exception:
+        _FILTER_SCRIPT_FLAG = "-/filter_complex"
+
+    return _FILTER_SCRIPT_FLAG
 
 
 def _resolve_target_dimensions(
@@ -91,6 +126,57 @@ def _color_filter_chain(adj: VideoAdjustments) -> list[str]:
     return filters
 
 
+def _build_seamless_audio_chain(
+    keep_ranges: list[TimeRange],
+    duration: float,
+    crossfade_sec: float,
+    filter_parts: list[str],
+) -> str:
+    """
+    Zero-drift J/L-cut audio micro-crossfade:
+    Borrows `half` seconds from the cut gap on each side of a splice, then overlaps
+    by `2 * half` with `acrossfade`. Output audio duration equals exact video duration
+    with zero A/V drift and zero clicks/pops.
+    """
+    n_segs = len(keep_ranges)
+    if n_segs == 1:
+        seg = keep_ranges[0]
+        filter_parts.append(f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]")
+        return "acat"
+
+    half_overlaps: list[float] = []
+    for i in range(n_segs - 1):
+        curr = keep_ranges[i]
+        nxt = keep_ranges[i + 1]
+        gap = max(0.0, nxt.start - curr.end)
+        curr_dur = curr.end - curr.start
+        nxt_dur = nxt.end - nxt.start
+        half = min(crossfade_sec / 2.0, gap / 2.0, curr_dur / 4.0, nxt_dur / 4.0)
+        half_overlaps.append(round(half, 4) if half >= 0.006 else 0.0)
+
+    for idx, seg in enumerate(keep_ranges):
+        left_pad = half_overlaps[idx - 1] if idx > 0 else 0.0
+        right_pad = half_overlaps[idx] if idx < n_segs - 1 else 0.0
+        a_start = max(0.0, seg.start - left_pad)
+        a_end = min(duration, seg.end + right_pad)
+        filter_parts.append(
+            f"[0:a]atrim=start={a_start:.4f}:end={a_end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+        )
+
+    prev = "a0"
+    for idx in range(1, n_segs):
+        half = half_overlaps[idx - 1]
+        out = "acat" if idx == n_segs - 1 else f"ax{idx}"
+        if half >= 0.006:
+            d = round(2.0 * half, 4)
+            filter_parts.append(f"[{prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{out}]")
+        else:
+            filter_parts.append(f"[{prev}][a{idx}]concat=n=2:v=0:a=1[{out}]")
+        prev = out
+
+    return "acat"
+
+
 def render_video(
     input_video: Path,
     output_video: Path,
@@ -108,33 +194,123 @@ def render_video(
     window_start: float = 0.0,
     window_end: Optional[float] = None,
     music_path: Optional[Path] = None,
+    src_fps: float = 30.0,
 ) -> Path:
-    """Renders an edited video using FFmpeg with cuts, reframe, color, audio, and ASS subtitles."""
+    """
+    Renders an edited video using FFmpeg with seamless cuts, reframe, color,
+    audio enhancement, and synced ASS subtitles. Compatible with FFmpeg 5–9+.
+    """
     w_end = duration if window_end is None else min(duration, window_end)
-    keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges)
+    min_keep = max(0.0, min(1.0, adjustments.min_keep_duration))
+    keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges, min_keep_duration=min_keep)
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
 
     out_w, out_h = _resolve_target_dimensions(src_width, src_height, adjustments.aspect_ratio, resolution)
     speed = max(0.25, min(4.0, adjustments.speed))
-    effective_duration = sum(r.end - r.start for r in keep_ranges) / speed
+    cut_style = adjustments.cut_style
+    crossfade_sec = max(0.0, min(0.25, adjustments.cut_crossfade_ms / 1000.0))
 
     filter_parts: list[str] = []
-    concat_inputs: list[str] = []
-
-    for idx, seg in enumerate(keep_ranges):
-        filter_parts.append(f"[0:v]trim=start={seg.start:.3f}:end={seg.end:.3f},setpts=PTS-STARTPTS[v{idx}]")
-        concat_inputs.append(f"[v{idx}]")
-        if has_audio:
-            filter_parts.append(f"[0:a]atrim=start={seg.start:.3f}:end={seg.end:.3f},asetpts=PTS-STARTPTS[a{idx}]")
-            concat_inputs.append(f"[a{idx}]")
-
+    join_overlaps: list[float] = []
     n_segs = len(keep_ranges)
-    if has_audio:
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
-    else:
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
 
+    if n_segs == 1:
+        seg = keep_ranges[0]
+        filter_parts.append(
+            f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
+        )
+        if has_audio:
+            filter_parts.append(
+                f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
+            )
+        total_pre_speed = seg.end - seg.start
+    elif cut_style == "dissolve" and crossfade_sec >= 0.03:
+        # Paired video xfade + audio acrossfade for ultra-smooth continuation
+        norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
+        for idx, seg in enumerate(keep_ranges):
+            filter_parts.append(
+                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},"
+                f"fps={norm_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
+            )
+            if has_audio:
+                filter_parts.append(
+                    f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+
+        v_prev = "v0"
+        a_prev = "a0"
+        running_dur = keep_ranges[0].end - keep_ranges[0].start
+
+        for idx in range(1, n_segs):
+            seg_dur = keep_ranges[idx].end - keep_ranges[idx].start
+            d = round(min(crossfade_sec, running_dur / 3.0, seg_dur / 3.0), 4)
+            v_out = "vcat" if idx == n_segs - 1 else f"vx{idx}"
+            a_out = "acat" if idx == n_segs - 1 else f"ax{idx}"
+
+            if d >= 0.03:
+                offset = round(max(0.0, running_dur - d), 4)
+                filter_parts.append(
+                    f"[{v_prev}][v{idx}]xfade=transition=fade:duration={d:.4f}:offset={offset:.4f}[{v_out}]"
+                )
+                if has_audio:
+                    filter_parts.append(
+                        f"[{a_prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{a_out}]"
+                    )
+                running_dur = running_dur + seg_dur - d
+                join_overlaps.append(d)
+            else:
+                filter_parts.append(f"[{v_prev}][v{idx}]concat=n=2:v=1:a=0[{v_out}]")
+                if has_audio:
+                    filter_parts.append(f"[{a_prev}][a{idx}]concat=n=2:v=0:a=1[{a_out}]")
+                running_dur = running_dur + seg_dur
+                join_overlaps.append(0.0)
+
+            v_prev = v_out
+            a_prev = a_out
+
+        total_pre_speed = running_dur
+    elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
+        # Crisp frame-accurate video + zero-drift J/L audio crossfade (no pops, natural room tone)
+        v_inputs: list[str] = []
+        for idx, seg in enumerate(keep_ranges):
+            filter_parts.append(
+                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+            )
+            v_inputs.append(f"[v{idx}]")
+        filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
+        _build_seamless_audio_chain(keep_ranges, duration, crossfade_sec, filter_parts)
+        total_pre_speed = sum(r.end - r.start for r in keep_ranges)
+    else:
+        # Classic hard cut (with 8ms de-click micro-fades on audio edges)
+        concat_inputs: list[str] = []
+        for idx, seg in enumerate(keep_ranges):
+            seg_dur = seg.end - seg.start
+            filter_parts.append(
+                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+            )
+            concat_inputs.append(f"[v{idx}]")
+            if has_audio:
+                declick = min(0.008, seg_dur / 4.0)
+                if declick >= 0.003:
+                    fade_out_st = max(0.0, seg_dur - declick)
+                    filter_parts.append(
+                        f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS,"
+                        f"afade=t=in:st=0:d={declick:.4f},afade=t=out:st={fade_out_st:.4f}:d={declick:.4f}[a{idx}]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
+                concat_inputs.append(f"[a{idx}]")
+
+        if has_audio:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
+        else:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
+        total_pre_speed = sum(r.end - r.start for r in keep_ranges)
+
+    effective_duration = total_pre_speed / speed
     v_label = "vcat"
 
     # Speed adjustment
@@ -177,10 +353,12 @@ def render_video(
         st_out = max(0.0, effective_duration - adjustments.fade_out)
         v_post.append(f"fade=t=out:st={st_out:.2f}:d={adjustments.fade_out:.2f}")
 
-    # Burn-in ASS subtitles
+    # Burn-in ASS subtitles (re-timed for cuts & dissolve overlaps)
     ass_path: Optional[Path] = None
     if burn_subtitles and subtitle_style.enabled and subtitles:
-        remapped = remap_subtitles(subtitles, keep_ranges, speed=speed)
+        remapped = remap_subtitles(
+            subtitles, keep_ranges, speed=speed, join_overlaps=join_overlaps or None
+        )
         if remapped:
             ass_path = output_video.with_suffix(".ass")
             write_ass_file(remapped, subtitle_style, ass_path, play_res_x=out_w, play_res_y=out_h)
@@ -227,15 +405,15 @@ def render_video(
         else:
             a_label = "abgm"
 
-    # Write filtergraph to script file to avoid OS arg length limits on videos with many cuts
     filter_script = output_video.with_suffix(".filter.txt")
     filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
+    script_flag = detect_filter_script_flag()
 
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(input_video)]
     if use_music:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
 
-    cmd.extend(["-filter_complex_script", str(filter_script), "-map", f"[{v_label}]"])
+    cmd.extend([script_flag, str(filter_script), "-map", f"[{v_label}]"])
     if a_label:
         cmd.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", "192k"])
     else:

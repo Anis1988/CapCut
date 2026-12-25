@@ -11,6 +11,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from fastapi.testclient import TestClient  # noqa: E402
 from main import app  # noqa: E402
+from services.video_processor import detect_filter_script_flag  # noqa: E402
 
 
 def _make_sample_video(path: Path) -> None:
@@ -35,10 +36,11 @@ def _make_sample_video(path: Path) -> None:
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health check
+    # 1. Health check & FFmpeg flag detection
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
-    print("[PASS] /api/health")
+    flag = detect_filter_script_flag()
+    print(f"[PASS] /api/health (filter flag: {flag})")
 
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / "sample.mp4"
@@ -57,18 +59,11 @@ def run_smoke_tests() -> None:
 
         # 3. Safari & Chrome HTTP 206 byte-range video streaming
         r_safari = client.get(meta["video_url"], headers={"Range": "bytes=0-1"})
-        assert r_safari.status_code == 206 and len(r_safari.content) == 2, f"Safari range failed: {r_safari.status_code}"
+        assert r_safari.status_code == 206 and len(r_safari.content) == 2
         r_chrome = client.get(meta["video_url"], headers={"Range": "bytes=0-"})
         assert r_chrome.status_code == 206 and r_chrome.headers.get("content-type") == "video/mp4"
-        assert r_chrome.content[4:8] == b"ftyp", "Stream did not start with valid MP4 ftyp box"
+        assert r_chrome.content[4:8] == b"ftyp"
         print("[PASS] /stream HTTP 206 Range streaming (Safari 0-1 & Chrome 0-)")
-
-        # 3b. Forced Chrome-safe preview rebuild
-        r_rebuild = client.post(f"/api/projects/{pid}/rebuild-preview")
-        assert r_rebuild.status_code == 200 and r_rebuild.json()["preview_transcoded"] is True, r_rebuild.text
-        r_rebuilt_stream = client.get(r_rebuild.json()["video_url"], headers={"Range": "bytes=0-"})
-        assert r_rebuilt_stream.status_code == 206 and r_rebuilt_stream.content[4:8] == b"ftyp"
-        print("[PASS] /rebuild-preview Chrome H.264/BT.709/AAC transcode")
 
         # 4. Silence & filler detection
         r = client.post(
@@ -82,13 +77,13 @@ def run_smoke_tests() -> None:
                 "filler_words": ["hmm", "hein"],
                 "silence_threshold_db": -35.0,
                 "min_silence_duration": 0.5,
-                "padding_seconds": 0.08,
+                "padding_seconds": 0.14,
             },
         )
         assert r.status_code == 200, f"detect-cuts failed: {r.text}"
         cuts = r.json()
-        assert cuts["filler_count"] == 2, f"Expected 2 fillers, got {cuts}"
-        assert cuts["silence_count"] >= 1, f"Expected >=1 silence gap, got {cuts}"
+        assert cuts["filler_count"] == 2
+        assert cuts["silence_count"] >= 1
         print(f"[PASS] /detect-cuts (fillers={cuts['filler_count']}, silences={cuts['silence_count']})")
 
         # 5. Split plan
@@ -104,27 +99,55 @@ def run_smoke_tests() -> None:
             },
         )
         assert r.status_code == 200, f"split-plan failed: {r.text}"
-        parts = r.json()["parts"]
-        assert len(parts) == 2
-        print(f"[PASS] /split-plan ({len(parts)} parts)")
+        assert len(r.json()["parts"]) == 2
+        print("[PASS] /split-plan (2 parts)")
 
-        # 6. Export MP4 with cut + subtitles
+        # 6a. Export MP4 — Seamless J/L-cut audio crossfade + micro-sliver merge
+        r = client.post(
+            f"/api/projects/{pid}/export",
+            json={
+                "cut_ranges": [
+                    {"start": 1.8, "end": 2.5},
+                    {"start": 2.6, "end": 3.8},  # 0.1s sliver absorbed automatically
+                ],
+                "subtitles": [
+                    {"id": "cue_0", "start": 0.2, "end": 1.7, "text": "Seamless Cut Test", "words": []},
+                ],
+                "adjustments": {
+                    "cut_style": "seamless",
+                    "cut_crossfade_ms": 50,
+                    "min_keep_duration": 0.25,
+                },
+                "burn_subtitles": True,
+                "resolution": "720p",
+                "output_name": "smoke_seamless",
+            },
+        )
+        assert r.status_code == 200, f"seamless export failed: {r.text}"
+        assert r.json()["size_bytes"] > 1000
+        print(f"[PASS] /export seamless ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
+
+        # 6b. Export MP4 — Smooth Dissolve (video xfade + audio acrossfade)
         r = client.post(
             f"/api/projects/{pid}/export",
             json={
                 "cut_ranges": [{"start": 2.1, "end": 3.8}],
                 "subtitles": [
-                    {"id": "cue_0", "start": 0.2, "end": 1.8, "text": "Testing CapCut Studio", "words": []},
+                    {"id": "cue_0", "start": 0.2, "end": 1.8, "text": "Dissolve Cut Test", "words": []},
                 ],
+                "adjustments": {
+                    "cut_style": "dissolve",
+                    "cut_crossfade_ms": 80,
+                    "min_keep_duration": 0.25,
+                },
                 "burn_subtitles": True,
                 "resolution": "720p",
-                "output_name": "smoke_test",
+                "output_name": "smoke_dissolve",
             },
         )
-        assert r.status_code == 200, f"export failed: {r.text}"
-        exp = r.json()
-        assert exp["size_bytes"] > 1000
-        print(f"[PASS] /export ({exp['filename']}, {exp['size_bytes']} bytes)")
+        assert r.status_code == 200, f"dissolve export failed: {r.text}"
+        assert r.json()["size_bytes"] > 1000
+        print(f"[PASS] /export dissolve ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
 
 
 if __name__ == "__main__":

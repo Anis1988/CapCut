@@ -24,9 +24,14 @@ def compute_keep_ranges(
     start: float,
     end: float,
     cut_ranges: list[TimeRange],
+    min_keep_duration: float = 0.25,
 ) -> list[TimeRange]:
-    """Returns kept intervals within [start, end] after subtracting cut_ranges."""
-    merged_cuts = merge_ranges(cut_ranges)
+    """
+    Returns kept intervals within [start, end] after subtracting cut_ranges.
+    Absorbs tiny micro-slivers shorter than min_keep_duration trapped between cuts
+    (e.g. a 100ms breath blip between a silence and 'hmm') for natural continuation.
+    """
+    merged_cuts = merge_ranges(cut_ranges, min_gap=max(0.02, min_keep_duration))
     cursor = start
     keeps: list[TimeRange] = []
 
@@ -42,6 +47,12 @@ def compute_keep_ranges(
     if end > cursor + 0.03:
         keeps.append(TimeRange(start=round(cursor, 3), end=round(end, 3)))
 
+    # Drop any ultra-short leading/trailing fragments if longer segments exist
+    if len(keeps) > 1 and min_keep_duration > 0.05:
+        filtered = [k for k in keeps if (k.end - k.start) >= min_keep_duration]
+        if filtered:
+            keeps = filtered
+
     return keeps
 
 
@@ -50,13 +61,17 @@ def _map_interval_to_output(
     src_end: float,
     keep_ranges: list[TimeRange],
     speed: float = 1.0,
+    join_overlaps: Optional[list[float]] = None,
 ) -> Optional[tuple[float, float]]:
-    """Maps a source interval [src_start, src_end] onto the concatenated output timeline."""
+    """Maps a source interval [src_start, src_end] onto the concatenated/blended output timeline."""
     out_cursor = 0.0
     mapped_start: Optional[float] = None
     mapped_end: Optional[float] = None
 
-    for seg in keep_ranges:
+    for idx, seg in enumerate(keep_ranges):
+        if idx > 0 and join_overlaps and (idx - 1) < len(join_overlaps):
+            out_cursor = max(0.0, out_cursor - join_overlaps[idx - 1])
+
         seg_len = seg.end - seg.start
         overlap_s = max(src_start, seg.start)
         overlap_e = min(src_end, seg.end)
@@ -77,6 +92,7 @@ def remap_subtitles(
     subtitles: list[SubtitleCue],
     keep_ranges: list[TimeRange],
     speed: float = 1.0,
+    join_overlaps: Optional[list[float]] = None,
 ) -> list[SubtitleCue]:
     """Re-times all subtitles and word tokens to stay synced after cutting fillers/silences."""
     remapped: list[SubtitleCue] = []
@@ -86,7 +102,9 @@ def remap_subtitles(
             for w in cue.words:
                 if w.deleted:
                     continue
-                mapped = _map_interval_to_output(w.start, w.end, keep_ranges, speed=speed)
+                mapped = _map_interval_to_output(
+                    w.start, w.end, keep_ranges, speed=speed, join_overlaps=join_overlaps
+                )
                 if mapped:
                     kept_words.append(
                         w.model_copy(update={"start": mapped[0], "end": mapped[1]})
@@ -103,7 +121,9 @@ def remap_subtitles(
                 )
             )
         else:
-            mapped = _map_interval_to_output(cue.start, cue.end, keep_ranges, speed=speed)
+            mapped = _map_interval_to_output(
+                cue.start, cue.end, keep_ranges, speed=speed, join_overlaps=join_overlaps
+            )
             if not mapped:
                 continue
             remapped.append(
@@ -230,7 +250,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if not cue.text.strip():
             continue
 
-        # Word-by-word highlight animation for Hormozi & Karaoke presets
         if style.preset in ("hormozi", "karaoke") and cue.words:
             for active_idx, active_word in enumerate(cue.words):
                 w_start = active_word.start
@@ -246,7 +265,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     token = _escape_ass_text(token)
                     if idx == active_idx:
                         if style.preset == "hormozi":
-                            rendered_tokens.append(f"{{\\c{highlight}\\fscx112\\fscy112}}{token}{{\\c{primary}\\fscx100\\fscy100}}")
+                            rendered_tokens.append(
+                                f"{{\\c{highlight}\\fscx112\\fscy112}}{token}{{\\c{primary}\\fscx100\\fscy100}}"
+                            )
                         else:
                             rendered_tokens.append(f"{{\\c{highlight}}}{token}{{\\c{primary}}}")
                     else:

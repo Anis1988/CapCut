@@ -61,6 +61,10 @@ class VideoAdjustments(BaseModel):
     reframe_mode: Literal["crop", "blur", "fit"] = "crop"
     fade_in: float = 0.0     # seconds
     fade_out: float = 0.0    # seconds
+    # Natural cut continuation settings
+    cut_style: Literal["seamless", "dissolve", "hard"] = "seamless"
+    cut_crossfade_ms: int = 50       # 0 to 200 ms audio/video blend at cut joins
+    min_keep_duration: float = 0.25  # absorbs tiny glitch slivers shorter than this
 
 
 class AudioSettings(BaseModel):
@@ -100,7 +104,7 @@ class TranscribeRequest(BaseModel):
     )
     silence_threshold_db: float = -35.0
     min_silence_duration: float = 0.55
-    padding_seconds: float = 0.08
+    padding_seconds: float = 0.14
     max_words_per_cue: int = 4
 
 
@@ -109,7 +113,7 @@ class DetectCutsRequest(BaseModel):
     filler_words: list[str] = Field(default_factory=list)
     silence_threshold_db: float = -35.0
     min_silence_duration: float = 0.55
-    padding_seconds: float = 0.08
+    padding_seconds: float = 0.14
 
 
 class TranscribeResponse(BaseModel):
