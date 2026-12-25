@@ -31,6 +31,37 @@ class RemovalRegion(BaseModel):
     enabled: bool = True
 
 
+class MakeupSettings(BaseModel):
+    enabled: bool = False
+    preset: Literal["custom", "natural", "soft_glam", "studio", "bold_lip"] = "natural"
+    skin_smooth: float = Field(default=0.45, ge=0.0, le=1.0)
+    lip_intensity: float = Field(default=0.35, ge=0.0, le=1.0)
+    lip_color: str = "#C94A5A"
+    blush_intensity: float = Field(default=0.25, ge=0.0, le=1.0)
+    blush_color: str = "#E87A86"
+    eye_brighten: float = Field(default=0.25, ge=0.0, le=1.0)
+
+
+class BackgroundEffectSettings(BaseModel):
+    mode: Literal["none", "bokeh", "bw_bg", "studio_dim", "neon_aura", "color_bg"] = "none"
+    blur_strength: float = Field(default=0.6, ge=0.1, le=1.0)
+    bg_color: str = "#111827"
+    aura_color: str = "#22D3EE"
+
+
+class ParticleEffectSettings(BaseModel):
+    effect: Literal["none", "sparkles", "bokeh_orbs", "hearts", "confetti", "snow"] = "none"
+    density: float = Field(default=0.5, ge=0.1, le=1.0)
+    behind_person: bool = False
+    seed: int = 42
+
+
+class VideoFxSettings(BaseModel):
+    makeup: MakeupSettings = Field(default_factory=MakeupSettings)
+    background: BackgroundEffectSettings = Field(default_factory=BackgroundEffectSettings)
+    particles: ParticleEffectSettings = Field(default_factory=ParticleEffectSettings)
+
+
 class WordToken(BaseModel):
     id: str
     text: str
@@ -270,6 +301,11 @@ class RemovalPreviewRequest(BaseModel):
     regions: list[RemovalRegion] = Field(default_factory=list)
 
 
+class FxPreviewRequest(BaseModel):
+    timestamp: float = 0.0
+    video_fx: VideoFxSettings = Field(default_factory=VideoFxSettings)
+
+
 class SplitPlanRequest(BaseModel):
     mode: Literal["duration", "parts"] = "duration"
     target_duration: float = 60.0
@@ -304,6 +340,7 @@ class ExportRequest(BaseModel):
     audio: AudioSettings = Field(default_factory=AudioSettings)
     removal_regions: list[RemovalRegion] = Field(default_factory=list)
     reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
+    video_fx: VideoFxSettings = Field(default_factory=VideoFxSettings)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
     output_name: str = "edited_video"
@@ -319,6 +356,7 @@ class ExportSplitsRequest(BaseModel):
     audio: AudioSettings = Field(default_factory=AudioSettings)
     removal_regions: list[RemovalRegion] = Field(default_factory=list)
     reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
+    video_fx: VideoFxSettings = Field(default_factory=VideoFxSettings)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
     parallel_workers: int = Field(default=4, ge=1, le=6)
