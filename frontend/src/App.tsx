@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useStore } from 'zustand';
 import {
   AlertCircle,
   Eraser,
@@ -42,7 +43,9 @@ import { SubtitlesTab } from './components/SubtitlesTab';
 import { Timeline } from './components/Timeline';
 import { TopBar } from './components/TopBar';
 import { VideoPreview } from './components/VideoPreview';
+import { useEditorStore } from './store/useEditorStore';
 import {
+  AsrEngine,
   AudioSettings,
   DEFAULT_ADJUSTMENTS,
   DEFAULT_AUDIO,
@@ -69,6 +72,7 @@ import {
   SplitPart,
   SubtitleCue,
   SubtitleStyle,
+  VadMode,
   VideoAdjustments,
   WordToken,
 } from './types/editor';
@@ -77,14 +81,6 @@ import {
   computeEffectiveDuration,
   rebuildSubtitleCuesFromWords,
 } from './utils/time';
-
-interface HistorySnapshot {
-  words: WordToken[];
-  silences: SilenceGap[];
-  retakes: RetakeGroup[];
-  manualSegments: ManualSegment[];
-  subtitles: SubtitleCue[];
-}
 
 const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
   { id: 'smart-cut', label: 'Smart Cut', icon: <Sparkles className="w-3.5 h-3.5" /> },
@@ -101,6 +97,33 @@ export default function App() {
   const cancelExportRef = useRef<(() => Promise<void>) | null>(null);
   const cancelSplitsRef = useRef<(() => Promise<void>) | null>(null);
   const skipNextAutoSaveRef = useRef(false);
+
+  // Zustand + Zundo centralized editable state with automatic Undo/Redo
+  const words = useEditorStore((s) => s.words);
+  const silences = useEditorStore((s) => s.silences);
+  const retakes = useEditorStore((s) => s.retakes);
+  const manualSegments = useEditorStore((s) => s.manualSegments);
+  const subtitles = useEditorStore((s) => s.subtitles);
+  const removalRegions = useEditorStore((s) => s.removalRegions);
+
+  const setWords = useEditorStore((s) => s.setWords);
+  const setSilences = useEditorStore((s) => s.setSilences);
+  const setManualSegments = useEditorStore((s) => s.setManualSegments);
+  const setSubtitles = useEditorStore((s) => s.setSubtitles);
+  const setRemovalRegions = useEditorStore((s) => s.setRemovalRegions);
+  const applyBatch = useEditorStore((s) => s.applyBatch);
+  const resetEditable = useEditorStore((s) => s.resetEditable);
+
+  const pastCount = useStore(useEditorStore.temporal, (s) => s.pastStates.length);
+  const futureCount = useStore(useEditorStore.temporal, (s) => s.futureStates.length);
+
+  const handleUndo = useCallback(() => {
+    useEditorStore.temporal.getState().undo();
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    useEditorStore.temporal.getState().redo();
+  }, []);
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [project, setProject] = useState<ProjectMetadata | null>(null);
@@ -122,14 +145,9 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
-
-  // Editing state
-  const [words, setWords] = useState<WordToken[]>([]);
-  const [silences, setSilences] = useState<SilenceGap[]>([]);
-  const [retakes, setRetakes] = useState<RetakeGroup[]>([]);
-  const [manualSegments, setManualSegments] = useState<ManualSegment[]>([]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
-  const [subtitles, setSubtitles] = useState<SubtitleCue[]>([]);
+
+  // Style & settings state
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE);
   const [adjustments, setAdjustments] = useState<VideoAdjustments>(DEFAULT_ADJUSTMENTS);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO);
@@ -137,6 +155,8 @@ export default function App() {
   // Smart Cut & SSE transcription state
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
+  const [vadUsed, setVadUsed] = useState<string | null>(null);
+  const [vadMode, setVadMode] = useState<VadMode>('silero');
   const [fillerWords, setFillerWords] = useState<string[]>(DEFAULT_FILLER_WORDS);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(-35);
   const [minSilenceDuration, setMinSilenceDuration] = useState(0.55);
@@ -163,8 +183,7 @@ export default function App() {
   const [eraseDrawMode, setEraseDrawMode] = useState(false);
   const [eraseTool, setEraseTool] = useState<RemovalTool>('lasso');
   const [eraseBrushSize, setEraseBrushSize] = useState(0.04);
-  const [eraseDefaultMethod, setEraseDefaultMethod] = useState<RemovalMethod>('inpaint');
-  const [removalRegions, setRemovalRegions] = useState<RemovalRegion[]>([]);
+  const [eraseDefaultMethod, setEraseDefaultMethod] = useState<RemovalMethod>('lama');
   const [isPreviewingRemoval, setIsPreviewingRemoval] = useState(false);
   const [removalPreviewUrl, setRemovalPreviewUrl] = useState<string | null>(null);
 
@@ -173,10 +192,6 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<JobProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportVideoResult | null>(null);
-
-  // Undo / Redo stacks
-  const [undoStack, setUndoStack] = useState<HistorySnapshot[]>([]);
-  const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
   const refreshProjects = useCallback(async () => {
     setLoadingProjects(true);
@@ -190,13 +205,15 @@ export default function App() {
     }
   }, []);
 
-  // Verify backend capabilities on mount
   useEffect(() => {
     checkHealth()
       .then((res) => {
         setHealth(res);
         if (!res.ffmpeg) {
           setErrorBanner('FFmpeg was not detected by the backend. Install it with: brew install ffmpeg');
+        }
+        if (!res.lama_inpainting) {
+          setEraseDefaultMethod('inpaint');
         }
       })
       .catch(() => {
@@ -207,7 +224,7 @@ export default function App() {
     refreshProjects();
   }, [refreshProjects]);
 
-  // Debounced Project Auto-Save (saves all edits to backend/storage/<id>/state.json)
+  // Debounced Project Auto-Save
   useEffect(() => {
     if (!project) return;
     if (skipNextAutoSaveRef.current) {
@@ -228,6 +245,8 @@ export default function App() {
         audio,
         detectedLanguage,
         engineUsed,
+        vadUsed,
+        vadMode,
         fillerWords,
         silenceThresholdDb,
         minSilenceDuration,
@@ -257,6 +276,8 @@ export default function App() {
     audio,
     detectedLanguage,
     engineUsed,
+    vadUsed,
+    vadMode,
     fillerWords,
     silenceThresholdDb,
     minSilenceDuration,
@@ -268,42 +289,6 @@ export default function App() {
     removalRegions,
     showSafeZone,
   ]);
-
-  const pushHistory = useCallback(() => {
-    setUndoStack((prev) => [
-      ...prev.slice(-29),
-      { words, silences, retakes, manualSegments, subtitles },
-    ]);
-    setRedoStack([]);
-  }, [words, silences, retakes, manualSegments, subtitles]);
-
-  const handleUndo = useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((r) => [...r, { words, silences, retakes, manualSegments, subtitles }]);
-      setWords(last.words);
-      setSilences(last.silences);
-      setRetakes(last.retakes);
-      setManualSegments(last.manualSegments);
-      setSubtitles(last.subtitles);
-      return prev.slice(0, -1);
-    });
-  }, [words, silences, retakes, manualSegments, subtitles]);
-
-  const handleRedo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[prev.length - 1];
-      setUndoStack((u) => [...u, { words, silences, retakes, manualSegments, subtitles }]);
-      setWords(next.words);
-      setSilences(next.silences);
-      setRetakes(next.retakes);
-      setManualSegments(next.manualSegments);
-      setSubtitles(next.subtitles);
-      return prev.slice(0, -1);
-    });
-  }, [words, silences, retakes, manualSegments, subtitles]);
 
   const cutRanges = useMemo(
     () => collectAllCutRanges(words, silences, manualSegments, adjustments.min_keep_duration),
@@ -332,7 +317,6 @@ export default function App() {
     const targetIdx = manualSegments.findIndex((s) => t > s.start + 0.1 && t < s.end - 0.1);
     if (targetIdx === -1) return;
 
-    pushHistory();
     const seg = manualSegments[targetIdx];
     const left: ManualSegment = { id: `seg_${Date.now()}_a`, start: seg.start, end: t, deleted: seg.deleted };
     const right: ManualSegment = { id: `seg_${Date.now()}_b`, start: t, end: seg.end, deleted: seg.deleted };
@@ -340,9 +324,8 @@ export default function App() {
     updated.splice(targetIdx, 1, left, right);
     setManualSegments(updated);
     setSelectedSegmentId(right.id);
-  }, [project, currentTime, manualSegments, pushHistory]);
+  }, [project, currentTime, manualSegments, setManualSegments]);
 
-  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
@@ -379,28 +362,23 @@ export default function App() {
     setProject(meta);
     setCurrentTime(0);
     setIsPlaying(false);
-    setWords([]);
-    setSilences([]);
-    setRetakes([]);
-    setSubtitles([]);
+    resetEditable(meta.duration);
+    useEditorStore.temporal.getState().clear();
     setHighlights([]);
     setSplitParts([]);
     setReframeKeyframes([]);
     setReframeMeta(null);
-    setRemovalRegions([]);
     setRemovalPreviewUrl(null);
     setEraseDrawMode(false);
     setExportedSplitsResult(null);
     setExportResult(null);
     setDetectedLanguage(null);
     setEngineUsed(null);
-    setUndoStack([]);
-    setRedoStack([]);
+    setVadUsed(null);
     setAdjustments(DEFAULT_ADJUSTMENTS);
     setAudio(DEFAULT_AUDIO);
     setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
     setShowSafeZone(false);
-    setManualSegments([{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }]);
     setSelectedSegmentId(null);
   };
 
@@ -428,13 +406,21 @@ export default function App() {
 
       if (state && typeof state === 'object') {
         const s = state as Record<string, unknown>;
-        if (Array.isArray(s.words)) setWords(s.words as WordToken[]);
-        if (Array.isArray(s.silences)) setSilences(s.silences as SilenceGap[]);
-        if (Array.isArray(s.retakes)) setRetakes(s.retakes as RetakeGroup[]);
-        if (Array.isArray(s.manualSegments) && s.manualSegments.length > 0) {
-          setManualSegments(s.manualSegments as ManualSegment[]);
-        }
-        if (Array.isArray(s.subtitles)) setSubtitles(s.subtitles as SubtitleCue[]);
+        applyBatch({
+          words: Array.isArray(s.words) ? (s.words as WordToken[]) : [],
+          silences: Array.isArray(s.silences) ? (s.silences as SilenceGap[]) : [],
+          retakes: Array.isArray(s.retakes) ? (s.retakes as RetakeGroup[]) : [],
+          manualSegments:
+            Array.isArray(s.manualSegments) && s.manualSegments.length > 0
+              ? (s.manualSegments as ManualSegment[])
+              : [{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }],
+          subtitles: Array.isArray(s.subtitles) ? (s.subtitles as SubtitleCue[]) : [],
+          removalRegions: Array.isArray(s.removalRegions)
+            ? (s.removalRegions as RemovalRegion[])
+            : [],
+        });
+        useEditorStore.temporal.getState().clear();
+
         if (s.subtitleStyle && typeof s.subtitleStyle === 'object') {
           setSubtitleStyle({ ...DEFAULT_SUBTITLE_STYLE, ...(s.subtitleStyle as Partial<SubtitleStyle>) });
         }
@@ -446,6 +432,8 @@ export default function App() {
         }
         if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
+        if (typeof s.vadUsed === 'string') setVadUsed(s.vadUsed);
+        if (s.vadMode === 'silero' || s.vadMode === 'db') setVadMode(s.vadMode);
         if (Array.isArray(s.fillerWords)) setFillerWords(s.fillerWords as string[]);
         if (typeof s.silenceThresholdDb === 'number') setSilenceThresholdDb(s.silenceThresholdDb);
         if (typeof s.minSilenceDuration === 'number') setMinSilenceDuration(s.minSilenceDuration);
@@ -456,7 +444,6 @@ export default function App() {
         if (s.reframeMeta && typeof s.reframeMeta === 'object') {
           setReframeMeta(s.reframeMeta as { detector: string; faceHits: number });
         }
-        if (Array.isArray(s.removalRegions)) setRemovalRegions(s.removalRegions as RemovalRegion[]);
         if (typeof s.showSafeZone === 'boolean') setShowSafeZone(s.showSafeZone);
       }
       setSaveStatus('saved');
@@ -469,9 +456,7 @@ export default function App() {
   const handleDeleteSavedProject = async (projectId: string) => {
     try {
       await deleteProject(projectId);
-      if (project?.project_id === projectId) {
-        setProject(null);
-      }
+      if (project?.project_id === projectId) setProject(null);
       refreshProjects();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to delete project.');
@@ -501,11 +486,10 @@ export default function App() {
     }
   };
 
-  // SSE Live Transcription Job + Cancel
   const handleTranscribe = async (
     language: string | null,
     modelSize: 'tiny' | 'base' | 'small' | 'medium',
-    engine: 'auto' | 'mlx' | 'faster-whisper',
+    engine: AsrEngine,
   ) => {
     if (!project) return;
     setErrorBanner(null);
@@ -516,6 +500,7 @@ export default function App() {
         language,
         model_size: modelSize,
         engine,
+        vad_mode: vadMode,
         filler_words: fillerWords,
         silence_threshold_db: silenceThresholdDb,
         min_silence_duration: minSilenceDuration,
@@ -525,13 +510,15 @@ export default function App() {
       const sub = subscribeJob<TranscribeResult>(job_id, (info) => setTranscribeProgress(info));
       cancelTranscribeRef.current = sub.cancel;
       const res = await sub.promise;
-      pushHistory();
       setDetectedLanguage(res.language);
       setEngineUsed(res.engine_used);
-      setWords(res.words);
-      setSilences(res.silences);
-      setRetakes(res.retakes || []);
-      setSubtitles(res.subtitles);
+      setVadUsed(res.vad_used);
+      applyBatch({
+        words: res.words,
+        silences: res.silences,
+        retakes: res.retakes || [],
+        subtitles: res.subtitles,
+      });
     } catch (err) {
       if (err instanceof Error && err.message !== 'CANCELLED') {
         setErrorBanner(err.message);
@@ -551,14 +538,17 @@ export default function App() {
       const res = await detectCuts(project.project_id, {
         words,
         filler_words: fillerWords,
+        vad_mode: vadMode,
         silence_threshold_db: silenceThresholdDb,
         min_silence_duration: minSilenceDuration,
         padding_seconds: paddingSeconds,
       });
-      pushHistory();
-      setWords(res.words);
-      setSilences(res.silences);
-      setRetakes(res.retakes || []);
+      setVadUsed(res.vad_used);
+      applyBatch({
+        words: res.words,
+        silences: res.silences,
+        retakes: res.retakes || [],
+      });
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Cut detection failed.');
     } finally {
@@ -567,71 +557,81 @@ export default function App() {
   };
 
   const handleToggleWordDelete = (wordId: string) => {
-    pushHistory();
     const nextWords = words.map((w) => (w.id === wordId ? { ...w, deleted: !w.deleted } : w));
-    setWords(nextWords);
-    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+    applyBatch({
+      words: nextWords,
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
   };
 
   const handleToggleSilenceDelete = (silenceId: string) => {
-    pushHistory();
     setSilences((prev) => prev.map((s) => (s.id === silenceId ? { ...s, deleted: !s.deleted } : s)));
+  };
+
+  const handleUpdateSilenceRange = (silenceId: string, cutStart: number, cutEnd: number) => {
+    setSilences((prev) =>
+      prev.map((s) =>
+        s.id === silenceId ? { ...s, cut_start: cutStart, cut_end: cutEnd } : s,
+      ),
+    );
   };
 
   const handleToggleRetakeDelete = (retakeId: string) => {
     const target = retakes.find((r) => r.id === retakeId);
     if (!target) return;
-    pushHistory();
     const nextDeleted = !target.deleted;
     const idSet = new Set(target.word_ids);
     const nextWords = words.map((w) => (idSet.has(w.id) ? { ...w, deleted: nextDeleted } : w));
-    setWords(nextWords);
-    setRetakes((prev) => prev.map((r) => (r.id === retakeId ? { ...r, deleted: nextDeleted } : r)));
-    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+    applyBatch({
+      words: nextWords,
+      retakes: retakes.map((r) => (r.id === retakeId ? { ...r, deleted: nextDeleted } : r)),
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
   };
 
   const handleAutoCutFillers = () => {
-    pushHistory();
     const nextWords = words.map((w) => (w.is_filler ? { ...w, deleted: true } : w));
-    setWords(nextWords);
-    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+    applyBatch({
+      words: nextWords,
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
   };
 
   const handleAutoCutRetakes = () => {
     if (retakes.length === 0) return;
-    pushHistory();
     const allRetakeIds = new Set(retakes.flatMap((r) => r.word_ids));
     const nextWords = words.map((w) => (allRetakeIds.has(w.id) ? { ...w, deleted: true } : w));
-    setWords(nextWords);
-    setRetakes((prev) => prev.map((r) => ({ ...r, deleted: true })));
-    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+    applyBatch({
+      words: nextWords,
+      retakes: retakes.map((r) => ({ ...r, deleted: true })),
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
   };
 
   const handleAutoCutSilences = () => {
-    pushHistory();
     setSilences((prev) => prev.map((s) => ({ ...s, deleted: true })));
   };
 
   const handleRestoreAllCuts = () => {
-    pushHistory();
     const restoredWords = words.map((w) => ({ ...w, deleted: false }));
-    setWords(restoredWords);
-    setSilences((prev) => prev.map((s) => ({ ...s, deleted: false })));
-    setRetakes((prev) => prev.map((r) => ({ ...r, deleted: false })));
-    setManualSegments((prev) => prev.map((m) => ({ ...m, deleted: false })));
-    if (restoredWords.length > 0) {
-      setSubtitles(rebuildSubtitleCuesFromWords(restoredWords, subtitleStyle.max_words_per_line));
-    }
+    applyBatch({
+      words: restoredWords,
+      silences: silences.map((s) => ({ ...s, deleted: false })),
+      retakes: retakes.map((r) => ({ ...r, deleted: false })),
+      manualSegments: manualSegments.map((m) => ({ ...m, deleted: false })),
+      subtitles:
+        restoredWords.length > 0
+          ? rebuildSubtitleCuesFromWords(restoredWords, subtitleStyle.max_words_per_line)
+          : subtitles,
+    });
   };
 
   const handleToggleDeleteSegment = (segId: string) => {
-    pushHistory();
     setManualSegments((prev) =>
       prev.map((s) => (s.id === segId ? { ...s, deleted: !s.deleted } : s)),
     );
   };
 
-  // AI Highlight Finder
   const handleFindHighlights = async (cfg: { targetDuration: number; maxClips: number }) => {
     if (!project) return;
     setErrorBanner(null);
@@ -696,7 +696,6 @@ export default function App() {
     }
   };
 
-  // Parallel Batch Split Export with SSE live progress + Cancel
   const handleExportSplits = async (cfg: {
     applyEdits: boolean;
     burnSubtitles: boolean;
@@ -738,7 +737,6 @@ export default function App() {
     }
   };
 
-  // SSE Single Video Export + Cancel
   const handleExportVideo = async (cfg: {
     outputName: string;
     resolution: ResolutionOption;
@@ -777,7 +775,6 @@ export default function App() {
     }
   };
 
-  // Platform Export Preset Application
   const handleApplyPreset = (preset: ExportPresetConfig) => {
     setAdjustments((prev) => ({
       ...prev,
@@ -797,7 +794,6 @@ export default function App() {
     setShowSafeZone(preset.safe_zone);
   };
 
-  // Smart Auto-Reframe Tracking
   const handleRunSmartReframe = async () => {
     if (!project) return;
     setErrorBanner(null);
@@ -822,7 +818,6 @@ export default function App() {
     }
   };
 
-  // Object Removal Handlers
   const handleAddRemovalRegion = (points: NormPoint[]) => {
     if (!project) return;
     const nextIdx = removalRegions.length + 1;
@@ -835,6 +830,8 @@ export default function App() {
       start: 0,
       end: project.duration,
       method: eraseDefaultMethod,
+      track_motion: false,
+      anchor_time: Number(currentTime.toFixed(2)),
       enabled: true,
     };
     setRemovalRegions((prev) => [...prev, reg]);
@@ -884,8 +881,8 @@ export default function App() {
         aspectRatio={adjustments.aspect_ratio}
         showSafeZone={showSafeZone}
         saveStatus={saveStatus}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
+        canUndo={pastCount > 0}
+        canRedo={futureCount > 0}
         onAspectRatioChange={(ratio) =>
           setAdjustments((prev) => ({ ...prev, aspect_ratio: ratio, export_preset: 'custom' }))
         }
@@ -980,11 +977,15 @@ export default function App() {
               <SmartCutTab
                 hasProject={Boolean(project)}
                 mlxAvailable={Boolean(health?.mlx_whisper)}
+                parakeetAvailable={Boolean(health?.parakeet_mlx)}
+                sileroAvailable={Boolean(health?.silero_vad)}
                 isTranscribing={isTranscribing}
                 transcribeProgress={transcribeProgress}
                 isRescanning={isRescanning}
                 detectedLanguage={detectedLanguage}
                 engineUsed={engineUsed}
+                vadUsed={vadUsed}
+                vadMode={vadMode}
                 words={words}
                 silences={silences}
                 retakes={retakes}
@@ -996,6 +997,7 @@ export default function App() {
                 cutCrossfadeMs={adjustments.cut_crossfade_ms}
                 minKeepDuration={adjustments.min_keep_duration}
                 currentTime={currentTime}
+                onChangeVadMode={setVadMode}
                 onChangeFillerWords={setFillerWords}
                 onChangeSilenceConfig={(cfg) => {
                   if (cfg.thresholdDb !== undefined) setSilenceThresholdDb(cfg.thresholdDb);
@@ -1040,12 +1042,10 @@ export default function App() {
                   );
                 }}
                 onDeleteCue={(cueId) => {
-                  pushHistory();
                   setSubtitles((prev) => prev.filter((c) => c.id !== cueId));
                 }}
                 onAddManualCue={() => {
                   if (!project) return;
-                  pushHistory();
                   const start = Number(currentTime.toFixed(2));
                   const end = Math.min(project.duration, Number((start + 2.5).toFixed(2)));
                   const newCue: SubtitleCue = {
@@ -1100,6 +1100,7 @@ export default function App() {
                 duration={project?.duration || 0}
                 currentTime={currentTime}
                 opencvAvailable={Boolean(health?.opencv)}
+                lamaAvailable={Boolean(health?.lama_inpainting)}
                 drawMode={eraseDrawMode}
                 activeTool={eraseTool}
                 brushSize={eraseBrushSize}
@@ -1147,6 +1148,7 @@ export default function App() {
             {activeTab === 'audio' && (
               <AudioTab
                 hasProject={Boolean(project)}
+                noisereduceAvailable={Boolean(health?.noisereduce)}
                 audio={audio}
                 uploadingMusic={uploadingMusic}
                 onChange={(patch) => setAudio((prev) => ({ ...prev, ...patch }))}
@@ -1172,6 +1174,8 @@ export default function App() {
           onSelectSegment={setSelectedSegmentId}
           onSplitAtPlayhead={handleSplitAtPlayhead}
           onToggleDeleteSegment={handleToggleDeleteSegment}
+          onUpdateSilenceRange={handleUpdateSilenceRange}
+          onToggleSilenceDelete={handleToggleSilenceDelete}
           onRestoreAllCuts={handleRestoreAllCuts}
         />
       )}

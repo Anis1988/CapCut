@@ -15,6 +15,7 @@ import {
   TimeRange,
 } from '../types/editor';
 import { formatTime } from '../utils/time';
+import { WaveformTrack } from './WaveformTrack';
 
 interface TimelineProps {
   project: ProjectMetadata;
@@ -29,6 +30,8 @@ interface TimelineProps {
   onSelectSegment: (id: string | null) => void;
   onSplitAtPlayhead: () => void;
   onToggleDeleteSegment: (id: string) => void;
+  onUpdateSilenceRange: (id: string, cutStart: number, cutEnd: number) => void;
+  onToggleSilenceDelete: (id: string) => void;
   onRestoreAllCuts: () => void;
 }
 
@@ -45,6 +48,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   onSelectSegment,
   onSplitAtPlayhead,
   onToggleDeleteSegment,
+  onUpdateSilenceRange,
+  onToggleSilenceDelete,
   onRestoreAllCuts,
 }) => {
   const [zoom, setZoom] = useState(1);
@@ -118,6 +123,10 @@ export const Timeline: React.FC<TimelineProps> = ({
               Restore All Cuts ({cutRanges.length})
             </button>
           )}
+
+          <span className="hidden xl:inline text-[10px] text-zinc-500 ml-2">
+            Tip: Drag silence edges on waveform to fine-tune cuts · Shift+Click gap to toggle
+          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -144,7 +153,9 @@ export const Timeline: React.FC<TimelineProps> = ({
             Time
           </div>
           <div className="h-16 border-b border-studio-border px-3 flex items-center">Video</div>
-          <div className="h-14 border-b border-studio-border px-3 flex items-center">Audio</div>
+          <div className="h-14 border-b border-studio-border px-3 flex items-center">
+            Waveform
+          </div>
           <div className="flex-1 px-3 flex items-center">Subtitles</div>
         </div>
 
@@ -183,7 +194,6 @@ export const Timeline: React.FC<TimelineProps> = ({
             {/* Video Filmstrip & Manual Segments Track */}
             <div className="h-16 border-b border-studio-border relative p-1.5">
               <div className="relative w-full h-full rounded-lg overflow-hidden border border-zinc-700/80 bg-zinc-900">
-                {/* Filmstrip thumbnails */}
                 <div className="absolute inset-0 flex opacity-70 pointer-events-none">
                   {project.thumbnails.map((src, idx) => (
                     <img
@@ -196,7 +206,6 @@ export const Timeline: React.FC<TimelineProps> = ({
                   ))}
                 </div>
 
-                {/* Clickable Manual Segments */}
                 {manualSegments.map((seg) => {
                   const left = (seg.start / duration) * 100;
                   const width = ((seg.end - seg.start) / duration) * 100;
@@ -216,7 +225,6 @@ export const Timeline: React.FC<TimelineProps> = ({
                   );
                 })}
 
-                {/* Highlighted Cut Ranges (Fillers & Silences) */}
                 {cutRanges.map((cut, idx) => {
                   const left = (cut.start / duration) * 100;
                   const width = Math.max(0.25, ((cut.end - cut.start) / duration) * 100);
@@ -230,7 +238,6 @@ export const Timeline: React.FC<TimelineProps> = ({
                   );
                 })}
 
-                {/* Split Plan Boundary Markers */}
                 {splitParts.map((part, idx) =>
                   idx > 0 ? (
                     <div
@@ -247,34 +254,17 @@ export const Timeline: React.FC<TimelineProps> = ({
               </div>
             </div>
 
-            {/* Audio Waveform Track */}
+            {/* Interactive WaveSurfer.js Waveform + Draggable Silence Regions Track */}
             <div className="h-14 border-b border-studio-border relative px-1.5 py-1">
-              <div className="relative w-full h-full rounded-md bg-zinc-950/80 border border-zinc-800/80 flex items-center overflow-hidden px-0.5">
-                {project.waveform.map((peak, i) => (
-                  <div
-                    key={i}
-                    style={{ height: `${Math.max(8, Math.round(peak * 100))}%` }}
-                    className="flex-1 mx-[0.5px] rounded-full bg-cyan-400/65"
-                  />
-                ))}
-
-                {/* Silence gap overlays */}
-                {silences.map((sil) => {
-                  const left = (sil.cut_start / duration) * 100;
-                  const width = Math.max(0.2, ((sil.cut_end - sil.cut_start) / duration) * 100);
-                  return (
-                    <div
-                      key={sil.id}
-                      style={{ left: `${left}%`, width: `${width}%` }}
-                      className={`absolute top-0 bottom-0 pointer-events-none ${
-                        sil.deleted
-                          ? 'bg-rose-500/35 border-x border-rose-400/70'
-                          : 'bg-amber-400/20 border-x border-amber-400/40'
-                      }`}
-                    />
-                  );
-                })}
-              </div>
+              <WaveformTrack
+                peaks={project.waveform}
+                duration={duration}
+                currentTime={currentTime}
+                silences={silences}
+                onSeek={onSeek}
+                onUpdateSilenceRange={onUpdateSilenceRange}
+                onToggleSilence={onToggleSilenceDelete}
+              />
             </div>
 
             {/* Subtitles Track */}

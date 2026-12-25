@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Loader2,
   Plus,
@@ -12,10 +13,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AsrEngine,
   CutStyle,
   JobProgress,
   RetakeGroup,
   SilenceGap,
+  VadMode,
   WordToken,
 } from '../types/editor';
 import { formatTime } from '../utils/time';
@@ -23,11 +26,15 @@ import { formatTime } from '../utils/time';
 interface SmartCutTabProps {
   hasProject: boolean;
   mlxAvailable: boolean;
+  parakeetAvailable: boolean;
+  sileroAvailable: boolean;
   isTranscribing: boolean;
   transcribeProgress: JobProgress | null;
   isRescanning: boolean;
   detectedLanguage: string | null;
   engineUsed: string | null;
+  vadUsed: string | null;
+  vadMode: VadMode;
   words: WordToken[];
   silences: SilenceGap[];
   retakes: RetakeGroup[];
@@ -39,6 +46,7 @@ interface SmartCutTabProps {
   cutCrossfadeMs: number;
   minKeepDuration: number;
   currentTime: number;
+  onChangeVadMode: (mode: VadMode) => void;
   onChangeFillerWords: (list: string[]) => void;
   onChangeSilenceConfig: (cfg: {
     thresholdDb?: number;
@@ -53,7 +61,7 @@ interface SmartCutTabProps {
   onTranscribe: (
     language: string | null,
     modelSize: 'tiny' | 'base' | 'small' | 'medium',
-    engine: 'auto' | 'mlx' | 'faster-whisper',
+    engine: AsrEngine,
   ) => void;
   onCancelTranscribe: () => void;
   onRescanCuts: () => void;
@@ -73,14 +81,22 @@ const CUT_STYLES: Array<{ id: CutStyle; label: string; desc: string }> = [
   { id: 'hard', label: 'Crisp Jump', desc: 'Instant fast cut' },
 ];
 
+type TranscriptToken =
+  | { kind: 'word'; start: number; word: WordToken }
+  | { kind: 'silence'; start: number; silence: SilenceGap };
+
 export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   hasProject,
   mlxAvailable,
+  parakeetAvailable,
+  sileroAvailable,
   isTranscribing,
   transcribeProgress,
   isRescanning,
   detectedLanguage,
   engineUsed,
+  vadUsed,
+  vadMode,
   words,
   silences,
   retakes,
@@ -92,6 +108,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   cutCrossfadeMs,
   minKeepDuration,
   currentTime,
+  onChangeVadMode,
   onChangeFillerWords,
   onChangeSilenceConfig,
   onChangeCutFlow,
@@ -109,8 +126,9 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
 }) => {
   const [language, setLanguage] = useState<string>('auto');
   const [modelSize, setModelSize] = useState<'tiny' | 'base' | 'small' | 'medium'>('base');
-  const [engine, setEngine] = useState<'auto' | 'mlx' | 'faster-whisper'>('auto');
+  const [engine, setEngine] = useState<AsrEngine>('auto');
   const [newFiller, setNewFiller] = useState('');
+  const transcriptParentRef = useRef<HTMLDivElement>(null);
 
   const fillerCount = useMemo(() => words.filter((w) => w.is_filler).length, [words]);
   const deletedFillers = useMemo(() => words.filter((w) => w.is_filler && w.deleted).length, [words]);
@@ -127,23 +145,43 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
     setNewFiller('');
   };
 
-  const timelineTokens = useMemo(() => {
-    type Item =
-      | { kind: 'word'; start: number; word: WordToken }
-      | { kind: 'silence'; start: number; silence: SilenceGap };
-
-    const items: Item[] = [
+  // Group interleaved transcript tokens into compact rows for 60fps @tanstack/react-virtual rendering
+  const tokenRows = useMemo(() => {
+    const items: TranscriptToken[] = [
       ...words.map((word) => ({ kind: 'word' as const, start: word.start, word })),
       ...silences.map((silence) => ({ kind: 'silence' as const, start: silence.start, silence })),
     ];
     items.sort((a, b) => a.start - b.start);
-    return items;
+
+    const rows: TranscriptToken[][] = [];
+    let currentRow: TranscriptToken[] = [];
+    let charBudget = 0;
+
+    for (const item of items) {
+      const len = item.kind === 'silence' ? 8 : Math.max(3, item.word.text.length + 2);
+      if (currentRow.length > 0 && (charBudget + len > 42 || currentRow.length >= 6)) {
+        rows.push(currentRow);
+        currentRow = [];
+        charBudget = 0;
+      }
+      currentRow.push(item);
+      charBudget += len;
+    }
+    if (currentRow.length > 0) rows.push(currentRow);
+    return rows;
   }, [words, silences]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: tokenRows.length,
+    getScrollElement: () => transcriptParentRef.current,
+    estimateSize: () => 28,
+    overscan: 10,
+  });
 
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video to enable GPU-accelerated transcription, filler removal (“hmm”, “hein”, “uh”), auto-retake removal, and silence cutting.
+        Upload a video to enable Parakeet/Whisper GPU transcription, Silero Neural VAD silence detection, filler removal (“hmm”, “hein”), and auto-retake removal.
       </div>
     );
   }
@@ -155,7 +193,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         <div className="flex items-center justify-between gap-2">
           <div className="text-xs font-semibold text-white flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-            Whisper AI Transcription
+            AI Transcription
           </div>
           <div className="flex items-center gap-1">
             {detectedLanguage && (
@@ -204,11 +242,18 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             <label className="text-[10px] text-zinc-400 block mb-1">Engine</label>
             <select
               value={engine}
-              onChange={(e) => setEngine(e.target.value as 'auto' | 'mlx' | 'faster-whisper')}
+              onChange={(e) => setEngine(e.target.value as AsrEngine)}
               className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
             >
-              <option value="auto">{mlxAvailable ? 'Auto (MLX GPU)' : 'Auto (CPU)'}</option>
-              {mlxAvailable && <option value="mlx">MLX GPU</option>}
+              <option value="auto">
+                {parakeetAvailable
+                  ? 'Auto (Parakeet)'
+                  : mlxAvailable
+                  ? 'Auto (MLX GPU)'
+                  : 'Auto (CPU)'}
+              </option>
+              {parakeetAvailable && <option value="parakeet">Parakeet MLX</option>}
+              {mlxAvailable && <option value="mlx">MLX Whisper</option>}
               <option value="faster-whisper">faster-whisper</option>
             </select>
           </div>
@@ -443,10 +488,17 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         </div>
       </div>
 
-      {/* Silence / Gap Detection Settings */}
+      {/* Silence / Silero Neural VAD Detection Settings */}
       <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2.5">
         <div className="flex items-center justify-between">
-          <div className="text-xs font-semibold text-white">Silence & Gap Detection</div>
+          <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+            Silence & Gap Detection
+            {(vadUsed === 'silero-vad' || (sileroAvailable && vadMode === 'silero')) && (
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                Silero VAD
+              </span>
+            )}
+          </div>
           <button
             onClick={onRescanCuts}
             disabled={isRescanning}
@@ -457,10 +509,34 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
           </button>
         </div>
 
+        <div className="grid grid-cols-2 gap-1.5 bg-studio-panel p-1 rounded-lg border border-studio-border text-[11px]">
+          <button
+            onClick={() => onChangeVadMode('silero')}
+            disabled={!sileroAvailable}
+            className={`py-1 rounded font-medium transition disabled:opacity-40 ${
+              vadMode === 'silero' && sileroAvailable
+                ? 'bg-emerald-400 text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Silero Neural VAD
+          </button>
+          <button
+            onClick={() => onChangeVadMode('db')}
+            className={`py-1 rounded font-medium transition ${
+              vadMode === 'db' || !sileroAvailable
+                ? 'bg-cyan-400 text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Classic dB Level
+          </button>
+        </div>
+
         <div className="space-y-2 text-[11px]">
           <div>
             <div className="flex justify-between text-zinc-400 mb-0.5">
-              <span>Silence Threshold</span>
+              <span>{vadMode === 'silero' && sileroAvailable ? 'Speech Sensitivity' : 'Silence Threshold'}</span>
               <span className="font-mono text-zinc-200">{silenceThresholdDb} dB</span>
             </div>
             <input
@@ -508,65 +584,95 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         </div>
       </div>
 
-      {/* Interactive Transcript Editor */}
-      {timelineTokens.length > 0 && (
+      {/* Virtualized Interactive Transcript Editor (@tanstack/react-virtual) */}
+      {tokenRows.length > 0 && (
         <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2">
           <div className="flex items-center justify-between">
-            <div className="text-xs font-semibold text-white">Interactive Transcript</div>
-            <span className="text-[10px] text-zinc-500">Click any word or gap to Cut / Keep</span>
+            <div className="text-xs font-semibold text-white">
+              Interactive Transcript ({words.length} words)
+            </div>
+            <span className="text-[10px] text-zinc-500">Click word/gap to Cut</span>
           </div>
 
-          <div className="flex flex-wrap gap-1 leading-relaxed text-xs max-h-72 overflow-y-auto pr-1">
-            {timelineTokens.map((item) => {
-              if (item.kind === 'silence') {
-                const s = item.silence;
+          <div
+            ref={transcriptParentRef}
+            className="h-72 overflow-y-auto pr-1 relative"
+          >
+            <div
+              style={{
+                height: `${rowVirtualizer.getTotalSize()}px`,
+                width: '100%',
+                position: 'relative',
+              }}
+            >
+              {rowVirtualizer.getVirtualItems().map((vRow) => {
+                const row = tokenRows[vRow.index];
                 return (
-                  <button
-                    key={s.id}
-                    onClick={() => {
-                      onToggleSilenceDelete(s.id);
-                      onSeek(s.start);
+                  <div
+                    key={vRow.key}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${vRow.start}px)`,
                     }}
-                    title={`Silence ${formatTime(s.start, true)} – ${formatTime(s.end, true)}`}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition ${
-                      s.deleted
-                        ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 line-through opacity-75'
-                        : 'bg-zinc-800/80 text-zinc-400 border-zinc-700 hover:border-amber-400/60'
-                    }`}
+                    className="flex flex-nowrap items-center gap-1 text-xs py-0.5 overflow-hidden"
                   >
-                    ⋯ {s.duration.toFixed(1)}s
-                  </button>
-                );
-              }
+                    {row.map((item) => {
+                      if (item.kind === 'silence') {
+                        const s = item.silence;
+                        return (
+                          <button
+                            key={s.id}
+                            onClick={() => {
+                              onToggleSilenceDelete(s.id);
+                              onSeek(s.start);
+                            }}
+                            title={`Silence ${formatTime(s.start, true)} – ${formatTime(s.end, true)}`}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition shrink-0 ${
+                              s.deleted
+                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 line-through opacity-75'
+                                : 'bg-zinc-800/80 text-zinc-400 border-zinc-700 hover:border-amber-400/60'
+                            }`}
+                          >
+                            ⋯ {s.duration.toFixed(1)}s
+                          </button>
+                        );
+                      }
 
-              const w = item.word;
-              const isCurrent = currentTime >= w.start && currentTime <= w.end;
-              return (
-                <button
-                  key={w.id}
-                  onClick={() => {
-                    onToggleWordDelete(w.id);
-                    onSeek(w.start);
-                  }}
-                  title={`${formatTime(w.start, true)} (${
-                    w.is_filler ? 'Filler' : w.is_retake ? 'Repeated retake' : 'Click to toggle cut'
-                  })`}
-                  className={`px-1 py-0.5 rounded transition ${
-                    w.deleted
-                      ? 'bg-rose-500/20 text-rose-300 line-through opacity-70'
-                      : w.is_filler
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-500/40'
-                      : w.is_retake
-                      ? 'bg-purple-500/25 text-purple-200 border border-purple-500/40'
-                      : isCurrent
-                      ? 'bg-cyan-400/25 text-cyan-200'
-                      : 'text-zinc-200 hover:bg-studio-elevated'
-                  }`}
-                >
-                  {w.text}
-                </button>
-              );
-            })}
+                      const w = item.word;
+                      const isCurrent = currentTime >= w.start && currentTime <= w.end;
+                      return (
+                        <button
+                          key={w.id}
+                          onClick={() => {
+                            onToggleWordDelete(w.id);
+                            onSeek(w.start);
+                          }}
+                          title={`${formatTime(w.start, true)} (${
+                            w.is_filler ? 'Filler' : w.is_retake ? 'Repeated retake' : 'Click to toggle cut'
+                          })`}
+                          className={`px-1 py-0.5 rounded transition shrink-0 ${
+                            w.deleted
+                              ? 'bg-rose-500/20 text-rose-300 line-through opacity-70'
+                              : w.is_filler
+                              ? 'bg-amber-500/25 text-amber-200 border border-amber-500/40'
+                              : w.is_retake
+                              ? 'bg-purple-500/25 text-purple-200 border border-purple-500/40'
+                              : isCurrent
+                              ? 'bg-cyan-400/25 text-cyan-200'
+                              : 'text-zinc-200 hover:bg-studio-elevated'
+                          }`}
+                        >
+                          {w.text}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

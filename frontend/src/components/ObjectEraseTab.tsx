@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Brush,
+  Crosshair,
   Eraser,
   Eye,
   EyeOff,
@@ -18,6 +19,7 @@ interface ObjectEraseTabProps {
   duration: number;
   currentTime: number;
   opencvAvailable: boolean;
+  lamaAvailable: boolean;
   drawMode: boolean;
   activeTool: RemovalTool;
   brushSize: number;
@@ -43,9 +45,10 @@ const TOOLS: Array<{ id: RemovalTool; label: string; desc: string; icon: React.R
 ];
 
 const METHODS: Array<{ id: RemovalMethod; label: string; desc: string }> = [
-  { id: 'inpaint', label: 'Smart Inpaint', desc: 'Fills background naturally' },
-  { id: 'blur', label: 'Soft Blur', desc: 'Feathered privacy blur' },
-  { id: 'delogo', label: 'Fast Delogo', desc: 'Fastest FFmpeg blend' },
+  { id: 'lama', label: 'AI LaMa', desc: 'Neural texture fill' },
+  { id: 'inpaint', label: 'Fast Telea', desc: 'Quick OpenCV fill' },
+  { id: 'blur', label: 'Soft Blur', desc: 'Privacy feather' },
+  { id: 'delogo', label: 'FFmpeg Delogo', desc: 'Instant blend' },
 ];
 
 export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
@@ -53,6 +56,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
   duration,
   currentTime,
   opencvAvailable,
+  lamaAvailable,
   drawMode,
   activeTool,
   brushSize,
@@ -73,7 +77,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video, then circle or brush over any unwanted object on the preview player to erase it.
+        Upload a video, then circle or brush over any unwanted object on the preview player to erase it with AI LaMa inpainting & object tracking.
       </div>
     );
   }
@@ -89,9 +93,13 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
             <Eraser className="w-3.5 h-3.5 text-rose-400" />
             Magic Object Eraser
           </div>
-          {!opencvAvailable && (
-            <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-              FFmpeg Delogo Mode
+          {lamaAvailable ? (
+            <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              Big-LaMa AI Ready
+            </span>
+          ) : (
+            <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-studio-border">
+              OpenCV Inpaint
             </span>
           )}
         </div>
@@ -109,8 +117,8 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
         </button>
 
         <p className="text-[11px] text-zinc-400 leading-relaxed">
-          Pause on any frame, enable drawing, and <strong>circle around</strong> or{' '}
-          <strong>brush highlight</strong> any object (logo, clutter, microphone, blemish).
+          Pause on any frame, click draw, and <strong>circle around</strong> or{' '}
+          <strong>brush</strong> any object. Enable <strong>Track Motion</strong> on moving objects.
         </p>
 
         {/* Drawing Tool Picker */}
@@ -158,7 +166,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
         {/* Fill Method */}
         <div className="space-y-1.5">
           <div className="text-[11px] text-zinc-400">Removal Method</div>
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5">
             {METHODS.map((m) => (
               <button
                 key={m.id}
@@ -169,7 +177,10 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                     : 'bg-studio-panel border-studio-border text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                <div className="text-[11px] font-semibold">{m.label}</div>
+                <div className="text-[11px] font-semibold">
+                  {m.label}
+                  {m.id === 'lama' && !lamaAvailable ? ' (fallback)' : ''}
+                </div>
                 <div className="text-[9px] text-zinc-500 leading-tight">{m.desc}</div>
               </button>
             ))}
@@ -233,13 +244,11 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                 key={reg.id}
                 className="p-2.5 rounded-xl bg-studio-bg border border-studio-border space-y-2"
               >
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   <button
                     onClick={() => onUpdateRegion(reg.id, { enabled: !reg.enabled })}
                     title={reg.enabled ? 'Hide mask' : 'Enable mask'}
-                    className={`p-1 rounded ${
-                      reg.enabled ? 'text-cyan-400' : 'text-zinc-600'
-                    }`}
+                    className={`p-1 rounded ${reg.enabled ? 'text-cyan-400' : 'text-zinc-600'}`}
                   >
                     {reg.enabled ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                   </button>
@@ -247,7 +256,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                     type="text"
                     value={reg.label}
                     onChange={(e) => onUpdateRegion(reg.id, { label: e.target.value })}
-                    className="flex-1 bg-studio-panel border border-studio-border rounded px-2 py-1 text-xs text-zinc-100"
+                    className="flex-1 min-w-0 bg-studio-panel border border-studio-border rounded px-2 py-1 text-xs text-zinc-100"
                   />
                   <select
                     value={reg.method}
@@ -256,7 +265,8 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                     }
                     className="bg-studio-panel border border-studio-border rounded px-1.5 py-1 text-[10px] text-zinc-300"
                   >
-                    <option value="inpaint">Inpaint</option>
+                    <option value="lama">AI LaMa</option>
+                    <option value="inpaint">Telea</option>
                     <option value="blur">Blur</option>
                     <option value="delogo">Delogo</option>
                   </select>
@@ -268,7 +278,26 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                   </button>
                 </div>
 
-                {/* Active Time Range for Object Removal */}
+                {/* Moving-Object Tracking Toggle */}
+                <label className="flex items-center justify-between text-[10px] text-zinc-300 bg-studio-panel/70 px-2 py-1 rounded-lg border border-studio-border cursor-pointer">
+                  <span className="flex items-center gap-1">
+                    <Crosshair className="w-3 h-3 text-cyan-400" />
+                    Track Moving Object (from {formatTime(reg.anchor_time, true)})
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(reg.track_motion)}
+                    onChange={(e) =>
+                      onUpdateRegion(reg.id, {
+                        track_motion: e.target.checked,
+                        anchor_time: e.target.checked ? reg.anchor_time || currentTime : reg.anchor_time,
+                      })
+                    }
+                    className="accent-cyan-400"
+                  />
+                </label>
+
+                {/* Active Time Range */}
                 <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400">
                   <span className="font-mono">
                     {formatTime(reg.start, true)} → {formatTime(reg.end || duration, true)}
@@ -281,7 +310,6 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                         })
                       }
                       className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
-                      title="Start erasing at current playhead"
                     >
                       In
                     </button>
@@ -292,14 +320,12 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                         })
                       }
                       className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
-                      title="Stop erasing at current playhead"
                     >
                       Out
                     </button>
                     <button
                       onClick={() => onUpdateRegion(reg.id, { start: 0, end: duration })}
                       className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
-                      title="Apply across entire video"
                     >
                       Full
                     </button>
