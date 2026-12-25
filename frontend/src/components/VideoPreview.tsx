@@ -7,6 +7,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Repeat,
   Rewind,
   Scissors,
   Sparkles,
@@ -39,6 +40,7 @@ interface VideoPreviewProps {
   rebuildingPreview: boolean;
   currentTime: number;
   isPlaying: boolean;
+  loopPlayback: boolean;
   skipCuts: boolean;
   showSafeZone: boolean;
   cutRanges: TimeRange[];
@@ -62,6 +64,7 @@ interface VideoPreviewProps {
   onRebuildPreview: () => void;
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
+  onToggleLoopPlayback: () => void;
   onToggleSkipCuts: () => void;
   onSplitAtPlayhead: () => void;
   videoRef: React.RefObject<HTMLVideoElement>;
@@ -93,6 +96,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   rebuildingPreview,
   currentTime,
   isPlaying,
+  loopPlayback,
   skipCuts,
   showSafeZone,
   cutRanges,
@@ -116,6 +120,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onRebuildPreview,
   onTimeUpdate,
   onPlayStateChange,
+  onToggleLoopPlayback,
   onToggleSkipCuts,
   onSplitAtPlayhead,
   videoRef,
@@ -183,10 +188,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!vid) return;
     vid.playbackRate = Math.max(0.25, Math.min(4.0, adjustments.speed));
     vid.volume = muted ? 0 : Math.min(1, Math.max(0, audio.volume));
+    vid.loop = loopPlayback;
     if (blurVideoRef.current) {
       blurVideoRef.current.playbackRate = vid.playbackRate;
+      blurVideoRef.current.loop = loopPlayback;
     }
-  }, [adjustments.speed, audio.volume, muted, videoRef, project]);
+  }, [adjustments.speed, audio.volume, loopPlayback, muted, videoRef, project]);
 
   const handleTimeUpdate = () => {
     const vid = videoRef.current;
@@ -200,6 +207,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (tempSkipRange && !vid.paused) {
       if (t >= tempSkipRange.start && t < tempSkipRange.end - 0.03) {
         if (project && tempSkipRange.end >= project.duration - 0.05) {
+          if (loopPlayback) {
+            vid.currentTime = 0;
+            if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
+            onTimeUpdate(0);
+            return;
+          }
           vid.pause();
           blurVideoRef.current?.pause();
           onPlayStateChange(false);
@@ -220,6 +233,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       const hit = cutRanges.find((r) => t >= r.start && t < r.end - 0.03);
       if (hit) {
         if (project && hit.end >= project.duration - 0.05) {
+          if (loopPlayback) {
+            vid.currentTime = 0;
+            if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
+            onTimeUpdate(0);
+            return;
+          }
           vid.pause();
           blurVideoRef.current?.pause();
           onPlayStateChange(false);
@@ -515,6 +534,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               ref={blurVideoRef}
               src={project.video_url}
               muted
+              loop={loopPlayback}
               playsInline
               preload="auto"
               className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-60 pointer-events-none"
@@ -525,6 +545,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             key={project.video_url}
             ref={videoRef}
             src={project.video_url}
+            loop={loopPlayback}
             preload="auto"
             playsInline
             onTimeUpdate={handleTimeUpdate}
@@ -538,6 +559,19 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               onPlayStateChange(false);
             }}
             onEnded={() => {
+              if (loopPlayback) {
+                const vid = videoRef.current;
+                if (vid) {
+                  vid.currentTime = 0;
+                  vid.play().catch(() => {});
+                }
+                if (blurVideoRef.current) {
+                  blurVideoRef.current.currentTime = 0;
+                  blurVideoRef.current.play().catch(() => {});
+                }
+                onTimeUpdate(0);
+                return;
+              }
               blurVideoRef.current?.pause();
               onPlayStateChange(false);
               if (tempSkipRange) onClearTempSkipRange();
@@ -568,7 +602,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             }`}
           />
 
-          {/* Real-Time Canvas FX Overlay (Glow, Light Leak, RGB Split, Glitch, Shake, VHS, Grain, Blur) */}
           {!removalPreviewUrl && (
             <LiveFxCanvas
               videoRef={videoRef}
@@ -835,6 +868,19 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             className="p-2 rounded-lg text-zinc-300 hover:bg-studio-elevated transition"
           >
             <FastForward className="w-4 h-4" />
+          </button>
+          <button
+            onClick={onToggleLoopPlayback}
+            aria-pressed={loopPlayback}
+            title={loopPlayback ? 'Loop playback: ON (click to stop looping)' : 'Loop playback: OFF (repeat video forever)'}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 transition ${
+              loopPlayback
+                ? 'bg-cyan-400/15 text-cyan-300 border-cyan-400/50 shadow-sm'
+                : 'bg-studio-elevated hover:bg-zinc-800 text-zinc-400 border-studio-border'
+            }`}
+          >
+            <Repeat className="w-3.5 h-3.5" />
+            <span>Loop: {loopPlayback ? 'ON' : 'OFF'}</span>
           </button>
           <div className="h-5 w-px bg-studio-border mx-1" />
           <button

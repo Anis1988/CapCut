@@ -150,6 +150,7 @@ export default function App() {
 
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [loopPlayback, setLoopPlayback] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [rippleView, setRippleView] = useState(false);
@@ -254,6 +255,7 @@ export default function App() {
         adjustments,
         audio,
         videoFx,
+        loopPlayback,
         detectedLanguage,
         engineUsed,
         vadUsed,
@@ -289,6 +291,7 @@ export default function App() {
     adjustments,
     audio,
     videoFx,
+    loopPlayback,
     detectedLanguage,
     engineUsed,
     vadUsed,
@@ -546,6 +549,7 @@ export default function App() {
     setProject(meta);
     setCurrentTime(0);
     setIsPlaying(false);
+    setLoopPlayback(false);
     resetEditable(meta.duration);
     useEditorStore.temporal.getState().clear();
     setHighlights([]);
@@ -631,6 +635,7 @@ export default function App() {
             studio_effects: Array.isArray(vfx.studio_effects) ? vfx.studio_effects : [],
           });
         }
+        if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
         if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
         if (typeof s.vadUsed === 'string') setVadUsed(s.vadUsed);
@@ -1128,6 +1133,7 @@ export default function App() {
           rebuildingPreview={rebuildingPreview}
           currentTime={currentTime}
           isPlaying={isPlaying}
+          loopPlayback={loopPlayback}
           skipCuts={skipCuts}
           showSafeZone={showSafeZone}
           cutRanges={cutRanges}
@@ -1154,6 +1160,7 @@ export default function App() {
           onRebuildPreview={handleRebuildPreview}
           onTimeUpdate={setCurrentTime}
           onPlayStateChange={setIsPlaying}
+          onToggleLoopPlayback={() => setLoopPlayback((v) => !v)}
           onToggleSkipCuts={() => setSkipCuts((v) => !v)}
           onSplitAtPlayhead={handleSplitAtPlayhead}
           videoRef={videoRef}
