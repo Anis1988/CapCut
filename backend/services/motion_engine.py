@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -37,6 +37,35 @@ class VoiceoverTrack(BaseModel):
     duration: float = Field(default=0.0, ge=0.0)
     volume: float = Field(default=1.0, ge=0.0, le=2.5)
     mute_original: bool = False
+    enabled: bool = True
+
+
+class WhiteBalanceSettings(BaseModel):
+    temperature: float = Field(default=0.0, ge=-1.0, le=1.0)
+    tint: float = Field(default=0.0, ge=-1.0, le=1.0)
+
+
+class ProductTagOverlay(BaseModel):
+    id: str
+    brand: str = ""
+    product: str = ""
+    shade: str = ""
+    start: float = Field(default=0.0, ge=0.0)
+    end: float = Field(default=4.0, ge=0.0)
+    position: Literal["top-left", "top-right", "bottom-left", "bottom-right"] = "top-left"
+    theme: Literal["glass", "rose", "cream", "dark"] = "glass"
+    enabled: bool = True
+
+
+class PipOverlayItem(BaseModel):
+    id: str
+    label: str = "Study Card"
+    filename: str
+    start: float = Field(default=0.0, ge=0.0)
+    end: float = Field(default=5.0, ge=0.0)
+    layout: Literal["card-tr", "card-tl", "card-br", "card-bl", "split-top", "split-bottom"] = "card-tr"
+    scale: float = Field(default=0.38, ge=0.18, le=0.65)
+    rounded: bool = True
     enabled: bool = True
 
 
@@ -104,6 +133,34 @@ def _piece_output_offsets(
         rows.append((p["start"], p["end"], p["speed"], cursor, cursor + dur))
         cursor += dur
     return rows
+
+
+def remap_interval_to_output(
+    start: float,
+    end: float,
+    pieces: list[dict],
+    join_overlaps: Optional[list[float]] = None,
+) -> Optional[tuple[float, float]]:
+    """Maps a source-timeline [start, end] interval onto the post-cut/post-speed output timeline."""
+    rows = _piece_output_offsets(pieces, join_overlaps)
+    if not rows or end <= start + 0.02:
+        return None
+    out_a: Optional[float] = None
+    out_b: Optional[float] = None
+    for s, e, spd, os_, _oe in rows:
+        ov_s = max(start, s)
+        ov_e = min(end, e)
+        if ov_e <= ov_s + 0.01:
+            continue
+        ma = os_ + (ov_s - s) / spd
+        mb = os_ + (ov_e - s) / spd
+        if out_a is None or ma < out_a:
+            out_a = ma
+        if out_b is None or mb > out_b:
+            out_b = mb
+    if out_a is None or out_b is None or out_b - out_a < 0.04:
+        return None
+    return round(out_a, 3), round(out_b, 3)
 
 
 def map_source_time_to_output(

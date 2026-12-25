@@ -24,6 +24,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from models import (
@@ -57,7 +58,14 @@ from services.media import (
     generate_thumbnails,
     probe_video,
 )
-from services.motion_engine import SpeedRampSegment, VoiceoverTrack, ZoomCue
+from services.motion_engine import (
+    PipOverlayItem,
+    ProductTagOverlay,
+    SpeedRampSegment,
+    VoiceoverTrack,
+    WhiteBalanceSettings,
+    ZoomCue,
+)
 from services.object_remover import HAS_LAMA, HAS_OPENCV, preview_object_removal_frame
 from services.smart_reframe import HAS_MEDIAPIPE, analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
@@ -83,7 +91,7 @@ STYLE_PRESETS_FILE = STORAGE_DIR / "style_presets.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.5.0")
+app = FastAPI(title="CapCut Studio API", version="4.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -118,6 +126,9 @@ class ExportRequestV2(ExportRequest):
     speed_ramps: list[SpeedRampSegment] = Field(default_factory=list)
     zoom_cues: list[ZoomCue] = Field(default_factory=list)
     voiceover_tracks: list[VoiceoverTrack] = Field(default_factory=list)
+    white_balance: Optional[WhiteBalanceSettings] = None
+    product_tags: list[ProductTagOverlay] = Field(default_factory=list)
+    pip_overlays: list[PipOverlayItem] = Field(default_factory=list)
 
 
 class CaptureFrameRequest(BaseModel):
@@ -432,6 +443,42 @@ def save_export_to_movies(project_id: str, filename: str) -> dict[str, str]:
     if dest is None:
         raise HTTPException(status_code=500, detail="Could not write to ~/Movies/CapCut Studio.")
     return {"saved_path": str(dest), "folder": str(MOVIES_EXPORT_DIR)}
+
+
+@app.post("/api/projects/{project_id}/pip-image")
+def upload_pip_image(
+    project_id: str,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    proj_dir = _project_dir(project_id)
+    pip_id = f"pip_{uuid.uuid4().hex[:8]}"
+    ext = Path(file.filename or "image.png").suffix.lower() or ".png"
+    raw_path = proj_dir / f"{pip_id}_raw{ext}"
+    out_filename = f"{pip_id}.png"
+    out_path = proj_dir / out_filename
+
+    with raw_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    try:
+        with Image.open(raw_path) as raw:
+            oriented = ImageOps.exif_transpose(raw).convert("RGBA")
+            w, h = oriented.size
+            oriented.save(out_path, format="PNG")
+    except Exception as exc:
+        out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+    return {
+        "id": pip_id,
+        "filename": out_filename,
+        "original_name": file.filename or out_filename,
+        "url": f"/media/{project_id}/{out_filename}",
+        "width": w,
+        "height": h,
+    }
 
 
 @app.post("/api/projects/{project_id}/voiceover")
@@ -1031,6 +1078,9 @@ def start_export_job(project_id: str, req: ExportRequestV2) -> dict:
             speed_ramps=req.speed_ramps,
             zoom_cues=req.zoom_cues,
             voiceover_tracks=req.voiceover_tracks,
+            white_balance=req.white_balance,
+            product_tags=req.product_tags,
+            pip_overlays=req.pip_overlays,
             project_dir=proj_dir,
             job_id=job_id,
         )
@@ -1291,6 +1341,9 @@ def api_export_video(project_id: str, req: ExportRequestV2) -> dict:
             speed_ramps=req.speed_ramps,
             zoom_cues=req.zoom_cues,
             voiceover_tracks=req.voiceover_tracks,
+            white_balance=req.white_balance,
+            product_tags=req.product_tags,
+            pip_overlays=req.pip_overlays,
             project_dir=proj_dir,
         )
     except Exception as exc:

@@ -25,14 +25,23 @@ from services.audio_enhancer import (
     build_vocal_polish_filters,
     isolate_voice_studio,
 )
+from services.creator_overlays import (
+    build_white_balance_filter,
+    render_pip_overlay_png,
+    render_product_tag_png,
+)
 from services.fx_processor import apply_fx_pass, has_active_fx
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
 from services.media import probe_video
 from services.motion_engine import (
+    PipOverlayItem,
+    ProductTagOverlay,
     SpeedRampSegment,
     VoiceoverTrack,
+    WhiteBalanceSettings,
     ZoomCue,
     build_zoompan_filter,
+    remap_interval_to_output,
     remap_subtitles_with_pieces,
     remap_zoom_cues_to_output,
     split_keep_ranges_with_ramps,
@@ -458,11 +467,18 @@ def _build_studio_effect_filters(
     return filters
 
 
-def _color_filter_chain(adj: VideoAdjustments) -> list[str]:
+def _color_filter_chain(
+    adj: VideoAdjustments,
+    white_balance: Optional[WhiteBalanceSettings] = None,
+) -> list[str]:
     filters: list[str] = []
     brightness = adj.brightness
     contrast = adj.contrast
     saturation = adj.saturation
+
+    wb_flt = build_white_balance_filter(white_balance)
+    if wb_flt:
+        filters.append(wb_flt)
 
     if adj.preset == "cinematic":
         contrast = round(contrast * 1.12, 3)
@@ -619,6 +635,9 @@ def render_video(
     speed_ramps: Optional[list[SpeedRampSegment]] = None,
     zoom_cues: Optional[list[ZoomCue]] = None,
     voiceover_tracks: Optional[list[VoiceoverTrack]] = None,
+    white_balance: Optional[WhiteBalanceSettings] = None,
+    product_tags: Optional[list[ProductTagOverlay]] = None,
+    pip_overlays: Optional[list[PipOverlayItem]] = None,
     project_dir: Optional[Path] = None,
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
@@ -654,13 +673,15 @@ def render_video(
 
     active_ramps = [r for r in (speed_ramps or []) if r.enabled and r.end > r.start + 0.05]
     active_zooms = [z for z in (zoom_cues or []) if z.enabled and z.end > z.start + 0.08 and z.scale > 1.02]
+    active_tags = [t for t in (product_tags or []) if t.enabled and t.end > t.start + 0.05 and (t.brand.strip() or t.product.strip() or t.shade.strip())]
+    active_pips = [p for p in (pip_overlays or []) if p.enabled and p.end > p.start + 0.05 and p.filename]
 
-    vo_base_dir = project_dir if project_dir is not None else input_video.parent
+    asset_base_dir = project_dir if project_dir is not None else input_video.parent
     resolved_vos: list[tuple[VoiceoverTrack, Path]] = []
     for vo in (voiceover_tracks or []):
         if not vo.enabled or not vo.filename:
             continue
-        vp = vo_base_dir / Path(vo.filename).name
+        vp = asset_base_dir / Path(vo.filename).name
         if vp.exists():
             resolved_vos.append((vo, vp))
     mute_orig_by_vo = any(vo.mute_original for vo, _ in resolved_vos)
@@ -670,6 +691,7 @@ def render_video(
     temp_inpaint_path: Optional[Path] = None
     temp_fx_path: Optional[Path] = None
     temp_denoised_wav: Optional[Path] = None
+    temp_overlay_dir: Optional[Path] = None
     render_p_start = progress_start
     high_prec = bool(adjustments.high_precision_ai or adjustments.quality_tier == "master")
 
@@ -684,6 +706,8 @@ def render_video(
         and has_audio
         and not active_ramps
         and not active_zooms
+        and not active_tags
+        and not active_pips
         and kept_span < total_span * 0.85
         and len(keep_ranges) <= 40
     ):
@@ -1011,7 +1035,7 @@ def render_video(
             )
             v_label = "vzoom"
 
-    v_post: list[str] = _color_filter_chain(adjustments)
+    v_post: list[str] = _color_filter_chain(adjustments, white_balance=white_balance)
     if video_fx and video_fx.studio_effects and temp_trimmed_path is None:
         v_post.extend(_build_studio_effect_filters(video_fx.studio_effects, has_frei0r))
 
@@ -1020,6 +1044,52 @@ def render_video(
     if adjustments.fade_out > 0.05 and effective_duration > adjustments.fade_out:
         st_out = max(0.0, effective_duration - adjustments.fade_out)
         v_post.append(f"fade=t=out:st={st_out:.2f}:d={adjustments.fade_out:.2f}")
+
+    if v_post:
+        filter_parts.append(f"[{v_label}]{','.join(v_post)}[vgraded]")
+        v_label = "vgraded"
+
+    # Render PiP Screenshots & Product Callout Tag PNGs and overlay them before subtitles
+    overlay_inputs: list[tuple[Path, int, int, float, float]] = []
+    if active_pips or active_tags:
+        temp_overlay_dir = output_video.parent / f".ovl_{output_video.stem}"
+        temp_overlay_dir.mkdir(parents=True, exist_ok=True)
+
+        for idx, pip in enumerate(active_pips):
+            src_img = asset_base_dir / Path(pip.filename).name
+            if not src_img.exists():
+                continue
+            mapped = remap_interval_to_output(
+                pip.start, pip.end, ramp_pieces, join_overlaps=join_overlaps or None
+            )
+            if not mapped:
+                continue
+            png_path, ox, oy = render_pip_overlay_png(
+                pip, src_img, out_w, out_h, temp_overlay_dir / f"pip_{idx}.png"
+            )
+            overlay_inputs.append((png_path, ox, oy, mapped[0], mapped[1]))
+
+        for idx, tag in enumerate(active_tags):
+            mapped = remap_interval_to_output(
+                tag.start, tag.end, ramp_pieces, join_overlaps=join_overlaps or None
+            )
+            if not mapped:
+                continue
+            png_path, ox, oy = render_product_tag_png(
+                tag, out_w, out_h, temp_overlay_dir / f"tag_{idx}.png"
+            )
+            overlay_inputs.append((png_path, ox, oy, mapped[0], mapped[1]))
+
+    overlay_input_paths: list[Path] = []
+    for idx, (png_path, ox, oy, s_out, e_out) in enumerate(overlay_inputs):
+        ov_idx = next_idx
+        next_idx += 1
+        overlay_input_paths.append(png_path)
+        next_lbl = f"vovl{idx}"
+        filter_parts.append(
+            f"[{v_label}][{ov_idx}:v]overlay=x={ox}:y={oy}:enable='between(t,{s_out:.3f},{e_out:.3f})'[{next_lbl}]"
+        )
+        v_label = next_lbl
 
     ass_path: Optional[Path] = None
     png_sub_dir: Optional[Path] = None
@@ -1039,7 +1109,8 @@ def render_video(
             if has_libass:
                 ass_path = output_video.with_suffix(".ass")
                 write_ass_file(remapped, subtitle_style, ass_path, play_res_x=out_w, play_res_y=out_h)
-                v_post.append(f"ass=filename='{_escape_ffmpeg_path(ass_path)}'")
+                filter_parts.append(f"[{v_label}]ass=filename='{_escape_ffmpeg_path(ass_path)}'[vout]")
+                v_label = "vout"
             else:
                 png_sub_dir = output_video.parent / f".subs_{output_video.stem}"
                 built = build_png_subtitle_concat(
@@ -1047,10 +1118,6 @@ def render_video(
                 )
                 if built is not None:
                     png_manifest_path, png_overlay_y = built
-
-    if v_post:
-        filter_parts.append(f"[{v_label}]{','.join(v_post)}[vout]")
-        v_label = "vout"
 
     if png_manifest_path is not None:
         sub_input_idx = next_idx
@@ -1099,7 +1166,6 @@ def render_video(
         else:
             a_label = "acat"
 
-    # Mix recorded Voiceover Tracks (auto-polished with denoise + vocal EQ + loudness)
     if vo_input_indices:
         vo_labels: list[str] = []
         for idx, (vo, _vp, inp_idx) in enumerate(vo_input_indices):
@@ -1201,6 +1267,8 @@ def render_video(
             c.extend(["-stream_loop", "-1", "-i", str(music_path)])
         for _vo, vp, _inp_idx in vo_input_indices:
             c.extend(["-i", str(vp)])
+        for png_p in overlay_input_paths:
+            c.extend(["-i", str(png_p)])
         if png_manifest_path is not None:
             c.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
 
@@ -1261,6 +1329,8 @@ def render_video(
             ass_path.unlink(missing_ok=True)
         if png_sub_dir and png_sub_dir.exists():
             shutil.rmtree(png_sub_dir, ignore_errors=True)
+        if temp_overlay_dir and temp_overlay_dir.exists():
+            shutil.rmtree(temp_overlay_dir, ignore_errors=True)
         if temp_trimmed_path and temp_trimmed_path.exists():
             temp_trimmed_path.unlink(missing_ok=True)
         if temp_inpaint_path and temp_inpaint_path.exists():
