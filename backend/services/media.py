@@ -3,12 +3,30 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
 _HAS_ZSCALE_TONEMAP_CACHE: Optional[bool] = None
+_FFMPEG_BIN_CACHE: Optional[str] = None
+
+
+def _get_ffmpeg_bin() -> str:
+    global _FFMPEG_BIN_CACHE
+    if _FFMPEG_BIN_CACHE is not None:
+        return _FFMPEG_BIN_CACHE
+    for candidate in (
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+        "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
+    ):
+        if Path(candidate).exists():
+            _FFMPEG_BIN_CACHE = candidate
+            return _FFMPEG_BIN_CACHE
+    _FFMPEG_BIN_CACHE = shutil.which("ffmpeg") or "ffmpeg"
+    return _FFMPEG_BIN_CACHE
 
 
 def _has_zscale_tonemap() -> bool:
@@ -16,7 +34,12 @@ def _has_zscale_tonemap() -> bool:
     if _HAS_ZSCALE_TONEMAP_CACHE is not None:
         return _HAS_ZSCALE_TONEMAP_CACHE
     try:
-        out = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=8).stdout
+        out = subprocess.run(
+            [_get_ffmpeg_bin(), "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        ).stdout
         _HAS_ZSCALE_TONEMAP_CACHE = bool(re.search(r"\bzscale\b", out) and re.search(r"\btonemap\b", out))
     except Exception:
         _HAS_ZSCALE_TONEMAP_CACHE = False
@@ -36,7 +59,14 @@ def probe_video(video_path: Path) -> dict:
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(result.stdout)
 
-    video_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+    video_stream = next(
+        (
+            s
+            for s in data.get("streams", [])
+            if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+        ),
+        None,
+    )
     audio_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     if not video_stream:
         raise ValueError("Uploaded file does not contain a valid video stream.")
@@ -46,25 +76,41 @@ def probe_video(video_path: Path) -> dict:
     width = int(video_stream.get("width", 1920))
     height = int(video_stream.get("height", 1080))
 
-    # Respect iPhone / mobile vertical rotation metadata
-    rotation = 0
+    # Respect iPhone / mobile vertical rotation metadata (side_data_list or tags.rotate)
+    rotated = False
     for side in video_stream.get("side_data_list", []):
         if "rotation" in side:
             try:
-                rotation = int(abs(float(side["rotation"])))
+                if abs(int(round(float(side["rotation"])))) in (90, 270):
+                    rotated = True
+                    break
             except (TypeError, ValueError):
                 pass
-    if rotation in (90, 270):
+    if not rotated:
+        tag_rot = (video_stream.get("tags") or {}).get("rotate")
+        if tag_rot is not None:
+            try:
+                if abs(int(round(float(tag_rot)))) in (90, 270):
+                    rotated = True
+            except (TypeError, ValueError):
+                pass
+    if rotated:
         width, height = height, width
 
-    fps_raw = video_stream.get("r_frame_rate") or "30/1"
+    fps_raw = video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or "30/1"
     try:
-        num, den = fps_raw.split("/")
-        fps = round(float(num) / max(float(den), 1.0), 3)
+        if "/" in fps_raw:
+            num, den = fps_raw.split("/")
+            fps = round(float(num) / max(float(den), 1.0), 3)
+        else:
+            fps = round(float(fps_raw), 3)
+        if fps <= 0 or fps > 240:
+            fps = 30.0
     except Exception:
         fps = 30.0
 
     video_codec = (video_stream.get("codec_name") or "").lower()
+    video_profile = (video_stream.get("profile") or "").lower()
     pix_fmt = (video_stream.get("pix_fmt") or "").lower()
     audio_codec = (audio_stream.get("codec_name") or "").lower() if audio_stream else ""
     audio_channels = int(audio_stream.get("channels", 2)) if audio_stream else 0
@@ -75,7 +121,7 @@ def probe_video(video_path: Path) -> dict:
     is_hdr = (
         color_transfer in ("arib-std-b67", "smpte2084")
         or color_primaries == "bt2020"
-        or "10" in pix_fmt and color_transfer not in ("", "bt709", "unknown")
+        or ("10" in pix_fmt and color_transfer not in ("", "bt709", "unknown"))
     )
 
     return {
@@ -86,6 +132,7 @@ def probe_video(video_path: Path) -> dict:
         "has_audio": audio_stream is not None,
         "size_bytes": video_path.stat().st_size,
         "video_codec": video_codec,
+        "video_profile": video_profile,
         "pix_fmt": pix_fmt,
         "audio_codec": audio_codec,
         "audio_channels": audio_channels,
@@ -97,6 +144,21 @@ def probe_video(video_path: Path) -> dict:
     }
 
 
+def _build_preview_vf(width: int, height: int, is_hdr: bool, use_tonemap: bool) -> str:
+    """Builds a quote-free, vertical-safe FFmpeg scale + optional HDR tone-map + yuv420p chain."""
+    parts: list[str] = []
+    if max(width, height) > 1280:
+        parts.append("scale=1280:1280:force_original_aspect_ratio=decrease:flags=lanczos")
+    parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    if is_hdr and use_tonemap:
+        parts.append(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        )
+    parts.append("format=yuv420p")
+    return ",".join(parts)
+
+
 def ensure_browser_preview(
     video_path: Path,
     proj_dir: Path,
@@ -105,81 +167,111 @@ def ensure_browser_preview(
 ) -> tuple[str, bool, Optional[str]]:
     """
     Ensures Chrome AND Safari can smoothly decode and scrub the video preview.
-    Automatically tone-maps iPhone 10-bit HDR (HLG/Dolby Vision) previews to Rec.709 SDR
-    so browser previews look crisp and never washed out.
+    Caps both horizontal and vertical iPhone 4K/HDR/60fps clips cleanly to <=1280px
+    H.264/yuv420p BT.709 + stereo AAC faststart MP4 while keeping the original file
+    untouched for full-quality 10-bit export.
     """
     ext = video_path.suffix.lower()
     vcodec = info.get("video_codec", "")
+    vprofile = info.get("video_profile", "")
     pix_fmt = info.get("pix_fmt", "")
     acodec = info.get("audio_codec", "")
     achannels = info.get("audio_channels", 2)
     is_hdr = bool(info.get("is_hdr", False))
 
-    chrome_safe_video = vcodec == "h264" and pix_fmt in ("yuv420p", "yuvj420p") and not is_hdr
-    chrome_safe_audio = (not info.get("has_audio")) or (acodec in ("aac", "mp3") and achannels <= 2)
+    chrome_safe_video = (
+        vcodec == "h264"
+        and "10" not in vprofile
+        and pix_fmt == "yuv420p"
+        and not is_hdr
+    )
+    chrome_safe_audio = (not info.get("has_audio")) or (acodec in ("aac", "mp3") and 0 < achannels <= 2)
     chrome_safe_container = ext == ".mp4"
 
     if not force_transcode and chrome_safe_video and chrome_safe_audio and chrome_safe_container:
         return video_path.name, False, None
 
+    ffmpeg_bin = _get_ffmpeg_bin()
     preview_name = "preview.mp4"
     preview_path = proj_dir / preview_name
+    tmp_path = proj_dir / "preview.tmp.mp4"
+    width = int(info.get("width") or 1280)
+    height = int(info.get("height") or 720)
+    has_audio = bool(info.get("has_audio"))
+    can_tonemap = is_hdr and _has_zscale_tonemap()
 
-    # Build preview video filter (HDR tone-map if HDR + zscale/tonemap available, capped at 1080p)
-    vf_parts = ["scale='min(1920,iw)':-2:flags=lanczos"]
-    if is_hdr and _has_zscale_tonemap():
-        vf_parts.append(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        )
-    vf_parts.append("format=yuv420p")
-
-    def _run_preview_encode(vf_chain: str) -> subprocess.CompletedProcess:
+    def _run_preview_encode(vf_chain: str, include_audio: bool) -> subprocess.CompletedProcess:
+        tmp_path.unlink(missing_ok=True)
         cmd = [
-            "ffmpeg",
+            ffmpeg_bin,
             "-y",
             "-v", "error",
             "-i", str(video_path),
             "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c:v", "libx264",
-            "-profile:v", "main",
-            "-level", "4.1",
-            "-preset", "veryfast",
-            "-crf", "22",
+        ]
+        if include_audio:
+            cmd.extend(["-map", "0:a:0?"])
+        cmd.extend([
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-sn",
+            "-dn",
             "-vf", vf_chain,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-ac", "2",
-            "-ar", "48000",
-            "-b:a", "160k",
+            "-color_range", "tv",
             "-movflags", "+faststart",
-            str(preview_path),
-        ]
+            "-max_muxing_queue_size", "1024",
+        ])
+        if include_audio:
+            cmd.extend(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "160k"])
+        else:
+            cmd.append("-an")
+        cmd.extend(["-f", "mp4", str(tmp_path)])
         return subprocess.run(cmd, capture_output=True, text=True)
 
-    res = _run_preview_encode(",".join(vf_parts))
-    if res.returncode != 0 and is_hdr:
-        # Fallback if a specific HDR transfer isn't accepted by zscale
-        res = _run_preview_encode("scale='min(1920,iw)':-2,format=yuv420p")
+    attempts: list[tuple[str, bool]] = []
+    if can_tonemap:
+        attempts.append((_build_preview_vf(width, height, True, True), has_audio))
+    attempts.append((_build_preview_vf(width, height, is_hdr, False), has_audio))
+    if has_audio:
+        # Fallback for iPhone Spatial Audio (apac) or unusual multi-track audio streams
+        attempts.append((_build_preview_vf(width, height, is_hdr, False), False))
 
-    if res.returncode != 0 or not preview_path.exists():
-        return video_path.name, False, None
+    last_err = ""
+    succeeded_with_tonemap = False
+    for idx, (vf_chain, inc_audio) in enumerate(attempts):
+        res = _run_preview_encode(vf_chain, inc_audio)
+        if res.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1000:
+            try:
+                p_info = probe_video(tmp_path)
+                if p_info["duration"] > 0.1:
+                    tmp_path.replace(preview_path)
+                    succeeded_with_tonemap = can_tonemap and idx == 0
+                    if is_hdr and succeeded_with_tonemap:
+                        note = "HDR source detected — tone-mapped Rec.709 preview generated (original 10-bit HDR preserved for export)."
+                    else:
+                        note = f"Auto-converted preview from {vcodec.upper() or ext} ({pix_fmt or 'raw'}) to H.264/AAC for smooth playback."
+                    return preview_name, True, note
+            except Exception as exc:
+                last_err = f"Preview probe failed: {exc}"
+        else:
+            last_err = (res.stderr or "").strip() or last_err
 
-    if is_hdr:
-        note = "HDR source detected — tone-mapped Rec.709 preview generated (original 10-bit HDR preserved for export)."
-    else:
-        note = f"Auto-converted preview from {vcodec.upper() or ext} ({pix_fmt or 'raw'}) to H.264/AAC for smooth playback."
-    return preview_name, True, note
+    tmp_path.unlink(missing_ok=True)
+    print(f"[media] Preview transcode failed for {video_path.name}: {last_err}", file=sys.stderr)
+    return video_path.name, False, last_err or "Preview transcode failed."
 
 
 def extract_waveform(video_path: Path, num_bars: int = 360) -> list[float]:
     """Extracts normalized amplitude peaks (0.05..1.0) for the timeline audio waveform."""
     cmd = [
-        "ffmpeg",
+        _get_ffmpeg_bin(),
         "-v", "error",
         "-i", str(video_path),
         "-vn",
@@ -225,7 +317,7 @@ def generate_thumbnails(video_path: Path, out_dir: Path, duration: float, count:
 
     pattern = str(out_dir / "thumb_%02d.jpg")
     cmd = [
-        "ffmpeg",
+        _get_ffmpeg_bin(),
         "-y",
         "-v", "error",
         "-i", str(video_path),
