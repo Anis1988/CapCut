@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  Check,
   Loader2,
   Plus,
   RefreshCw,
@@ -145,6 +146,10 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   const deletedFillers = useMemo(() => words.filter((w) => w.is_filler && w.deleted).length, [words]);
   const deletedSilences = useMemo(() => silences.filter((s) => s.deleted).length, [silences]);
   const deletedRetakes = useMemo(() => retakes.filter((r) => r.deleted).length, [retakes]);
+
+  const allFillersCut = fillerCount > 0 && deletedFillers === fillerCount;
+  const allRetakesCut = retakes.length > 0 && deletedRetakes === retakes.length;
+  const allSilencesCut = silences.length > 0 && deletedSilences === silences.length;
 
   const addFiller = () => {
     const cleaned = newFiller.trim().toLowerCase();
@@ -318,36 +323,74 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         )}
       </div>
 
-      {/* Bulk One-Click Cut Actions */}
+      {/* Bulk Toggle Cut Actions */}
       {(words.length > 0 || silences.length > 0) && (
         <div className="space-y-2">
           <div className="grid grid-cols-3 gap-1.5">
             <button
+              type="button"
+              aria-pressed={allFillersCut}
               onClick={onAutoCutFillers}
-              className="py-2 px-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+              title={allFillersCut ? 'Click to keep all filler words' : 'Click to cut all filler words'}
+              className={`py-2 px-2 rounded-lg border text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition ${
+                allFillersCut
+                  ? 'bg-amber-400/25 text-amber-100 border-amber-300 ring-1 ring-amber-300/60 shadow-sm'
+                  : deletedFillers > 0
+                  ? 'bg-amber-500/15 text-amber-200 border-amber-500/50'
+                  : 'bg-studio-panel/80 hover:bg-amber-500/15 text-amber-300 border-amber-500/30'
+              }`}
             >
               <span className="flex items-center gap-1">
-                <Scissors className="w-3 h-3" /> Fillers
+                {allFillersCut ? <Check className="w-3 h-3 text-amber-200" /> : <Scissors className="w-3 h-3" />}
+                Fillers
               </span>
-              <span className="text-[10px] opacity-80">{fillerCount} found</span>
+              <span className="text-[10px] opacity-90">
+                {allFillersCut ? `Cut (${fillerCount})` : `${deletedFillers}/${fillerCount} cut`}
+              </span>
             </button>
+
             <button
+              type="button"
+              aria-pressed={allRetakesCut}
               onClick={onAutoCutRetakes}
-              className="py-2 px-2 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+              title={allRetakesCut ? 'Click to keep all retakes' : 'Click to cut all retakes'}
+              className={`py-2 px-2 rounded-lg border text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition ${
+                allRetakesCut
+                  ? 'bg-purple-400/25 text-purple-100 border-purple-300 ring-1 ring-purple-300/60 shadow-sm'
+                  : deletedRetakes > 0
+                  ? 'bg-purple-500/15 text-purple-200 border-purple-500/50'
+                  : 'bg-studio-panel/80 hover:bg-purple-500/15 text-purple-300 border-purple-500/30'
+              }`}
             >
               <span className="flex items-center gap-1">
-                <Repeat2 className="w-3 h-3" /> Retakes
+                {allRetakesCut ? <Check className="w-3 h-3 text-purple-200" /> : <Repeat2 className="w-3 h-3" />}
+                Retakes
               </span>
-              <span className="text-[10px] opacity-80">{retakes.length} found</span>
+              <span className="text-[10px] opacity-90">
+                {allRetakesCut ? `Cut (${retakes.length})` : `${deletedRetakes}/${retakes.length} cut`}
+              </span>
             </button>
+
             <button
+              type="button"
+              aria-pressed={allSilencesCut}
               onClick={onAutoCutSilences}
-              className="py-2 px-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+              title={allSilencesCut ? 'Click to keep all silences' : 'Click to cut all silences'}
+              className={`py-2 px-2 rounded-lg border text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition ${
+                allSilencesCut
+                  ? 'bg-rose-400/25 text-rose-100 border-rose-300 ring-1 ring-rose-300/60 shadow-sm'
+                  : deletedSilences > 0
+                  ? 'bg-rose-500/15 text-rose-200 border-rose-500/50'
+                  : 'bg-studio-panel/80 hover:bg-rose-500/15 text-rose-300 border-rose-500/30'
+              }`}
             >
               <span className="flex items-center gap-1">
-                <Scissors className="w-3 h-3" /> Silences
+                {allSilencesCut ? <Check className="w-3 h-3 text-rose-200" /> : <Scissors className="w-3 h-3" />}
+                Silences
               </span>
-              <span className="text-[10px] opacity-80">{silences.length} gaps</span>
+              <span className="text-[10px] opacity-90">
+                {allSilencesCut ? `Cut (${silences.length})` : `${deletedSilences}/${silences.length} cut`}
+              </span>
             </button>
           </div>
 

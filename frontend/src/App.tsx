@@ -500,6 +500,38 @@ export default function App() {
     [setManualSegments],
   );
 
+  const handleAutoCutFillers = useCallback(() => {
+    const fillerWordsList = words.filter((w) => w.is_filler);
+    if (fillerWordsList.length === 0) return;
+    const allCut = fillerWordsList.every((w) => w.deleted);
+    const nextDeleted = !allCut;
+    const nextWords = words.map((w) => (w.is_filler ? { ...w, deleted: nextDeleted } : w));
+    applyBatch({
+      words: nextWords,
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
+  }, [words, applyBatch, subtitleStyle.max_words_per_line]);
+
+  const handleAutoCutRetakes = useCallback(() => {
+    if (retakes.length === 0) return;
+    const allCut = retakes.every((r) => r.deleted);
+    const nextDeleted = !allCut;
+    const allRetakeIds = new Set(retakes.flatMap((r) => r.word_ids));
+    const nextWords = words.map((w) => (allRetakeIds.has(w.id) ? { ...w, deleted: nextDeleted } : w));
+    applyBatch({
+      words: nextWords,
+      retakes: retakes.map((r) => ({ ...r, deleted: nextDeleted })),
+      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
+    });
+  }, [retakes, words, applyBatch, subtitleStyle.max_words_per_line]);
+
+  const handleAutoCutSilences = useCallback(() => {
+    if (silences.length === 0) return;
+    const allCut = silences.every((s) => s.deleted);
+    const nextDeleted = !allCut;
+    setSilences((prev) => prev.map((s) => ({ ...s, deleted: nextDeleted })));
+  }, [silences, setSilences]);
+
   const handleUpdateStudioEffect = useCallback((id: string, patch: Partial<StudioEffectItem>) => {
     setVideoFx((prev) => ({
       ...prev,
@@ -844,28 +876,12 @@ export default function App() {
     });
   };
 
-  const handleAutoCutFillers = () => {
-    const nextWords = words.map((w) => (w.is_filler ? { ...w, deleted: true } : w));
-    applyBatch({
-      words: nextWords,
-      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
-    });
-  };
-
-  const handleAutoCutRetakes = () => {
-    if (retakes.length === 0) return;
-    const allRetakeIds = new Set(retakes.flatMap((r) => r.word_ids));
-    const nextWords = words.map((w) => (allRetakeIds.has(w.id) ? { ...w, deleted: true } : w));
-    applyBatch({
-      words: nextWords,
-      retakes: retakes.map((r) => ({ ...r, deleted: true })),
-      subtitles: rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line),
-    });
-  };
-
-  const handleAutoCutSilences = () => {
-    setSilences((prev) => prev.map((s) => ({ ...s, deleted: true })));
-  };
+  const handleAutoCutSilences = useCallback(() => {
+    if (silences.length === 0) return;
+    const allCut = silences.every((s) => s.deleted);
+    const nextDeleted = !allCut;
+    setSilences((prev) => prev.map((s) => ({ ...s, deleted: nextDeleted })));
+  }, [silences, setSilences]);
 
   const handleRestoreAllCuts = () => {
     const restoredWords = words.map((w) => ({ ...w, deleted: false }));
