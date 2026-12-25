@@ -8,6 +8,9 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
+# Quiet non-fatal Hugging Face Hub unauthenticated warnings unless overridden
+export HF_HUB_VERBOSITY="${HF_HUB_VERBOSITY:-error}"
+
 cd "$ROOT_DIR/backend"
 
 # Prefer uv for 10-30x faster dependency installs if installed; otherwise use python3.12-3.13 + pip

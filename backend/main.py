@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
+import os
 import re
 import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+# Quiet non-fatal Hugging Face Hub unauthenticated download warnings by default
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -80,6 +87,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _has_hf_token() -> bool:
+    if os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        return True
+    hf_home = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+    token_file = hf_home / "token"
+    try:
+        return token_file.exists() and bool(token_file.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
 def _project_dir(project_id: str) -> Path:
     safe_id = Path(project_id).name
     p = STORAGE_DIR / safe_id
@@ -148,6 +166,7 @@ def health() -> dict:
         "lama_inpainting": HAS_LAMA,
         "mediapipe": HAS_MEDIAPIPE,
         "noisereduce": HAS_NOISEREDUCE,
+        "hf_authenticated": _has_hf_token(),
     }
 
 
