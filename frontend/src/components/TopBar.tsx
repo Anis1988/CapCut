@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Check,
   Cpu,
+  Crown,
   Download,
   Film,
   FolderOpen,
@@ -21,11 +22,13 @@ interface TopBarProps {
   effectiveDuration: number;
   aspectRatio: AspectRatio;
   showSafeZone: boolean;
+  isMaxQuality: boolean;
   saveStatus: 'idle' | 'saving' | 'saved';
   canUndo: boolean;
   canRedo: boolean;
   onAspectRatioChange: (ratio: AspectRatio) => void;
   onToggleSafeZone: () => void;
+  onApplyMaxQuality: () => void;
   onOpenProjects: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -47,11 +50,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   effectiveDuration,
   aspectRatio,
   showSafeZone,
+  isMaxQuality,
   saveStatus,
   canUndo,
   canRedo,
   onAspectRatioChange,
   onToggleSafeZone,
+  onApplyMaxQuality,
   onOpenProjects,
   onUndo,
   onRedo,
@@ -74,7 +79,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               {health?.hardware_encoder ? (
                 <>
                   <Zap className="w-2.5 h-2.5 text-emerald-400" />
-                  <span className="text-emerald-300">GPU Ready</span>
+                  <span className="text-emerald-300">
+                    {health.hevc_encoder ? 'Apple GPU + 10-bit' : 'GPU Ready'}
+                  </span>
                 </>
               ) : (
                 <>
@@ -100,19 +107,19 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div className="h-6 w-px bg-studio-border" />
             <div className="flex items-center gap-2 min-w-0">
               <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0 hidden md:block" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[160px]">
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[140px]">
                 {project.filename}
               </span>
               <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0 hidden xl:inline">
                 {formatTime(project.duration)} → <strong className="text-cyan-400">{formatTime(effectiveDuration)}</strong>
               </span>
               {savedSeconds >= 0.5 && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0 hidden lg:inline">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0 hidden 2xl:inline">
                   -{formatTime(savedSeconds)}
                 </span>
               )}
               {saveStatus === 'saved' && (
-                <span className="text-[10px] text-zinc-500 hidden xl:flex items-center gap-0.5 shrink-0">
+                <span className="text-[10px] text-zinc-500 hidden 2xl:flex items-center gap-0.5 shrink-0">
                   <Check className="w-3 h-3 text-emerald-400" /> Saved
                 </span>
               )}
@@ -121,7 +128,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
       </div>
 
-      {/* Center: Quick Aspect Ratio Switcher + Safe Zone */}
+      {/* Center: Quick Aspect Ratio Switcher, Safe Zone & 1-Click Max Quality */}
       {project && (
         <div className="hidden lg:flex items-center gap-1.5">
           <div className="flex items-center gap-1 bg-studio-bg p-1 rounded-lg border border-studio-border">
@@ -151,6 +158,19 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             <Shield className="w-3.5 h-3.5" />
             Safe Zone
+          </button>
+
+          <button
+            onClick={onApplyMaxQuality}
+            title="One-click Max Quality for Apple Silicon (Large-v3-Turbo, Silero VAD, Master VideoToolbox HEVC 10-bit, Lanczos, 320k Audio, Studio Voice Isolation, AI LaMa)"
+            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1 transition ${
+              isMaxQuality
+                ? 'bg-gradient-to-r from-amber-400/20 to-emerald-400/20 text-amber-200 border-amber-400/60 shadow-sm'
+                : 'bg-studio-bg text-amber-300/90 border-amber-500/30 hover:border-amber-400 hover:bg-amber-500/10'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5 text-amber-400" />
+            {isMaxQuality ? 'Max Quality: ON' : 'Max Quality'}
           </button>
         </div>
       )}
@@ -191,7 +211,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-zinc-950 transition shadow-sm"
             >
               <Download className="w-3.5 h-3.5 stroke-[2.5]" />
-              Export MP4
+              Export
             </button>
           </>
         )}

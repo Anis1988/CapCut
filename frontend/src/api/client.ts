@@ -19,6 +19,7 @@ import {
   TimeRange,
   VadMode,
   VideoAdjustments,
+  WhisperModelSize,
   WordToken,
 } from '../types/editor';
 
@@ -215,7 +216,7 @@ export async function startTranscribeJob(
   projectId: string,
   payload: {
     language: string | null;
-    model_size: 'tiny' | 'base' | 'small' | 'medium';
+    model_size: WhisperModelSize;
     engine: AsrEngine;
     vad_mode: VadMode;
     filler_words: string[];
@@ -330,7 +331,11 @@ export async function findHighlights(
 
 export async function runSmartReframe(
   projectId: string,
-  payload: { aspect_ratio: '16:9' | '9:16' | '1:1' | '4:5'; sample_interval?: number },
+  payload: {
+    aspect_ratio: '16:9' | '9:16' | '1:1' | '4:5';
+    sample_interval?: number;
+    high_precision?: boolean;
+  },
 ): Promise<{ keyframes: ReframeKeyframe[]; detector_used: string; face_hits: number }> {
   const res = await fetch(`/api/projects/${projectId}/smart-reframe`, {
     method: 'POST',

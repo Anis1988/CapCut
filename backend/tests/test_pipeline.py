@@ -47,14 +47,14 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 90.0) -> dic
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health & v3 capabilities
+    # 1. Health & v3.1 M5 Pro capabilities
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
     h = r.json()
     print(
-        f"[PASS] /api/health (hw={h['hardware_encoder']}, silero_vad={h['silero_vad']}, "
-        f"parakeet={h['parakeet_mlx']}, lama={h['lama_inpainting']}, "
-        f"mediapipe={h['mediapipe']}, noisereduce={h['noisereduce']})"
+        f"[PASS] /api/health (h264={h['hardware_encoder']}, hevc={h['hevc_encoder']}, "
+        f"prores={h['prores_encoder']}, vt_qscale={h['videotoolbox_qscale']}, "
+        f"silero_vad={h['silero_vad']}, parakeet={h['parakeet_mlx']}, lama={h['lama_inpainting']})"
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -112,13 +112,16 @@ def run_smoke_tests() -> None:
         assert r_hl.status_code == 200 and len(r_hl.json()["highlights"]) >= 1
         print(f"[PASS] /highlights ({len(r_hl.json()['highlights'])} ranked highlights)")
 
-        # 6. Smart Auto-Reframe (MediaPipe / OpenCV)
-        r_rf = client.post(f"/api/projects/{pid}/smart-reframe", json={"aspect_ratio": "9:16"})
+        # 6. High-Precision Smart Auto-Reframe (640px / 4 FPS)
+        r_rf = client.post(
+            f"/api/projects/{pid}/smart-reframe",
+            json={"aspect_ratio": "9:16", "high_precision": True},
+        )
         assert r_rf.status_code == 200 and len(r_rf.json()["keyframes"]) >= 1
         keyframes = r_rf.json()["keyframes"]
-        print(f"[PASS] /smart-reframe ({len(keyframes)} keyframes, detector={r_rf.json()['detector_used']})")
+        print(f"[PASS] /smart-reframe HQ ({len(keyframes)} keyframes, detector={r_rf.json()['detector_used']})")
 
-        # 7. Object Removal Preview + Moving-Object Tracking
+        # 7. Object Removal Preview
         sample_region = {
             "id": "obj_1",
             "label": "Test Object",
@@ -144,17 +147,22 @@ def run_smoke_tests() -> None:
         assert r_prev.status_code == 200 and r_prev.json()["preview_url"].endswith(".png"), r_prev.text
         print("[PASS] /preview-removal instant object removal frame preview")
 
-        # 8. Async SSE Export Job (GPU + Studio Voice Isolation + Moving Object Removal + Smart Reframe)
+        # 8. Async SSE Master-Tier Export (HEVC 10-bit or H.264 + Lanczos + 320k Audio + Studio Voice + Smart Reframe)
+        target_codec = "hevc_10bit" if h.get("hevc_encoder") else "h264"
         r_job = client.post(
             f"/api/projects/{pid}/jobs/export",
             json={
                 "cut_ranges": [{"start": 2.2, "end": 3.7}],
-                "subtitles": [{"id": "c0", "start": 0.2, "end": 1.8, "text": "CapCut Studio v3", "words": []}],
+                "subtitles": [{"id": "c0", "start": 0.2, "end": 1.8, "text": "CapCut Studio Master", "words": []}],
                 "adjustments": {
                     "aspect_ratio": "9:16",
                     "reframe_mode": "smart",
                     "cut_style": "seamless",
                     "use_hardware_encoding": True,
+                    "quality_tier": "master",
+                    "video_codec": target_codec,
+                    "audio_bitrate": "320k",
+                    "high_precision_ai": True,
                 },
                 "audio": {
                     "denoise": True,
@@ -167,14 +175,14 @@ def run_smoke_tests() -> None:
                 "reframe_keyframes": keyframes,
                 "burn_subtitles": True,
                 "resolution": "720p",
-                "output_name": "smoke_v3",
+                "output_name": "smoke_master",
             },
         )
         assert r_job.status_code == 200, r_job.text
         res_job = _wait_for_job(client, r_job.json()["job_id"])
         assert res_job["status"] == "completed", f"Export job failed: {res_job}"
         assert res_job["result"]["size_bytes"] > 1000
-        print(f"[PASS] /jobs/export GPU+StudioVoice+TrackedErase+SmartReframe ({res_job['result']['size_bytes']} bytes)")
+        print(f"[PASS] /jobs/export Master ({target_codec}, 320k/48kHz, {res_job['result']['size_bytes']} bytes)")
 
         # 9. Parallel Split Batch Export
         r_plan = client.post(f"/api/projects/{pid}/split-plan", json={"mode": "parts", "num_parts": 2})

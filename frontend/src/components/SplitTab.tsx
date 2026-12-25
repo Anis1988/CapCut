@@ -78,7 +78,7 @@ export const SplitTab: React.FC<SplitTabProps> = ({
   const [applyEdits, setApplyEdits] = useState(true);
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [resolution, setResolution] = useState<ResolutionOption>('1080p');
-  const [parallelWorkers, setParallelWorkers] = useState(3);
+  const [parallelWorkers, setParallelWorkers] = useState(4);
 
   if (!hasProject) {
     return (
@@ -379,7 +379,7 @@ export const SplitTab: React.FC<SplitTabProps> = ({
                   <option value="720p">720p HD</option>
                   <option value="1080p">1080p Full HD</option>
                   <option value="4k">4K UHD</option>
-                  <option value="source">Source</option>
+                  <option value="source">Original Source</option>
                 </select>
               </div>
               <div>
@@ -391,8 +391,9 @@ export const SplitTab: React.FC<SplitTabProps> = ({
                 >
                   <option value={1}>1× Sequential</option>
                   <option value={2}>2× Parallel</option>
-                  <option value={3}>3× Parallel (Fast)</option>
-                  <option value={4}>4× Parallel (Max)</option>
+                  <option value={3}>3× Parallel</option>
+                  <option value={4}>4× Parallel (Fast)</option>
+                  <option value={6}>6× Parallel (M-Pro Max)</option>
                 </select>
               </div>
             </div>

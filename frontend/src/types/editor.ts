@@ -12,6 +12,10 @@ export type RemovalTool = 'lasso' | 'brush' | 'box';
 export type RemovalMethod = 'lama' | 'inpaint' | 'blur' | 'delogo';
 export type VadMode = 'silero' | 'db';
 export type AsrEngine = 'auto' | 'parakeet' | 'mlx' | 'faster-whisper';
+export type WhisperModelSize = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo' | 'large-v3';
+export type QualityTier = 'balanced' | 'high' | 'master';
+export type VideoCodecOption = 'h264' | 'hevc_10bit' | 'prores';
+export type AudioBitrateOption = '192k' | '256k' | '320k';
 
 export interface RemovalRegion {
   id: string;
@@ -212,6 +216,10 @@ export interface VideoAdjustments {
   cut_crossfade_ms: number;
   min_keep_duration: number;
   use_hardware_encoding: boolean;
+  quality_tier: QualityTier;
+  video_codec: VideoCodecOption;
+  audio_bitrate: AudioBitrateOption;
+  high_precision_ai: boolean;
   export_preset: ExportPresetId;
 }
 
@@ -231,6 +239,9 @@ export interface HealthInfo {
   status: string;
   ffmpeg: boolean;
   hardware_encoder: string | null;
+  hevc_encoder?: string | null;
+  prores_encoder?: string | null;
+  videotoolbox_qscale?: boolean;
   subtitle_backend: string;
   mlx_whisper: boolean;
   parakeet_mlx: boolean;
@@ -257,8 +268,8 @@ export interface ProjectMetadata {
   filename: string;
   video_url: string;
   duration: number;
-  width: int_or_num;
-  height: int_or_num;
+  width: number;
+  height: number;
   fps: number;
   has_audio: boolean;
   size_bytes: number;
@@ -271,8 +282,6 @@ export interface ProjectMetadata {
   created_at?: string | null;
   updated_at?: string | null;
 }
-
-type int_or_num = number;
 
 export interface ProjectSummary {
   project_id: string;
@@ -371,6 +380,10 @@ export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
   cut_crossfade_ms: 50,
   min_keep_duration: 0.25,
   use_hardware_encoding: true,
+  quality_tier: 'high',
+  video_codec: 'h264',
+  audio_bitrate: '256k',
+  high_precision_ai: false,
   export_preset: 'custom',
 };
 

@@ -19,6 +19,7 @@ import {
   RetakeGroup,
   SilenceGap,
   VadMode,
+  WhisperModelSize,
   WordToken,
 } from '../types/editor';
 import { formatTime } from '../utils/time';
@@ -35,6 +36,8 @@ interface SmartCutTabProps {
   engineUsed: string | null;
   vadUsed: string | null;
   vadMode: VadMode;
+  modelSize: WhisperModelSize;
+  asrEngine: AsrEngine;
   words: WordToken[];
   silences: SilenceGap[];
   retakes: RetakeGroup[];
@@ -47,6 +50,8 @@ interface SmartCutTabProps {
   minKeepDuration: number;
   currentTime: number;
   onChangeVadMode: (mode: VadMode) => void;
+  onChangeModelSize: (size: WhisperModelSize) => void;
+  onChangeAsrEngine: (engine: AsrEngine) => void;
   onChangeFillerWords: (list: string[]) => void;
   onChangeSilenceConfig: (cfg: {
     thresholdDb?: number;
@@ -60,7 +65,7 @@ interface SmartCutTabProps {
   }) => void;
   onTranscribe: (
     language: string | null,
-    modelSize: 'tiny' | 'base' | 'small' | 'medium',
+    modelSize: WhisperModelSize,
     engine: AsrEngine,
   ) => void;
   onCancelTranscribe: () => void;
@@ -97,6 +102,8 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   engineUsed,
   vadUsed,
   vadMode,
+  modelSize,
+  asrEngine,
   words,
   silences,
   retakes,
@@ -109,6 +116,8 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   minKeepDuration,
   currentTime,
   onChangeVadMode,
+  onChangeModelSize,
+  onChangeAsrEngine,
   onChangeFillerWords,
   onChangeSilenceConfig,
   onChangeCutFlow,
@@ -125,8 +134,6 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   onSeek,
 }) => {
   const [language, setLanguage] = useState<string>('auto');
-  const [modelSize, setModelSize] = useState<'tiny' | 'base' | 'small' | 'medium'>('base');
-  const [engine, setEngine] = useState<AsrEngine>('auto');
   const [newFiller, setNewFiller] = useState('');
   const transcriptParentRef = useRef<HTMLDivElement>(null);
 
@@ -145,7 +152,6 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
     setNewFiller('');
   };
 
-  // Group interleaved transcript tokens into compact rows for 60fps @tanstack/react-virtual rendering
   const tokenRows = useMemo(() => {
     const items: TranscriptToken[] = [
       ...words.map((word) => ({ kind: 'word' as const, start: word.start, word })),
@@ -181,10 +187,12 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video to enable Parakeet/Whisper GPU transcription, Silero Neural VAD silence detection, filler removal (“hmm”, “hein”), and auto-retake removal.
+        Upload a video to enable Whisper Large-v3-Turbo / Parakeet GPU transcription, Silero Neural VAD silence detection, filler removal (“hmm”, “hein”), and auto-retake removal.
       </div>
     );
   }
+
+  const isParakeetForced = asrEngine === 'parakeet' && parakeetAvailable;
 
   return (
     <div className="p-4 space-y-4 overflow-y-auto h-full">
@@ -202,7 +210,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
               </span>
             )}
             {engineUsed && (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 truncate max-w-[125px]">
                 {engineUsed}
               </span>
             )}
@@ -226,31 +234,37 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             </select>
           </div>
           <div>
-            <label className="text-[10px] text-zinc-400 block mb-1">Model</label>
+            <label className="text-[10px] text-zinc-400 block mb-1">
+              Whisper Model
+            </label>
             <select
               value={modelSize}
-              onChange={(e) => setModelSize(e.target.value as 'tiny' | 'base' | 'small' | 'medium')}
-              className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
+              disabled={isParakeetForced}
+              onChange={(e) => onChangeModelSize(e.target.value as WhisperModelSize)}
+              title={
+                isParakeetForced
+                  ? 'Parakeet MLX uses its own 0.6B v3 model'
+                  : 'Large-v3-Turbo is fastest+sharpest on Apple Silicon; Large-v3 is max accuracy'
+              }
+              className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200 disabled:opacity-45"
             >
               <option value="tiny">Tiny</option>
               <option value="base">Base</option>
               <option value="small">Small</option>
               <option value="medium">Medium</option>
+              <option value="large-v3-turbo">Large-v3-Turbo</option>
+              <option value="large-v3">Large-v3 (Max)</option>
             </select>
           </div>
           <div>
             <label className="text-[10px] text-zinc-400 block mb-1">Engine</label>
             <select
-              value={engine}
-              onChange={(e) => setEngine(e.target.value as AsrEngine)}
+              value={asrEngine}
+              onChange={(e) => onChangeAsrEngine(e.target.value as AsrEngine)}
               className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
             >
               <option value="auto">
-                {parakeetAvailable
-                  ? 'Auto (Parakeet)'
-                  : mlxAvailable
-                  ? 'Auto (MLX GPU)'
-                  : 'Auto (CPU)'}
+                {mlxAvailable ? 'Auto (Apple GPU)' : 'Auto (CPU)'}
               </option>
               {parakeetAvailable && <option value="parakeet">Parakeet MLX</option>}
               {mlxAvailable && <option value="mlx">MLX Whisper</option>}
@@ -288,7 +302,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
           </div>
         ) : (
           <button
-            onClick={() => onTranscribe(language === 'auto' ? null : language, modelSize, engine)}
+            onClick={() => onTranscribe(language === 'auto' ? null : language, modelSize, asrEngine)}
             className="w-full py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-2 transition"
           >
             <Sparkles className="w-4 h-4" />
@@ -584,7 +598,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         </div>
       </div>
 
-      {/* Virtualized Interactive Transcript Editor (@tanstack/react-virtual) */}
+      {/* Virtualized Interactive Transcript Editor */}
       {tokenRows.length > 0 && (
         <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2">
           <div className="flex items-center justify-between">

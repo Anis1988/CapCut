@@ -75,6 +75,7 @@ import {
   TimeRange,
   VadMode,
   VideoAdjustments,
+  WhisperModelSize,
   WordToken,
 } from './types/editor';
 import {
@@ -101,7 +102,6 @@ export default function App() {
   const cancelSplitsRef = useRef<(() => Promise<void>) | null>(null);
   const skipNextAutoSaveRef = useRef(false);
 
-  // Zustand + Zundo centralized editable state with automatic Undo/Redo
   const words = useEditorStore((s) => s.words);
   const silences = useEditorStore((s) => s.silences);
   const retakes = useEditorStore((s) => s.retakes);
@@ -136,13 +136,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Recent projects & auto-save state
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  // Playback, Selection & UI overlays
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
@@ -152,16 +150,17 @@ export default function App() {
   const [naturalSnap, setNaturalSnap] = useState(true);
   const [tempSkipRange, setTempSkipRange] = useState<TimeRange | null>(null);
 
-  // Style & settings state
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE);
   const [adjustments, setAdjustments] = useState<VideoAdjustments>(DEFAULT_ADJUSTMENTS);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO);
 
-  // Smart Cut & SSE transcription state
+  // Smart Cut & ASR state
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
   const [vadUsed, setVadUsed] = useState<string | null>(null);
   const [vadMode, setVadMode] = useState<VadMode>('silero');
+  const [modelSize, setModelSize] = useState<WhisperModelSize>('large-v3-turbo');
+  const [asrEngine, setAsrEngine] = useState<AsrEngine>('auto');
   const [fillerWords, setFillerWords] = useState<string[]>(DEFAULT_FILLER_WORDS);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(-35);
   const [minSilenceDuration, setMinSilenceDuration] = useState(0.55);
@@ -170,7 +169,6 @@ export default function App() {
   const [transcribeProgress, setTranscribeProgress] = useState<JobProgress | null>(null);
   const [isRescanning, setIsRescanning] = useState(false);
 
-  // AI Highlights & Split state
   const [highlights, setHighlights] = useState<HighlightClip[]>([]);
   const [isFindingHighlights, setIsFindingHighlights] = useState(false);
   const [splitParts, setSplitParts] = useState<SplitPart[]>([]);
@@ -179,12 +177,10 @@ export default function App() {
   const [splitExportProgress, setSplitExportProgress] = useState<JobProgress | null>(null);
   const [exportedSplitsResult, setExportedSplitsResult] = useState<ExportedSplitResult | null>(null);
 
-  // Smart Auto-Reframe tracking
   const [reframeKeyframes, setReframeKeyframes] = useState<ReframeKeyframe[]>([]);
   const [reframeMeta, setReframeMeta] = useState<{ detector: string; faceHits: number } | null>(null);
   const [isTrackingReframe, setIsTrackingReframe] = useState(false);
 
-  // Interactive Object Removal
   const [eraseDrawMode, setEraseDrawMode] = useState(false);
   const [eraseTool, setEraseTool] = useState<RemovalTool>('lasso');
   const [eraseBrushSize, setEraseBrushSize] = useState(0.04);
@@ -192,7 +188,6 @@ export default function App() {
   const [isPreviewingRemoval, setIsPreviewingRemoval] = useState(false);
   const [removalPreviewUrl, setRemovalPreviewUrl] = useState<string | null>(null);
 
-  // Export modal state (SSE)
   const [showExportModal, setShowExportModal] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<JobProgress | null>(null);
@@ -229,7 +224,6 @@ export default function App() {
     refreshProjects();
   }, [refreshProjects]);
 
-  // Debounced Project Auto-Save
   useEffect(() => {
     if (!project) return;
     if (skipNextAutoSaveRef.current) {
@@ -252,6 +246,8 @@ export default function App() {
         engineUsed,
         vadUsed,
         vadMode,
+        modelSize,
+        asrEngine,
         fillerWords,
         silenceThresholdDb,
         minSilenceDuration,
@@ -283,6 +279,8 @@ export default function App() {
     engineUsed,
     vadUsed,
     vadMode,
+    modelSize,
+    asrEngine,
     fillerWords,
     silenceThresholdDb,
     minSilenceDuration,
@@ -304,6 +302,43 @@ export default function App() {
     if (!project) return 0;
     return computeEffectiveDuration(project.duration, cutRanges, adjustments.speed);
   }, [project, cutRanges, adjustments.speed]);
+
+  const isMaxQuality = useMemo(() => {
+    return (
+      adjustments.quality_tier === 'master' &&
+      adjustments.high_precision_ai &&
+      adjustments.audio_bitrate === '320k' &&
+      (modelSize === 'large-v3-turbo' || modelSize === 'large-v3')
+    );
+  }, [adjustments, modelSize]);
+
+  // 1-Click Max Quality tuned for Apple Silicon M5 Pro (24GB RAM, 1TB SSD)
+  const handleApplyMaxQuality = useCallback(() => {
+    setModelSize('large-v3-turbo');
+    setAsrEngine('auto');
+    setVadMode(health?.silero_vad ? 'silero' : 'db');
+    setNaturalSnap(true);
+    setEraseDefaultMethod(health?.lama_inpainting ? 'lama' : 'inpaint');
+    setAdjustments((prev) => ({
+      ...prev,
+      cut_style: 'seamless',
+      cut_crossfade_ms: 50,
+      min_keep_duration: 0.25,
+      quality_tier: 'master',
+      video_codec: health?.hevc_encoder ? 'hevc_10bit' : 'h264',
+      audio_bitrate: '320k',
+      use_hardware_encoding: Boolean(health?.hardware_encoder),
+      high_precision_ai: true,
+    }));
+    setAudio((prev) => ({
+      ...prev,
+      denoise: true,
+      denoise_mode: health?.noisereduce ? 'studio' : 'ffmpeg',
+      denoise_strength: 0.75,
+      normalize: true,
+      target_lufs: -14,
+    }));
+  }, [health]);
 
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
@@ -416,7 +451,6 @@ export default function App() {
     [setManualSegments],
   );
 
-  // Global keyboard shortcuts (Space, S, I, O, Delete/Backspace, J/L, Esc, Cmd/Ctrl+Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
@@ -564,6 +598,8 @@ export default function App() {
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
         if (typeof s.vadUsed === 'string') setVadUsed(s.vadUsed);
         if (s.vadMode === 'silero' || s.vadMode === 'db') setVadMode(s.vadMode);
+        if (typeof s.modelSize === 'string') setModelSize(s.modelSize as WhisperModelSize);
+        if (typeof s.asrEngine === 'string') setAsrEngine(s.asrEngine as AsrEngine);
         if (Array.isArray(s.fillerWords)) setFillerWords(s.fillerWords as string[]);
         if (typeof s.silenceThresholdDb === 'number') setSilenceThresholdDb(s.silenceThresholdDb);
         if (typeof s.minSilenceDuration === 'number') setMinSilenceDuration(s.minSilenceDuration);
@@ -618,7 +654,7 @@ export default function App() {
 
   const handleTranscribe = async (
     language: string | null,
-    modelSize: 'tiny' | 'base' | 'small' | 'medium',
+    selectedModel: WhisperModelSize,
     engine: AsrEngine,
   ) => {
     if (!project) return;
@@ -628,7 +664,7 @@ export default function App() {
     try {
       const { job_id } = await startTranscribeJob(project.project_id, {
         language,
-        model_size: modelSize,
+        model_size: selectedModel,
         engine,
         vad_mode: vadMode,
         filler_words: fillerWords,
@@ -927,6 +963,7 @@ export default function App() {
         adjustments.aspect_ratio === 'original' ? '9:16' : adjustments.aspect_ratio;
       const res = await runSmartReframe(project.project_id, {
         aspect_ratio: targetRatio,
+        high_precision: adjustments.high_precision_ai || adjustments.quality_tier === 'master',
       });
       setReframeKeyframes(res.keyframes);
       setReframeMeta({ detector: res.detector_used, faceHits: res.face_hits });
@@ -1004,6 +1041,7 @@ export default function App() {
         effectiveDuration={effectiveDuration}
         aspectRatio={adjustments.aspect_ratio}
         showSafeZone={showSafeZone}
+        isMaxQuality={isMaxQuality}
         saveStatus={saveStatus}
         canUndo={pastCount > 0}
         canRedo={futureCount > 0}
@@ -1011,6 +1049,7 @@ export default function App() {
           setAdjustments((prev) => ({ ...prev, aspect_ratio: ratio, export_preset: 'custom' }))
         }
         onToggleSafeZone={() => setShowSafeZone((v) => !v)}
+        onApplyMaxQuality={handleApplyMaxQuality}
         onOpenProjects={() => {
           refreshProjects();
           setShowProjectsDrawer(true);
@@ -1113,6 +1152,8 @@ export default function App() {
                 engineUsed={engineUsed}
                 vadUsed={vadUsed}
                 vadMode={vadMode}
+                modelSize={modelSize}
+                asrEngine={asrEngine}
                 words={words}
                 silences={silences}
                 retakes={retakes}
@@ -1125,6 +1166,8 @@ export default function App() {
                 minKeepDuration={adjustments.min_keep_duration}
                 currentTime={currentTime}
                 onChangeVadMode={setVadMode}
+                onChangeModelSize={setModelSize}
+                onChangeAsrEngine={setAsrEngine}
                 onChangeFillerWords={setFillerWords}
                 onChangeSilenceConfig={(cfg) => {
                   if (cfg.thresholdDb !== undefined) setSilenceThresholdDb(cfg.thresholdDb);
@@ -1332,7 +1375,7 @@ export default function App() {
       {showExportModal && project && (
         <ExportModal
           project={project}
-          hardwareEncoder={health?.hardware_encoder || null}
+          health={health}
           effectiveDuration={effectiveDuration}
           cutCount={cutRanges.length}
           subtitleCount={subtitles.length}
@@ -1344,9 +1387,8 @@ export default function App() {
           result={exportResult}
           onClose={() => setShowExportModal(false)}
           onApplyPreset={handleApplyPreset}
-          onToggleHardware={(enabled) =>
-            setAdjustments((prev) => ({ ...prev, use_hardware_encoding: enabled }))
-          }
+          onApplyMaxQuality={handleApplyMaxQuality}
+          onChangeAdjustments={(patch) => setAdjustments((prev) => ({ ...prev, ...patch }))}
           onExport={handleExportVideo}
           onCancelExport={() => cancelExportRef.current?.()}
         />
