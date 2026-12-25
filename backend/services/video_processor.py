@@ -28,6 +28,14 @@ from services.audio_enhancer import (
 from services.fx_processor import apply_fx_pass, has_active_fx
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
 from services.media import probe_video
+from services.motion_engine import (
+    SpeedRampSegment,
+    ZoomCue,
+    build_zoompan_filter,
+    remap_subtitles_with_pieces,
+    remap_zoom_cues_to_output,
+    split_keep_ranges_with_ramps,
+)
 from services.object_remover import (
     HAS_LAMA,
     HAS_OPENCV,
@@ -608,6 +616,8 @@ def render_video(
     removal_regions: Optional[list[RemovalRegion]] = None,
     reframe_keyframes: Optional[list[ReframeKeyframe]] = None,
     video_fx: Optional[VideoFxSettings] = None,
+    speed_ramps: Optional[list[SpeedRampSegment]] = None,
+    zoom_cues: Optional[list[ZoomCue]] = None,
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
     progress_end: float = 100.0,
@@ -640,6 +650,9 @@ def render_video(
         r for r in regions if r.enabled and r.points and (r.method == "delogo" or not HAS_OPENCV)
     ]
 
+    active_ramps = [r for r in (speed_ramps or []) if r.enabled and r.end > r.start + 0.05]
+    active_zooms = [z for z in (zoom_cues or []) if z.enabled and z.end > z.start + 0.08 and z.scale > 1.02]
+
     effective_input = input_video
     temp_trimmed_path: Optional[Path] = None
     temp_inpaint_path: Optional[Path] = None
@@ -652,10 +665,17 @@ def render_video(
     do_fx = bool(has_active_fx(video_fx) and HAS_OPENCV and not skip_fx_pass)
     active_keep_ranges = keep_ranges
 
-    # For long/cut videos, pre-trim to active spans before running heavy OpenCV/LaMa/FX passes
+    # For long/cut videos without timeline-bound ramps/zooms, pre-trim to active spans before heavy AI passes
     total_span = max(0.1, w_end - window_start)
     kept_span = sum(r.end - r.start for r in keep_ranges)
-    if (do_inpaint or do_fx) and has_audio and kept_span < total_span * 0.85 and len(keep_ranges) <= 40:
+    if (
+        (do_inpaint or do_fx)
+        and has_audio
+        and not active_ramps
+        and not active_zooms
+        and kept_span < total_span * 0.85
+        and len(keep_ranges) <= 40
+    ):
         candidate_trim = output_video.with_suffix(".trimmed.mp4")
         trimmed = _extract_trimmed_intermediate(
             input_video=input_video,
@@ -752,6 +772,7 @@ def render_video(
     speed = max(0.25, min(4.0, adjustments.speed))
     cut_style = adjustments.cut_style
     crossfade_sec = max(0.0, min(0.25, adjustments.cut_crossfade_ms / 1000.0))
+    norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
 
     is_10bit_out = adjustments.video_codec in ("hevc_10bit", "prores")
     working_pix_fmt = "yuv420p10le" if is_10bit_out else "yuv420p"
@@ -768,6 +789,8 @@ def render_video(
     filter_parts: list[str] = []
     join_overlaps: list[float] = []
     n_segs = len(active_keep_ranges)
+    ramp_pieces = split_keep_ranges_with_ramps(active_keep_ranges, active_ramps, global_speed=speed)
+    used_piecewise_ramps = bool(active_ramps and ramp_pieces)
 
     src_v_label = "0:v"
     v_pre: list[str] = []
@@ -785,105 +808,145 @@ def render_video(
     punch_enabled = bool(adjustments.auto_punch_in and n_segs > 1)
     punch_scale = float(adjustments.punch_in_scale)
 
-    if n_segs == 1:
-        seg = active_keep_ranges[0]
-        filter_parts.append(
-            f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
-        )
-        if has_audio:
-            filter_parts.append(
-                f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
-            )
-        total_pre_speed = seg.end - seg.start
-    elif cut_style == "dissolve" and crossfade_sec >= 0.03:
-        norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
-        for idx, seg in enumerate(active_keep_ranges):
-            punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
-            filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
-                f"fps={norm_fps},format={working_pix_fmt},settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
-            )
-            if has_audio:
-                filter_parts.append(
-                    f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
-                )
-
-        v_prev = "v0"
-        a_prev = "a0"
-        running_dur = active_keep_ranges[0].end - active_keep_ranges[0].start
-
-        for idx in range(1, n_segs):
-            seg_dur = active_keep_ranges[idx].end - active_keep_ranges[idx].start
-            d = round(min(crossfade_sec, running_dur / 3.0, seg_dur / 3.0), 4)
-            v_out = "vcat" if idx == n_segs - 1 else f"vx{idx}"
-            a_out = "acat" if idx == n_segs - 1 else f"ax{idx}"
-
-            if d >= 0.03:
-                offset = round(max(0.0, running_dur - d), 4)
-                filter_parts.append(
-                    f"[{v_prev}][v{idx}]xfade=transition=fade:duration={d:.4f}:offset={offset:.4f}[{v_out}]"
-                )
-                if has_audio:
-                    filter_parts.append(
-                        f"[{a_prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{a_out}]"
-                    )
-                running_dur = running_dur + seg_dur - d
-                join_overlaps.append(d)
-            else:
-                filter_parts.append(f"[{v_prev}][v{idx}]concat=n=2:v=1:a=0[{v_out}]")
-                if has_audio:
-                    filter_parts.append(f"[{a_prev}][a{idx}]concat=n=2:v=0:a=1[{a_out}]")
-                running_dur = running_dur + seg_dur
-                join_overlaps.append(0.0)
-
-            v_prev = v_out
-            a_prev = a_out
-
-        total_pre_speed = running_dur
-    elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
-        v_inputs: list[str] = []
-        for idx, seg in enumerate(active_keep_ranges):
-            punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
-            filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
-            )
-            v_inputs.append(f"[v{idx}]")
-        filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-        _build_seamless_audio_chain(active_keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
-        total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
-    else:
+    if used_piecewise_ramps:
         concat_inputs: list[str] = []
-        for idx, seg in enumerate(active_keep_ranges):
-            seg_dur = seg.end - seg.start
+        for idx, p in enumerate(ramp_pieces):
+            p_start = p["start"]
+            p_end = p["end"]
+            p_spd = p["speed"]
+            p_out_dur = max(0.02, (p_end - p_start) / p_spd)
             punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
+            pts_expr = f"(PTS-STARTPTS)/{p_spd:.4f}" if abs(p_spd - 1.0) > 0.01 else "PTS-STARTPTS"
             filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={p_start:.4f}:end={p_end:.4f}{punch},setpts={pts_expr}[v{idx}]"
             )
             concat_inputs.append(f"[v{idx}]")
             if has_audio:
-                declick = min(0.008, seg_dur / 4.0)
-                if declick >= 0.003:
-                    fade_out_st = max(0.0, seg_dur - declick)
+                if p["mute_audio"]:
                     filter_parts.append(
-                        f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS,"
-                        f"afade=t=in:st=0:d={declick:.4f},afade=t=out:st={fade_out_st:.4f}:d={declick:.4f}[a{idx}]"
+                        f"anullsrc=r=48000:cl=stereo,atrim=duration={p_out_dur:.4f},asetpts=PTS-STARTPTS[a{idx}]"
                     )
                 else:
-                    filter_parts.append(
-                        f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
-                    )
+                    a_seg_parts = [
+                        f"atrim=start={p_start:.4f}:end={p_end:.4f}",
+                        "asetpts=PTS-STARTPTS",
+                        "aformat=sample_rates=48000:channel_layouts=stereo",
+                    ]
+                    if abs(p_spd - 1.0) > 0.01:
+                        a_seg_parts.append(_build_atempo_chain(p_spd))
+                    declick = min(0.008, p_out_dur / 4.0)
+                    if declick >= 0.003:
+                        st_out_a = max(0.0, p_out_dur - declick)
+                        a_seg_parts.append(f"afade=t=in:st=0:d={declick:.4f}")
+                        a_seg_parts.append(f"afade=t=out:st={st_out_a:.4f}:d={declick:.4f}")
+                    filter_parts.append(f"[{audio_src_ref}]{','.join(a_seg_parts)}[a{idx}]")
                 concat_inputs.append(f"[a{idx}]")
 
         if has_audio:
-            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ramp_pieces)}:v=1:a=1[vcat][acat]")
         else:
-            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-        total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ramp_pieces)}:v=1:a=0[vcat]")
+        effective_duration = ramp_pieces[-1]["out_end"] if ramp_pieces else 0.1
+    else:
+        if n_segs == 1:
+            seg = active_keep_ranges[0]
+            filter_parts.append(
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
+            )
+            if has_audio:
+                filter_parts.append(
+                    f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
+                )
+            total_pre_speed = seg.end - seg.start
+        elif cut_style == "dissolve" and crossfade_sec >= 0.03:
+            for idx, seg in enumerate(active_keep_ranges):
+                punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
+                filter_parts.append(
+                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
+                    f"fps={norm_fps},format={working_pix_fmt},settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
+                )
+                if has_audio:
+                    filter_parts.append(
+                        f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
 
-    effective_duration = total_pre_speed / speed
+            v_prev = "v0"
+            a_prev = "a0"
+            running_dur = active_keep_ranges[0].end - active_keep_ranges[0].start
+
+            for idx in range(1, n_segs):
+                seg_dur = active_keep_ranges[idx].end - active_keep_ranges[idx].start
+                d = round(min(crossfade_sec, running_dur / 3.0, seg_dur / 3.0), 4)
+                v_out = "vcat" if idx == n_segs - 1 else f"vx{idx}"
+                a_out = "acat" if idx == n_segs - 1 else f"ax{idx}"
+
+                if d >= 0.03:
+                    offset = round(max(0.0, running_dur - d), 4)
+                    filter_parts.append(
+                        f"[{v_prev}][v{idx}]xfade=transition=fade:duration={d:.4f}:offset={offset:.4f}[{v_out}]"
+                    )
+                    if has_audio:
+                        filter_parts.append(
+                            f"[{a_prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{a_out}]"
+                        )
+                    running_dur = running_dur + seg_dur - d
+                    join_overlaps.append(d)
+                else:
+                    filter_parts.append(f"[{v_prev}][v{idx}]concat=n=2:v=1:a=0[{v_out}]")
+                    if has_audio:
+                        filter_parts.append(f"[{a_prev}][a{idx}]concat=n=2:v=0:a=1[{a_out}]")
+                    running_dur = running_dur + seg_dur
+                    join_overlaps.append(0.0)
+
+                v_prev = v_out
+                a_prev = a_out
+
+            total_pre_speed = running_dur
+        elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
+            v_inputs: list[str] = []
+            for idx, seg in enumerate(active_keep_ranges):
+                punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
+                filter_parts.append(
+                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
+                )
+                v_inputs.append(f"[v{idx}]")
+            filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
+            _build_seamless_audio_chain(active_keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
+            total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
+        else:
+            concat_inputs_std: list[str] = []
+            for idx, seg in enumerate(active_keep_ranges):
+                seg_dur = seg.end - seg.start
+                punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
+                filter_parts.append(
+                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
+                )
+                concat_inputs_std.append(f"[v{idx}]")
+                if has_audio:
+                    declick = min(0.008, seg_dur / 4.0)
+                    if declick >= 0.003:
+                        fade_out_st = max(0.0, seg_dur - declick)
+                        filter_parts.append(
+                            f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS,"
+                            f"afade=t=in:st=0:d={declick:.4f},afade=t=out:st={fade_out_st:.4f}:d={declick:.4f}[a{idx}]"
+                        )
+                    else:
+                        filter_parts.append(
+                            f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                        )
+                    concat_inputs_std.append(f"[a{idx}]")
+
+            if has_audio:
+                filter_parts.append(f"{''.join(concat_inputs_std)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
+            else:
+                filter_parts.append(f"{''.join(concat_inputs_std)}concat=n={n_segs}:v=1:a=0[vcat]")
+            total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
+
+        effective_duration = total_pre_speed / speed
+
     v_label = "vcat"
 
-    if abs(speed - 1.0) > 0.01:
+    if not used_piecewise_ramps and abs(speed - 1.0) > 0.01:
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
@@ -919,6 +982,18 @@ def render_video(
         )
         v_label = "vref"
 
+    # Click-to-Zoom Close-Ups (smooth cosine-eased focal zoom applied before subtitles)
+    if active_zooms:
+        mapped_zooms = remap_zoom_cues_to_output(
+            active_zooms, ramp_pieces, join_overlaps=join_overlaps or None
+        )
+        zoompan_flt = build_zoompan_filter(mapped_zooms, out_w=out_w, out_h=out_h, fps=norm_fps)
+        if zoompan_flt:
+            filter_parts.append(
+                f"[{v_label}]fps={norm_fps},{zoompan_flt},format={working_pix_fmt},setsar=1[vzoom]"
+            )
+            v_label = "vzoom"
+
     v_post: list[str] = _color_filter_chain(adjustments)
     if video_fx and video_fx.studio_effects and temp_trimmed_path is None:
         v_post.extend(_build_studio_effect_filters(video_fx.studio_effects, has_frei0r))
@@ -935,9 +1010,14 @@ def render_video(
     png_overlay_y = 0
 
     if burn_subtitles and subtitle_style.enabled and subtitles:
-        remapped = remap_subtitles(
-            subtitles, keep_ranges, speed=speed, join_overlaps=join_overlaps or None
-        )
+        if used_piecewise_ramps:
+            remapped = remap_subtitles_with_pieces(
+                subtitles, ramp_pieces, join_overlaps=join_overlaps or None
+            )
+        else:
+            remapped = remap_subtitles(
+                subtitles, keep_ranges, speed=speed, join_overlaps=join_overlaps or None
+            )
         if remapped:
             if has_libass:
                 ass_path = output_video.with_suffix(".ass")
@@ -966,7 +1046,7 @@ def render_video(
     a_label: Optional[str] = None
     if has_audio:
         a_chain: list[str] = []
-        if abs(speed - 1.0) > 0.01:
+        if not used_piecewise_ramps and abs(speed - 1.0) > 0.01:
             a_chain.append(_build_atempo_chain(speed))
         if audio.denoise and not use_external_denoise:
             a_chain.append("afftdn=nf=-25")

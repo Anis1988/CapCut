@@ -20,11 +20,11 @@ os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from models import (
     DetectCutsRequest,
@@ -56,9 +56,11 @@ from services.media import (
     generate_thumbnails,
     probe_video,
 )
+from services.motion_engine import SpeedRampSegment, ZoomCue
 from services.object_remover import HAS_LAMA, HAS_OPENCV, preview_object_removal_frame
 from services.smart_reframe import HAS_MEDIAPIPE, analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
+from services.stitcher import stitch_video_clips
 from services.subtitle_engine import compute_keep_ranges, generate_srt, generate_vtt, remap_subtitles
 from services.transcriber import (
     HAS_MLX_WHISPER,
@@ -80,7 +82,7 @@ STYLE_PRESETS_FILE = STORAGE_DIR / "style_presets.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.3.0")
+app = FastAPI(title="CapCut Studio API", version="4.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -109,6 +111,11 @@ class StylePresetPayload(BaseModel):
     audio: dict[str, Any] = {}
     videoFx: dict[str, Any] = {}
     showSafeZone: bool = False
+
+
+class ExportRequestV2(ExportRequest):
+    speed_ramps: list[SpeedRampSegment] = Field(default_factory=list)
+    zoom_cues: list[ZoomCue] = Field(default_factory=list)
 
 
 def _utc_now() -> str:
@@ -204,6 +211,43 @@ def _guess_video_mime(path: Path) -> str:
         return "video/quicktime"
     guessed, _ = mimetypes.guess_type(str(path))
     return guessed or "video/mp4"
+
+
+def _build_project_meta(project_id: str, proj_dir: Path, video_path: Path, display_name: str) -> dict:
+    info = probe_video(video_path)
+    preview_filename, preview_transcoded, preview_note = ensure_browser_preview(video_path, proj_dir, info)
+    waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
+    thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
+    thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
+    now = _utc_now()
+    meta = {
+        "project_id": project_id,
+        "filename": display_name,
+        "video_filename": video_path.name,
+        "preview_filename": preview_filename,
+        "video_url": f"/api/projects/{project_id}/stream",
+        "duration": info["duration"],
+        "width": info["width"],
+        "height": info["height"],
+        "fps": info["fps"],
+        "has_audio": info["has_audio"],
+        "size_bytes": info["size_bytes"],
+        "waveform": waveform,
+        "thumbnails": thumbnails,
+        "video_codec": info.get("video_codec", ""),
+        "audio_codec": info.get("audio_codec", ""),
+        "pix_fmt": info.get("pix_fmt", ""),
+        "color_transfer": info.get("color_transfer", ""),
+        "color_primaries": info.get("color_primaries", ""),
+        "color_space": info.get("color_space", ""),
+        "is_hdr": bool(info.get("is_hdr", False)),
+        "preview_transcoded": preview_transcoded,
+        "preview_note": preview_note,
+        "created_at": now,
+        "updated_at": now,
+    }
+    (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
 
 
 @app.get("/api/health")
@@ -446,45 +490,74 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         shutil.copyfileobj(file.file, buffer)
 
     try:
-        info = probe_video(video_path)
+        meta = _build_project_meta(project_id, proj_dir, video_path, file.filename or video_filename)
     except Exception as exc:
         shutil.rmtree(proj_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Invalid video file: {exc}") from exc
 
-    preview_filename, preview_transcoded, preview_note = ensure_browser_preview(video_path, proj_dir, info)
-    waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
-    thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
-    thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
-    now = _utc_now()
-
-    meta = {
-        "project_id": project_id,
-        "filename": file.filename or video_filename,
-        "video_filename": video_filename,
-        "preview_filename": preview_filename,
-        "video_url": f"/api/projects/{project_id}/stream",
-        "duration": info["duration"],
-        "width": info["width"],
-        "height": info["height"],
-        "fps": info["fps"],
-        "has_audio": info["has_audio"],
-        "size_bytes": info["size_bytes"],
-        "waveform": waveform,
-        "thumbnails": thumbnails,
-        "video_codec": info.get("video_codec", ""),
-        "audio_codec": info.get("audio_codec", ""),
-        "pix_fmt": info.get("pix_fmt", ""),
-        "color_transfer": info.get("color_transfer", ""),
-        "color_primaries": info.get("color_primaries", ""),
-        "color_space": info.get("color_space", ""),
-        "is_hdr": bool(info.get("is_hdr", False)),
-        "preview_transcoded": preview_transcoded,
-        "preview_note": preview_note,
-        "created_at": now,
-        "updated_at": now,
-    }
-    (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return ProjectMetadata(**meta)
+
+
+@app.post("/api/projects/jobs/stitch")
+def start_stitch_project_job(
+    files: list[UploadFile] = File(...),
+    transition: str = Form("fade"),
+    transition_duration: float = Form(0.5),
+    orientation: str = Form("auto"),
+    resolution: str = Form("source"),
+    project_name: str = Form("Stitched_Video"),
+) -> dict:
+    if len(files) < 2:
+        raise HTTPException(status_code=400, detail="Please select at least 2 video clips to stitch.")
+
+    project_id = uuid.uuid4().hex[:12]
+    proj_dir = STORAGE_DIR / project_id
+    clips_dir = proj_dir / "_clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    clip_paths: list[Path] = []
+    try:
+        for idx, up in enumerate(files):
+            ext = Path(up.filename or "clip.mp4").suffix.lower() or ".mp4"
+            clip_path = clips_dir / f"clip_{idx:03d}{ext}"
+            with clip_path.open("wb") as buffer:
+                shutil.copyfileobj(up.file, buffer)
+            clip_paths.append(clip_path)
+    except Exception as exc:
+        shutil.rmtree(proj_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=f"Failed to save clips: {exc}") from exc
+
+    safe_title = "".join(c if c.isalnum() or c in ("-", "_", " ") else "_" for c in project_name).strip()
+    display_name = f"{safe_title or 'Stitched_Video'}.mp4"
+    stitched_path = proj_dir / "source.mp4"
+
+    def _run(job_id: str) -> dict:
+        try:
+            stitch_video_clips(
+                clip_paths=clip_paths,
+                output_video=stitched_path,
+                transition=transition,
+                transition_duration=transition_duration,
+                orientation=orientation,
+                resolution=resolution,
+                job_id=job_id,
+            )
+            job_manager.update(
+                job_id,
+                progress=88.0,
+                stage="Building browser preview & waveform",
+                message="Finalizing stitched timeline...",
+            )
+            meta = _build_project_meta(project_id, proj_dir, stitched_path, display_name)
+            return ProjectMetadata(**meta).model_dump()
+        except Exception:
+            shutil.rmtree(proj_dir, ignore_errors=True)
+            raise
+        finally:
+            shutil.rmtree(clips_dir, ignore_errors=True)
+
+    rec = job_manager.launch("stitch", f"Stitching {len(clip_paths)} clips", _run)
+    return {"job_id": rec.job_id}
 
 
 @app.api_route("/api/projects/{project_id}/stream", methods=["GET", "HEAD"])
@@ -655,7 +728,7 @@ def start_transcribe_job(project_id: str, req: TranscribeRequest) -> dict:
 
 
 @app.post("/api/projects/{project_id}/jobs/export")
-def start_export_job(project_id: str, req: ExportRequest) -> dict:
+def start_export_job(project_id: str, req: ExportRequestV2) -> dict:
     meta = _load_meta(project_id)
     proj_dir = _project_dir(project_id)
     out_dir = proj_dir / "exports"
@@ -687,6 +760,8 @@ def start_export_job(project_id: str, req: ExportRequest) -> dict:
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
             video_fx=req.video_fx,
+            speed_ramps=req.speed_ramps,
+            zoom_cues=req.zoom_cues,
             job_id=job_id,
         )
         saved_movies_path = _copy_to_movies_folder(out_path, filename)
@@ -911,7 +986,7 @@ def api_export_subtitles(project_id: str, req: SubtitleExportRequest) -> PlainTe
 
 
 @app.post("/api/projects/{project_id}/export")
-def api_export_video(project_id: str, req: ExportRequest) -> dict:
+def api_export_video(project_id: str, req: ExportRequestV2) -> dict:
     meta = _load_meta(project_id)
     proj_dir = _project_dir(project_id)
     out_dir = proj_dir / "exports"
@@ -943,6 +1018,8 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
             video_fx=req.video_fx,
+            speed_ramps=req.speed_ramps,
+            zoom_cues=req.zoom_cues,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
