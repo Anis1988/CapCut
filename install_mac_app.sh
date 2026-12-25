@@ -38,26 +38,17 @@ size = 1024
 img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
 draw = ImageDraw.Draw(img)
 
-# Rounded dark studio tile
 margin = 64
 radius = 210
 draw.rounded_rectangle([margin, margin, size - margin, size - margin], radius=radius, fill=(14, 17, 26, 255))
-
-# Subtle cyan border glow
 draw.rounded_rectangle(
     [margin + 10, margin + 10, size - margin - 10, size - margin - 10],
     radius=radius - 10,
     outline=(34, 211, 238, 220),
     width=18,
 )
-
-# Stylized play / cut emblem in center
-play_pts = [(365, 295), (365, 729), (735, 512)]
-draw.polygon(play_pts, fill=(34, 211, 238, 255))
-inner_pts = [(415, 375), (415, 649), (645, 512)]
-draw.polygon(inner_pts, fill=(14, 17, 26, 255))
-
-# Accent spark dot
+draw.polygon([(365, 295), (365, 729), (735, 512)], fill=(34, 211, 238, 255))
+draw.polygon([(415, 375), (415, 649), (645, 512)], fill=(14, 17, 26, 255))
 draw.ellipse([660, 260, 745, 345], fill=(232, 121, 249, 255))
 
 for s in (16, 32, 64, 128, 256, 512):
@@ -72,49 +63,35 @@ make_app_bundle() {
   local bundle_id="$2"
   local target_script="$3"
   local app_path="${INSTALL_DIR}/${app_name}.app"
+  local script_src="${ICON_TMP}/${bundle_id}.applescript"
 
   rm -rf "$app_path"
-  mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 
-  cat >"$app_path/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key>
-  <string>${app_name}</string>
-  <key>CFBundleDisplayName</key>
-  <string>${app_name}</string>
-  <key>CFBundleIdentifier</key>
-  <string>${bundle_id}</string>
-  <key>CFBundleVersion</key>
-  <string>4.2.0</string>
-  <key>CFBundleShortVersionString</key>
-  <string>4.2</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleExecutable</key>
-  <string>launcher</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-</dict>
-</plist>
-PLIST
+  # Compile a real native macOS Mach-O applet binary via osacompile so macOS
+  # properly triggers Desktop/Documents permission prompts and never fails silently.
+  cat >"$script_src" <<APPLESCRIPT
+try
+  do shell script "/bin/bash " & quoted form of "${target_script}"
+on error errMsg
+  display alert "${app_name}" message errMsg as critical
+end try
+APPLESCRIPT
 
-  cat >"$app_path/Contents/MacOS/launcher" <<LAUNCHER
-#!/usr/bin/env bash
-exec /bin/bash "${target_script}"
-LAUNCHER
-  chmod +x "$app_path/Contents/MacOS/launcher"
+  osacompile -o "$app_path" "$script_src"
+
+  # Set bundle identifier & high-res metadata
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${bundle_id}" "$app_path/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string ${bundle_id}" "$app_path/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName ${app_name}" "$app_path/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleName string ${app_name}" "$app_path/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 4.2" "$app_path/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 4.2" "$app_path/Contents/Info.plist"
 
   if [ -f "$APP_ICNS" ]; then
-    cp "$APP_ICNS" "$app_path/Contents/Resources/AppIcon.icns"
+    cp "$APP_ICNS" "$app_path/Contents/Resources/applet.icns"
   fi
 
+  touch "$app_path"
   xattr -cr "$app_path" 2>/dev/null || true
   codesign --force --deep --sign - "$app_path" >/dev/null 2>&1 || true
   echo "  [OK] Created: ${app_path}"

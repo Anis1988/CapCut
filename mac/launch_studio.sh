@@ -24,34 +24,36 @@ mkdir -p "$CACHE_DIR" "$LOG_DIR"
 PID_FILE="$CACHE_DIR/server.pid"
 LOG_FILE="$LOG_DIR/CapCutStudio.log"
 
+echo "=== Launch requested ($(date)) ===" >>"$LOG_FILE"
+
 notify() {
   osascript -e "display notification \"$1\" with title \"CapCut Studio\"" >/dev/null 2>&1 || true
 }
 
-alert_error() {
-  osascript -e "display alert \"CapCut Studio\" message \"$1\" as critical" >/dev/null 2>&1 || true
-}
-
 open_app_window() {
-  for browser_bin in \
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
-    "/Applications/Chromium.app/Contents/MacOS/Chromium"
-  do
-    if [ -x "$browser_bin" ]; then
-      nohup "$browser_bin" --app="$URL" >/dev/null 2>&1 &
+  local browsers=(
+    "Google Chrome|/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    "Brave Browser|/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+    "Microsoft Edge|/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    "Chromium|/Applications/Chromium.app/Contents/MacOS/Chromium"
+  )
+  for entry in "${browsers[@]}"; do
+    local app_name="${entry%%|*}"
+    local bin_path="${entry#*|}"
+    if [ -x "$bin_path" ]; then
+      nohup "$bin_path" --app="$URL" </dev/null >/dev/null 2>&1 &
+      osascript -e "tell application \"${app_name}\" to activate" </dev/null >/dev/null 2>&1 || true
       return 0
     fi
   done
-  open "$URL"
+  open "$URL" </dev/null >/dev/null 2>&1
 }
 
 # Build once automatically if production bundle or venv is missing
 if [ ! -x "$ROOT_DIR/backend/.venv/bin/uvicorn" ] || [ ! -f "$ROOT_DIR/frontend/dist/index.html" ]; then
   notify "First-time setup in progress (this only happens once)..."
   bash "$ROOT_DIR/mac/update_studio.sh" --no-pull --silent || {
-    alert_error "Initial setup failed. Please run ./install_mac_app.sh in Terminal or check ~/Library/Logs/CapCutStudio.log."
+    echo "Initial setup failed. Check ~/Library/Logs/CapCutStudio-update.log." >&2
     exit 1
   }
 fi
@@ -59,12 +61,12 @@ fi
 # Start FastAPI single-server production engine if not already listening
 if ! curl -sf "${URL}/api/health" >/dev/null 2>&1; then
   cd "$ROOT_DIR/backend"
-  echo "=== Starting CapCut Studio ($(date)) ===" >>"$LOG_FILE"
+  echo "=== Starting CapCut Studio server ($(date)) ===" >>"$LOG_FILE"
   nohup "$ROOT_DIR/backend/.venv/bin/uvicorn" main:app \
     --host "$HOST" \
     --port "$PORT" \
     --workers 1 \
-    >>"$LOG_FILE" 2>&1 &
+    </dev/null >>"$LOG_FILE" 2>&1 &
   SERVER_PID=$!
   echo "$SERVER_PID" >"$PID_FILE"
 
@@ -81,7 +83,9 @@ if ! curl -sf "${URL}/api/health" >/dev/null 2>&1; then
   done
 
   if [ "$READY" -ne 1 ]; then
-    alert_error "CapCut Studio failed to start. Check logs at ~/Library/Logs/CapCutStudio.log."
+    TAIL_ERR="$(tail -n 10 "$LOG_FILE" 2>/dev/null || true)"
+    echo "CapCut Studio failed to start. Recent log output:" >&2
+    echo "$TAIL_ERR" >&2
     exit 1
   fi
 fi
