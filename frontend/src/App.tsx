@@ -116,6 +116,7 @@ import {
   rebuildSubtitleCuesFromWords,
   snapEdgeToNaturalBoundary,
 } from './utils/time';
+import { APP_VERSION } from './version';
 
 const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
   { id: 'smart-cut', label: 'Cut', icon: <Sparkles className="w-3.5 h-3.5" /> },
@@ -2157,6 +2158,16 @@ export default function App() {
           />
         </>
       )}
+
+      {/* Persistent Bottom Version & Status Bar */}
+      <footer className="h-6 shrink-0 border-t border-studio-border bg-studio-panel/95 px-3 flex items-center justify-between text-[10px] text-zinc-400 select-none">
+        <span className="truncate">
+          CapCut Studio · 100% Local &amp; Watermark-Free
+        </span>
+        <span className="font-mono text-cyan-300 font-semibold shrink-0">
+          Version {APP_VERSION}
+        </span>
+      </footer>
 
       <RecentProjectsDrawer
         open={showProjectsDrawer}

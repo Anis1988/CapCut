@@ -1183,16 +1183,24 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           )}
 
           {videoError && !rebuildingPreview && (
-            <div className="absolute inset-0 z-30 bg-black/85 flex flex-col items-center justify-center p-4 text-center gap-2.5 overflow-y-auto">
+            <div className="absolute inset-0 z-30 bg-black/85 flex flex-col items-center justify-center p-4 text-center gap-2 overflow-y-auto">
               <AlertTriangle className="w-8 h-8 text-amber-400 shrink-0" />
               <div className="text-sm font-medium text-white">Preview Playback Error</div>
               <div className="text-[11px] text-zinc-300 break-words max-w-full px-2">{videoError}</div>
+              <div className="text-[10px] font-mono text-zinc-400 break-all max-w-full px-2">
+                {project.filename} · {project.width}x{project.height} · {project.video_codec || '?'}/{project.audio_codec || 'none'} · preview: {String(Boolean(project.preview_transcoded))}
+              </div>
+              {project.preview_note && (
+                <div className="text-[10px] font-mono text-amber-300/90 break-words max-w-full px-2">
+                  {project.preview_note}
+                </div>
+              )}
               <button
                 onClick={() => {
                   setVideoError(null);
                   onRebuildPreview();
                 }}
-                className="px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition"
+                className="mt-1 px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 transition"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Rebuild Chrome Preview

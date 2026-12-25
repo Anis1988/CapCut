@@ -12,6 +12,7 @@ from typing import Optional
 
 _HAS_ZSCALE_TONEMAP_CACHE: Optional[bool] = None
 _FFMPEG_BIN_CACHE: Optional[str] = None
+_FFPROBE_BIN_CACHE: Optional[str] = None
 
 
 def _get_ffmpeg_bin() -> str:
@@ -27,6 +28,21 @@ def _get_ffmpeg_bin() -> str:
             return _FFMPEG_BIN_CACHE
     _FFMPEG_BIN_CACHE = shutil.which("ffmpeg") or "ffmpeg"
     return _FFMPEG_BIN_CACHE
+
+
+def _get_ffprobe_bin() -> str:
+    global _FFPROBE_BIN_CACHE
+    if _FFPROBE_BIN_CACHE is not None:
+        return _FFPROBE_BIN_CACHE
+    for candidate in (
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe",
+        "/usr/local/opt/ffmpeg-full/bin/ffprobe",
+    ):
+        if Path(candidate).exists():
+            _FFPROBE_BIN_CACHE = candidate
+            return _FFPROBE_BIN_CACHE
+    _FFPROBE_BIN_CACHE = shutil.which("ffprobe") or "ffprobe"
+    return _FFPROBE_BIN_CACHE
 
 
 def _has_zscale_tonemap() -> bool:
@@ -49,7 +65,7 @@ def _has_zscale_tonemap() -> bool:
 def probe_video(video_path: Path) -> dict:
     """Extracts video metadata (duration, dimensions, fps, audio, codecs, HDR color tags) via ffprobe."""
     cmd = [
-        "ffprobe",
+        _get_ffprobe_bin(),
         "-v", "quiet",
         "-print_format", "json",
         "-show_format",
@@ -167,9 +183,8 @@ def ensure_browser_preview(
 ) -> tuple[str, bool, Optional[str]]:
     """
     Ensures Chrome AND Safari can smoothly decode and scrub the video preview.
-    Caps both horizontal and vertical iPhone 4K/HDR/60fps clips cleanly to <=1280px
-    H.264/yuv420p BT.709 + stereo AAC faststart MP4 while keeping the original file
-    untouched for full-quality 10-bit export.
+    Normalizes VFR/4K/HDR/Spatial-Audio iPhone MOV clips to <=1280px 30fps H.264/yuv420p
+    BT.709 + stereo AAC faststart MP4 while keeping the original file untouched for export.
     """
     ext = video_path.suffix.lower()
     vcodec = info.get("video_codec", "")
@@ -191,7 +206,6 @@ def ensure_browser_preview(
     if not force_transcode and chrome_safe_video and chrome_safe_audio and chrome_safe_container:
         return video_path.name, False, None
 
-    ffmpeg_bin = _get_ffmpeg_bin()
     preview_name = "preview.mp4"
     preview_path = proj_dir / preview_name
     tmp_path = proj_dir / "preview.tmp.mp4"
@@ -200,7 +214,16 @@ def ensure_browser_preview(
     has_audio = bool(info.get("has_audio"))
     can_tonemap = is_hdr and _has_zscale_tonemap()
 
-    def _run_preview_encode(vf_chain: str, include_audio: bool) -> subprocess.CompletedProcess:
+    primary_bin = _get_ffmpeg_bin()
+    alt_bin = shutil.which("ffmpeg")
+    bins = [primary_bin] + ([alt_bin] if alt_bin and alt_bin != primary_bin else [])
+
+    def _run_preview_encode(
+        ffmpeg_bin: str,
+        vf_chain: str,
+        include_audio: bool,
+        use_videotoolbox: bool,
+    ) -> subprocess.CompletedProcess:
         tmp_path.unlink(missing_ok=True)
         cmd = [
             ffmpeg_bin,
@@ -217,16 +240,20 @@ def ensure_browser_preview(
             "-sn",
             "-dn",
             "-vf", vf_chain,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            "-r", "30",
+        ])
+        if use_videotoolbox:
+            cmd.extend(["-c:v", "h264_videotoolbox", "-b:v", "6M", "-allow_sw", "1"])
+        else:
+            cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
+        cmd.extend([
             "-pix_fmt", "yuv420p",
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-color_range", "tv",
             "-movflags", "+faststart",
-            "-max_muxing_queue_size", "1024",
+            "-max_muxing_queue_size", "2048",
         ])
         if include_audio:
             cmd.extend(["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "160k"])
@@ -235,25 +262,31 @@ def ensure_browser_preview(
         cmd.extend(["-f", "mp4", str(tmp_path)])
         return subprocess.run(cmd, capture_output=True, text=True)
 
-    attempts: list[tuple[str, bool]] = []
+    attempts: list[tuple[str, str, bool, bool, bool]] = []
+    # (ffmpeg_bin, vf_chain, include_audio, use_videotoolbox, is_tonemapped)
     if can_tonemap:
-        attempts.append((_build_preview_vf(width, height, True, True), has_audio))
-    attempts.append((_build_preview_vf(width, height, is_hdr, False), has_audio))
+        attempts.append((primary_bin, _build_preview_vf(width, height, True, True), has_audio, False, True))
+    attempts.append((primary_bin, _build_preview_vf(width, height, is_hdr, False), has_audio, False, False))
+    attempts.append((primary_bin, _build_preview_vf(width, height, is_hdr, False), has_audio, True, False))
     if has_audio:
-        # Fallback for iPhone Spatial Audio (apac) or unusual multi-track audio streams
-        attempts.append((_build_preview_vf(width, height, is_hdr, False), False))
+        attempts.append((primary_bin, _build_preview_vf(width, height, is_hdr, False), False, False, False))
+        attempts.append((primary_bin, _build_preview_vf(width, height, is_hdr, False), False, True, False))
+    if len(bins) > 1:
+        attempts.append((bins[1], _build_preview_vf(width, height, is_hdr, False), has_audio, False, False))
 
     last_err = ""
-    succeeded_with_tonemap = False
-    for idx, (vf_chain, inc_audio) in enumerate(attempts):
-        res = _run_preview_encode(vf_chain, inc_audio)
+    for fbin, vf_chain, inc_audio, use_vt, tonemapped in attempts:
+        try:
+            res = _run_preview_encode(fbin, vf_chain, inc_audio, use_vt)
+        except Exception as exc:
+            last_err = str(exc)
+            continue
         if res.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1000:
             try:
                 p_info = probe_video(tmp_path)
-                if p_info["duration"] > 0.1:
+                if p_info["duration"] > 0.0:
                     tmp_path.replace(preview_path)
-                    succeeded_with_tonemap = can_tonemap and idx == 0
-                    if is_hdr and succeeded_with_tonemap:
+                    if is_hdr and tonemapped:
                         note = "HDR source detected — tone-mapped Rec.709 preview generated (original 10-bit HDR preserved for export)."
                     else:
                         note = f"Auto-converted preview from {vcodec.upper() or ext} ({pix_fmt or 'raw'}) to H.264/AAC for smooth playback."
@@ -261,7 +294,9 @@ def ensure_browser_preview(
             except Exception as exc:
                 last_err = f"Preview probe failed: {exc}"
         else:
-            last_err = (res.stderr or "").strip() or last_err
+            stderr = (res.stderr or "").strip()
+            if stderr:
+                last_err = stderr.splitlines()[-1][:240]
 
     tmp_path.unlink(missing_ok=True)
     print(f"[media] Preview transcode failed for {video_path.name}: {last_err}", file=sys.stderr)
