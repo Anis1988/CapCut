@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Eraser,
   FastForward,
   Loader2,
   Pause,
@@ -13,10 +14,15 @@ import {
   UploadCloud,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   AudioSettings,
+  NormPoint,
   ProjectMetadata,
+  ReframeKeyframe,
+  RemovalRegion,
+  RemovalTool,
   SubtitleCue,
   SubtitleStyle,
   TimeRange,
@@ -32,11 +38,22 @@ interface VideoPreviewProps {
   currentTime: number;
   isPlaying: boolean;
   skipCuts: boolean;
+  showSafeZone: boolean;
   cutRanges: TimeRange[];
   subtitles: SubtitleCue[];
   subtitleStyle: SubtitleStyle;
   adjustments: VideoAdjustments;
   audio: AudioSettings;
+  reframeKeyframes: ReframeKeyframe[];
+  // Object Removal interactive drawing
+  eraseDrawMode: boolean;
+  eraseTool: RemovalTool;
+  eraseBrushSize: number;
+  removalRegions: RemovalRegion[];
+  removalPreviewUrl: string | null;
+  onAddRemovalRegion: (points: NormPoint[]) => void;
+  onClearRemovalPreview: () => void;
+  onExitEraseDrawMode: () => void;
   onUploadFile: (file: File) => void;
   onRebuildPreview: () => void;
   onTimeUpdate: (time: number) => void;
@@ -44,6 +61,25 @@ interface VideoPreviewProps {
   onToggleSkipCuts: () => void;
   onSplitAtPlayhead: () => void;
   videoRef: React.RefObject<HTMLVideoElement>;
+}
+
+function interpolateReframe(keyframes: ReframeKeyframe[], t: number): { x: number; y: number } {
+  if (keyframes.length === 0) return { x: 0.5, y: 0.5 };
+  if (t <= keyframes[0].t) return { x: keyframes[0].x, y: keyframes[0].y };
+  for (let i = 0; i < keyframes.length - 1; i++) {
+    const a = keyframes[i];
+    const b = keyframes[i + 1];
+    if (t >= a.t && t <= b.t) {
+      const span = Math.max(0.01, b.t - a.t);
+      const ratio = (t - a.t) / span;
+      return {
+        x: a.x + (b.x - a.x) * ratio,
+        y: a.y + (b.y - a.y) * ratio,
+      };
+    }
+  }
+  const last = keyframes[keyframes.length - 1];
+  return { x: last.x, y: last.y };
 }
 
 export const VideoPreview: React.FC<VideoPreviewProps> = ({
@@ -54,11 +90,21 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   currentTime,
   isPlaying,
   skipCuts,
+  showSafeZone,
   cutRanges,
   subtitles,
   subtitleStyle,
   adjustments,
   audio,
+  reframeKeyframes,
+  eraseDrawMode,
+  eraseTool,
+  eraseBrushSize,
+  removalRegions,
+  removalPreviewUrl,
+  onAddRemovalRegion,
+  onClearRemovalPreview,
+  onExitEraseDrawMode,
   onUploadFile,
   onRebuildPreview,
   onTimeUpdate,
@@ -69,6 +115,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const blurVideoRef = useRef<HTMLVideoElement>(null);
   const autoRebuiltForProjectRef = useRef<string | null>(null);
 
@@ -77,12 +124,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
-  // Reset media error whenever a new video URL loads
+  // Interactive drawing stroke state
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
+
   useEffect(() => {
     setVideoError(null);
   }, [project?.video_url]);
 
-  // Measure available preview stage area so the video frame never collapses in flexbox
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -101,7 +150,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return () => ro.disconnect();
   }, [project]);
 
-  // Compute exact fitted pixel dimensions for the active aspect ratio
   const frameDimensions = useMemo(() => {
     if (!project) return { width: 640, height: 360 };
     let ratio = project.width / Math.max(1, project.height);
@@ -124,7 +172,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return { width: Math.max(120, width), height: Math.max(120, height) };
   }, [project, stageSize, adjustments.aspect_ratio]);
 
-  // Sync playback rate & volume
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
@@ -135,7 +182,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }
   }, [adjustments.speed, audio.volume, muted, videoRef, project]);
 
-  // Real-time cut skipping + currentTime updates
   const handleTimeUpdate = () => {
     const vid = videoRef.current;
     if (!vid) return;
@@ -166,6 +212,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const togglePlay = () => {
     const vid = videoRef.current;
     if (!vid) return;
+    if (removalPreviewUrl) onClearRemovalPreview();
 
     if (videoError) {
       setVideoError(null);
@@ -236,6 +283,83 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${extra}`;
   }, [adjustments]);
 
+  // Smart Auto-Reframe dynamic objectPosition preview
+  const smartObjectPosition = useMemo(() => {
+    if (
+      adjustments.reframe_mode !== 'smart' ||
+      adjustments.aspect_ratio === 'original' ||
+      reframeKeyframes.length === 0
+    ) {
+      return '50% 50%';
+    }
+    const pos = interpolateReframe(reframeKeyframes, currentTime);
+    const px = Math.max(0, Math.min(100, Math.round(((pos.x - 0.15) / 0.7) * 100)));
+    const py = Math.max(0, Math.min(100, Math.round(((pos.y - 0.15) / 0.7) * 100)));
+    return `${px}% ${py}%`;
+  }, [adjustments.reframe_mode, adjustments.aspect_ratio, reframeKeyframes, currentTime]);
+
+  // Interactive Mouse / Touch Drawing Handlers for Object Removal
+  const getNormPoint = (clientX: number, clientY: number): NormPoint | null => {
+    const el = frameRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: Number(Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)).toFixed(4)),
+      y: Number(Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)).toFixed(4)),
+    };
+  };
+
+  const handleDrawPointerDown = (e: React.PointerEvent) => {
+    if (!eraseDrawMode) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Pause playback while user circles an object
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+    if (removalPreviewUrl) onClearRemovalPreview();
+    const pt = getNormPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setIsDrawing(true);
+    setDraftPoints([pt]);
+  };
+
+  const handleDrawPointerMove = (e: React.PointerEvent) => {
+    if (!isDrawing) return;
+    const pt = getNormPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    setDraftPoints((prev) => {
+      if (eraseTool === 'box' && prev.length >= 1) {
+        return [prev[0], pt];
+      }
+      const last = prev[prev.length - 1];
+      if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 0.008) {
+        return prev;
+      }
+      return [...prev, pt];
+    });
+  };
+
+  const handleDrawPointerUp = () => {
+    if (!isDrawing) return;
+    setIsDrawing(false);
+    if (draftPoints.length >= 2) {
+      onAddRemovalRegion(draftPoints);
+    }
+    setDraftPoints([]);
+  };
+
+  const activeRegionsAtTime = useMemo(() => {
+    return removalRegions.filter(
+      (r) =>
+        r.enabled &&
+        r.points.length >= 2 &&
+        (r.end <= r.start || (currentTime >= r.start - 0.05 && currentTime <= r.end + 0.05)),
+    );
+  }, [removalRegions, currentTime]);
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
@@ -299,29 +423,36 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               <div>
                 <h2 className="text-lg font-semibold text-white">Drop a video here to start editing</h2>
                 <p className="text-sm text-zinc-400 mt-1">
-                  MP4, MOV, MKV, WebM — runs 100% locally with FFmpeg & Whisper
+                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, Whisper & OpenCV
                 </p>
               </div>
-              <div className="grid grid-cols-3 gap-2.5 w-full pt-3 text-left">
-                <div className="p-3 rounded-xl bg-studio-bg border border-studio-border">
-                  <Sparkles className="w-4 h-4 text-amber-400 mb-1.5" />
-                  <div className="text-xs font-medium text-zinc-200">Auto-Cut Fillers</div>
-                  <div className="text-[11px] text-zinc-500 mt-0.5">
-                    Remove “hmm”, “hein”, “uh” & silent gaps
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full pt-3 text-left">
+                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
+                  <Sparkles className="w-4 h-4 text-amber-400 mb-1" />
+                  <div className="text-xs font-medium text-zinc-200">Auto-Cut & Retakes</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">
+                    Fillers, silences & repeated takes
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-studio-bg border border-studio-border">
-                  <Subtitles className="w-4 h-4 text-cyan-400 mb-1.5" />
+                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
+                  <Subtitles className="w-4 h-4 text-cyan-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Auto-Subtitles</div>
-                  <div className="text-[11px] text-zinc-500 mt-0.5">
-                    Word-level karaoke & Hormozi captions
+                  <div className="text-[10px] text-zinc-500 mt-0.5">
+                    Karaoke & Hormozi captions
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-studio-bg border border-studio-border">
-                  <Scissors className="w-4 h-4 text-emerald-400 mb-1.5" />
-                  <div className="text-xs font-medium text-zinc-200">Smart Splitter</div>
-                  <div className="text-[11px] text-zinc-500 mt-0.5">
-                    Turn an 8-min video into clean shorts
+                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
+                  <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
+                  <div className="text-xs font-medium text-zinc-200">AI Highlights & Split</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">
+                    Viral clips + parallel ZIP export
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
+                  <Eraser className="w-4 h-4 text-rose-400 mb-1" />
+                  <div className="text-xs font-medium text-zinc-200">Object Eraser</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">
+                    Circle & remove any object
                   </div>
                 </div>
               </div>
@@ -337,11 +468,29 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       {/* Stage Canvas */}
       <div
         ref={stageRef}
-        className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden"
+        className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
       >
+        {eraseDrawMode && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-rose-500 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
+            <Eraser className="w-3.5 h-3.5" />
+            <span>
+              Draw Mode ({eraseTool === 'lasso' ? 'Circle around object' : eraseTool === 'brush' ? 'Brush over object' : 'Drag box'})
+            </span>
+            <button
+              onClick={onExitEraseDrawMode}
+              className="ml-1 px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/40 text-[10px] flex items-center gap-0.5"
+            >
+              <X className="w-3 h-3" /> Done
+            </button>
+          </div>
+        )}
+
         <div
+          ref={frameRef}
           style={{ width: `${frameDimensions.width}px`, height: `${frameDimensions.height}px` }}
-          className="relative bg-black rounded-xl overflow-hidden shadow-2xl border border-studio-border flex items-center justify-center shrink-0"
+          className={`relative bg-black rounded-xl overflow-hidden shadow-2xl border flex items-center justify-center shrink-0 ${
+            eraseDrawMode ? 'border-rose-500 ring-2 ring-rose-500/40' : 'border-studio-border'
+          }`}
         >
           {/* Blurred background preview for Blur reframe mode */}
           {adjustments.reframe_mode === 'blur' && adjustments.aspect_ratio !== 'original' && (
@@ -376,7 +525,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               onPlayStateChange(false);
             }}
             onError={(e) => {
-              // Automatically trigger one Chrome-safe preview rebuild if browser rejects initial stream
               if (!project.preview_transcoded && autoRebuiltForProjectRef.current !== project.project_id) {
                 autoRebuiltForProjectRef.current = project.project_id;
                 onRebuildPreview();
@@ -389,17 +537,152 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               setVideoError(detail);
               onPlayStateChange(false);
             }}
-            onClick={togglePlay}
-            style={{ filter: cssFilter }}
-            className={`relative z-10 w-full h-full cursor-pointer ${
-              adjustments.reframe_mode === 'crop' && adjustments.aspect_ratio !== 'original'
+            onClick={() => !eraseDrawMode && togglePlay()}
+            style={{
+              filter: cssFilter,
+              objectPosition: smartObjectPosition,
+            }}
+            className={`relative z-10 w-full h-full ${eraseDrawMode ? 'cursor-crosshair' : 'cursor-pointer'} ${
+              (adjustments.reframe_mode === 'crop' || adjustments.reframe_mode === 'smart') &&
+              adjustments.aspect_ratio !== 'original'
                 ? 'object-cover'
                 : 'object-contain'
             }`}
           />
 
+          {/* Instant Object Removal Preview Frame Overlay */}
+          {removalPreviewUrl && (
+            <div className="absolute inset-0 z-25 bg-black flex items-center justify-center">
+              <img
+                src={removalPreviewUrl}
+                alt="Object removal preview"
+                className="w-full h-full object-contain"
+              />
+              <button
+                onClick={onClearRemovalPreview}
+                className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-semibold shadow flex items-center gap-1 hover:bg-emerald-400"
+              >
+                Erased Frame Preview <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          {/* SVG Mask Overlay + Interactive Drawing Surface */}
+          {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && (
+            <svg
+              viewBox="0 0 1000 1000"
+              preserveAspectRatio="none"
+              onPointerDown={handleDrawPointerDown}
+              onPointerMove={handleDrawPointerMove}
+              onPointerUp={handleDrawPointerUp}
+              onPointerCancel={handleDrawPointerUp}
+              className={`absolute inset-0 z-20 w-full h-full ${
+                eraseDrawMode ? 'pointer-events-auto cursor-crosshair touch-none' : 'pointer-events-none'
+              }`}
+            >
+              {/* Saved Regions */}
+              {activeRegionsAtTime.map((reg) => {
+                const ptsStr = reg.points.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ');
+                if (reg.tool === 'box' && reg.points.length >= 2) {
+                  const xs = reg.points.map((p) => p.x * 1000);
+                  const ys = reg.points.map((p) => p.y * 1000);
+                  const x = Math.min(...xs);
+                  const y = Math.min(...ys);
+                  return (
+                    <rect
+                      key={reg.id}
+                      x={x}
+                      y={y}
+                      width={Math.max(4, Math.max(...xs) - x)}
+                      height={Math.max(4, Math.max(...ys) - y)}
+                      fill="rgba(244, 63, 94, 0.28)"
+                      stroke="#fb7185"
+                      strokeWidth="4"
+                      strokeDasharray="10 6"
+                    />
+                  );
+                }
+                if (reg.tool === 'lasso') {
+                  return (
+                    <polygon
+                      key={reg.id}
+                      points={ptsStr}
+                      fill="rgba(244, 63, 94, 0.28)"
+                      stroke="#fb7185"
+                      strokeWidth="4"
+                      strokeDasharray="10 6"
+                    />
+                  );
+                }
+                return (
+                  <polyline
+                    key={reg.id}
+                    points={ptsStr}
+                    fill="none"
+                    stroke="rgba(244, 63, 94, 0.55)"
+                    strokeWidth={Math.max(12, reg.brush_size * 1000)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                );
+              })}
+
+              {/* Live Draft Stroke */}
+              {draftPoints.length >= 2 && (
+                eraseTool === 'box' ? (
+                  <rect
+                    x={Math.min(draftPoints[0].x, draftPoints[1].x) * 1000}
+                    y={Math.min(draftPoints[0].y, draftPoints[1].y) * 1000}
+                    width={Math.abs(draftPoints[1].x - draftPoints[0].x) * 1000}
+                    height={Math.abs(draftPoints[1].y - draftPoints[0].y) * 1000}
+                    fill="rgba(0, 210, 211, 0.25)"
+                    stroke="#00d2d3"
+                    strokeWidth="4"
+                  />
+                ) : eraseTool === 'lasso' ? (
+                  <polygon
+                    points={draftPoints.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ')}
+                    fill="rgba(0, 210, 211, 0.25)"
+                    stroke="#00d2d3"
+                    strokeWidth="4"
+                  />
+                ) : (
+                  <polyline
+                    points={draftPoints.map((p) => `${p.x * 1000},${p.y * 1000}`).join(' ')}
+                    fill="none"
+                    stroke="rgba(0, 210, 211, 0.65)"
+                    strokeWidth={Math.max(12, eraseBrushSize * 1000)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                )
+              )}
+            </svg>
+          )}
+
+          {/* TikTok / Reels / Shorts Safe-Zone Overlay Guide */}
+          {showSafeZone && (
+            <div className="absolute inset-0 z-20 pointer-events-none">
+              <div className="absolute top-0 left-0 right-0 h-[11%] bg-amber-500/15 border-b border-dashed border-amber-400/70 flex items-end justify-center pb-1">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300">
+                  Top UI Safe Margin
+                </span>
+              </div>
+              <div className="absolute top-[11%] bottom-[22%] right-0 w-[16%] bg-amber-500/15 border-l border-dashed border-amber-400/70 flex items-center justify-center">
+                <span className="text-[8px] font-semibold uppercase text-amber-300 -rotate-90 whitespace-nowrap">
+                  Like / Share UI
+                </span>
+              </div>
+              <div className="absolute bottom-0 left-0 right-0 h-[22%] bg-amber-500/15 border-t border-dashed border-amber-400/70 flex items-start justify-center pt-1">
+                <span className="text-[9px] font-semibold uppercase tracking-wider text-amber-300">
+                  Caption / Audio Bar Danger Zone
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Centered Play Indicator when Paused */}
-          {!isPlaying && !videoError && !rebuildingPreview && (
+          {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !removalPreviewUrl && (
             <button
               onClick={togglePlay}
               aria-label="Play video"
@@ -429,7 +712,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               <div className="text-[10px] font-mono text-zinc-500 break-all max-w-full px-2">
                 codec: {project.video_codec || '?'} / {project.audio_codec || 'none'} · transcoded:{' '}
                 {String(Boolean(project.preview_transcoded))}
-                {project.preview_note ? ` · ${project.preview_note}` : ''}
               </div>
               <button
                 onClick={() => {
@@ -445,7 +727,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           )}
 
           {/* Live Animated Subtitle / Karaoke Overlay */}
-          {activeCue && (
+          {activeCue && !removalPreviewUrl && (
             <div
               style={{ top: `${subtitleStyle.position_y}%` }}
               className="absolute left-4 right-4 -translate-y-1/2 z-20 pointer-events-none flex justify-center text-center"

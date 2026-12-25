@@ -1,0 +1,315 @@
+import React from 'react';
+import {
+  Brush,
+  Eraser,
+  Eye,
+  EyeOff,
+  Lasso,
+  Loader2,
+  Sparkles,
+  Square,
+  Trash2,
+} from 'lucide-react';
+import { RemovalMethod, RemovalRegion, RemovalTool } from '../types/editor';
+import { formatTime } from '../utils/time';
+
+interface ObjectEraseTabProps {
+  hasProject: boolean;
+  duration: number;
+  currentTime: number;
+  opencvAvailable: boolean;
+  drawMode: boolean;
+  activeTool: RemovalTool;
+  brushSize: number;
+  defaultMethod: RemovalMethod;
+  regions: RemovalRegion[];
+  isPreviewing: boolean;
+  hasPreviewImage: boolean;
+  onToggleDrawMode: (enabled: boolean) => void;
+  onChangeTool: (tool: RemovalTool) => void;
+  onChangeBrushSize: (size: number) => void;
+  onChangeDefaultMethod: (method: RemovalMethod) => void;
+  onUpdateRegion: (id: string, patch: Partial<RemovalRegion>) => void;
+  onDeleteRegion: (id: string) => void;
+  onClearAll: () => void;
+  onPreviewFrame: () => void;
+  onClearPreview: () => void;
+}
+
+const TOOLS: Array<{ id: RemovalTool; label: string; desc: string; icon: React.ReactNode }> = [
+  { id: 'lasso', label: 'Circle / Lasso', desc: 'Draw around object', icon: <Lasso className="w-3.5 h-3.5" /> },
+  { id: 'brush', label: 'Highlight Brush', desc: 'Paint over object', icon: <Brush className="w-3.5 h-3.5" /> },
+  { id: 'box', label: 'Box Select', desc: 'Drag rectangle', icon: <Square className="w-3.5 h-3.5" /> },
+];
+
+const METHODS: Array<{ id: RemovalMethod; label: string; desc: string }> = [
+  { id: 'inpaint', label: 'Smart Inpaint', desc: 'Fills background naturally' },
+  { id: 'blur', label: 'Soft Blur', desc: 'Feathered privacy blur' },
+  { id: 'delogo', label: 'Fast Delogo', desc: 'Fastest FFmpeg blend' },
+];
+
+export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
+  hasProject,
+  duration,
+  currentTime,
+  opencvAvailable,
+  drawMode,
+  activeTool,
+  brushSize,
+  defaultMethod,
+  regions,
+  isPreviewing,
+  hasPreviewImage,
+  onToggleDrawMode,
+  onChangeTool,
+  onChangeBrushSize,
+  onChangeDefaultMethod,
+  onUpdateRegion,
+  onDeleteRegion,
+  onClearAll,
+  onPreviewFrame,
+  onClearPreview,
+}) => {
+  if (!hasProject) {
+    return (
+      <div className="p-4 text-xs text-zinc-400">
+        Upload a video, then circle or brush over any unwanted object on the preview player to erase it.
+      </div>
+    );
+  }
+
+  const enabledCount = regions.filter((r) => r.enabled).length;
+
+  return (
+    <div className="p-4 space-y-4 overflow-y-auto h-full">
+      {/* Draw Mode Toggle */}
+      <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+            <Eraser className="w-3.5 h-3.5 text-rose-400" />
+            Magic Object Eraser
+          </div>
+          {!opencvAvailable && (
+            <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              FFmpeg Delogo Mode
+            </span>
+          )}
+        </div>
+
+        <button
+          onClick={() => onToggleDrawMode(!drawMode)}
+          className={`w-full py-2 rounded-lg font-semibold text-xs flex items-center justify-center gap-2 transition ${
+            drawMode
+              ? 'bg-rose-500 hover:bg-rose-400 text-white shadow'
+              : 'bg-cyan-400 hover:bg-cyan-300 text-zinc-950'
+          }`}
+        >
+          <Eraser className="w-4 h-4" />
+          {drawMode ? 'Drawing Active — Circle Object on Video' : 'Start Drawing on Video'}
+        </button>
+
+        <p className="text-[11px] text-zinc-400 leading-relaxed">
+          Pause on any frame, enable drawing, and <strong>circle around</strong> or{' '}
+          <strong>brush highlight</strong> any object (logo, clutter, microphone, blemish).
+        </p>
+
+        {/* Drawing Tool Picker */}
+        <div className="grid grid-cols-3 gap-1.5">
+          {TOOLS.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => {
+                onChangeTool(t.id);
+                onToggleDrawMode(true);
+              }}
+              className={`p-2 rounded-lg border text-left transition ${
+                activeTool === t.id
+                  ? 'bg-cyan-400/15 border-cyan-400 text-cyan-200'
+                  : 'bg-studio-panel border-studio-border text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <div className="flex items-center gap-1 text-[11px] font-semibold">
+                {t.icon}
+                <span className="truncate">{t.label}</span>
+              </div>
+              <div className="text-[9px] text-zinc-500 mt-0.5">{t.desc}</div>
+            </button>
+          ))}
+        </div>
+
+        {activeTool === 'brush' && (
+          <div className="text-[11px]">
+            <div className="flex justify-between text-zinc-400 mb-0.5">
+              <span>Brush Thickness</span>
+              <span className="font-mono text-zinc-200">{Math.round(brushSize * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0.015}
+              max={0.12}
+              step={0.005}
+              value={brushSize}
+              onChange={(e) => onChangeBrushSize(parseFloat(e.target.value))}
+              className="w-full h-1.5"
+            />
+          </div>
+        )}
+
+        {/* Fill Method */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-zinc-400">Removal Method</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {METHODS.map((m) => (
+              <button
+                key={m.id}
+                onClick={() => onChangeDefaultMethod(m.id)}
+                className={`p-1.5 rounded-lg border text-left transition ${
+                  defaultMethod === m.id
+                    ? 'bg-emerald-500/15 border-emerald-400 text-emerald-200'
+                    : 'bg-studio-panel border-studio-border text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <div className="text-[11px] font-semibold">{m.label}</div>
+                <div className="text-[9px] text-zinc-500 leading-tight">{m.desc}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Instant Single-Frame Removal Preview */}
+        {enabledCount > 0 && opencvAvailable && (
+          <div className="flex gap-2 pt-1">
+            <button
+              onClick={onPreviewFrame}
+              disabled={isPreviewing}
+              className="flex-1 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-1.5 transition"
+            >
+              {isPreviewing ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Inpainting Frame...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-3.5 h-3.5" /> Preview Erase Now
+                </>
+              )}
+            </button>
+            {hasPreviewImage && (
+              <button
+                onClick={onClearPreview}
+                className="px-3 py-2 rounded-lg bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border text-xs"
+              >
+                Live Video
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Highlighted Regions List */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-zinc-300">
+            Highlighted Objects ({regions.length})
+          </span>
+          {regions.length > 0 && (
+            <button
+              onClick={onClearAll}
+              className="text-[11px] text-zinc-500 hover:text-rose-400"
+            >
+              Clear All
+            </button>
+          )}
+        </div>
+
+        {regions.length === 0 ? (
+          <div className="p-3 rounded-xl bg-studio-bg border border-studio-border text-[11px] text-zinc-500 text-center">
+            No areas highlighted yet. Click <strong>Start Drawing on Video</strong> and circle around an object.
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+            {regions.map((reg) => (
+              <div
+                key={reg.id}
+                className="p-2.5 rounded-xl bg-studio-bg border border-studio-border space-y-2"
+              >
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => onUpdateRegion(reg.id, { enabled: !reg.enabled })}
+                    title={reg.enabled ? 'Hide mask' : 'Enable mask'}
+                    className={`p-1 rounded ${
+                      reg.enabled ? 'text-cyan-400' : 'text-zinc-600'
+                    }`}
+                  >
+                    {reg.enabled ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  </button>
+                  <input
+                    type="text"
+                    value={reg.label}
+                    onChange={(e) => onUpdateRegion(reg.id, { label: e.target.value })}
+                    className="flex-1 bg-studio-panel border border-studio-border rounded px-2 py-1 text-xs text-zinc-100"
+                  />
+                  <select
+                    value={reg.method}
+                    onChange={(e) =>
+                      onUpdateRegion(reg.id, { method: e.target.value as RemovalMethod })
+                    }
+                    className="bg-studio-panel border border-studio-border rounded px-1.5 py-1 text-[10px] text-zinc-300"
+                  >
+                    <option value="inpaint">Inpaint</option>
+                    <option value="blur">Blur</option>
+                    <option value="delogo">Delogo</option>
+                  </select>
+                  <button
+                    onClick={() => onDeleteRegion(reg.id)}
+                    className="text-zinc-500 hover:text-rose-400 p-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Active Time Range for Object Removal */}
+                <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400">
+                  <span className="font-mono">
+                    {formatTime(reg.start, true)} → {formatTime(reg.end || duration, true)}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() =>
+                        onUpdateRegion(reg.id, {
+                          start: Number(Math.min(currentTime, Math.max(0, (reg.end || duration) - 0.1)).toFixed(2)),
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
+                      title="Start erasing at current playhead"
+                    >
+                      In
+                    </button>
+                    <button
+                      onClick={() =>
+                        onUpdateRegion(reg.id, {
+                          end: Number(Math.max(currentTime, reg.start + 0.1).toFixed(2)),
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
+                      title="Stop erasing at current playhead"
+                    >
+                      Out
+                    </button>
+                    <button
+                      onClick={() => onUpdateRegion(reg.id, { start: 0, end: duration })}
+                      className="px-1.5 py-0.5 rounded bg-studio-panel border border-studio-border hover:border-cyan-400 text-zinc-300"
+                      title="Apply across entire video"
+                    >
+                      Full
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -3,6 +3,26 @@ export interface TimeRange {
   end: number;
 }
 
+export interface NormPoint {
+  x: number;
+  y: number;
+}
+
+export type RemovalTool = 'lasso' | 'brush' | 'box';
+export type RemovalMethod = 'inpaint' | 'blur' | 'delogo';
+
+export interface RemovalRegion {
+  id: string;
+  label: string;
+  tool: RemovalTool;
+  points: NormPoint[];
+  brush_size: number;
+  start: number;
+  end: number;
+  method: RemovalMethod;
+  enabled: boolean;
+}
+
 export interface WordToken {
   id: string;
   text: string;
@@ -10,6 +30,7 @@ export interface WordToken {
   end: number;
   probability: number;
   is_filler: boolean;
+  is_retake?: boolean;
   deleted: boolean;
 }
 
@@ -21,6 +42,37 @@ export interface SilenceGap {
   cut_start: number;
   cut_end: number;
   deleted: boolean;
+}
+
+export interface RetakeGroup {
+  id: string;
+  start: number;
+  end: number;
+  word_ids: string[];
+  take_text: string;
+  kept_text: string;
+  similarity: number;
+  reason: string;
+  deleted: boolean;
+}
+
+export interface HighlightClip {
+  id: string;
+  rank: number;
+  title: string;
+  start: number;
+  end: number;
+  duration: number;
+  score: number;
+  reasons: string[];
+  preview_text: string;
+}
+
+export interface ReframeKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  source: 'face' | 'motion' | 'center';
 }
 
 export interface SubtitleCue {
@@ -49,9 +101,98 @@ export interface SubtitleStyle {
 
 export type ColorPreset = 'none' | 'cinematic' | 'vibrant' | 'bw' | 'warm' | 'cool';
 export type AspectRatio = 'original' | '16:9' | '9:16' | '1:1' | '4:5';
-export type ReframeMode = 'crop' | 'blur' | 'fit';
+export type ReframeMode = 'crop' | 'blur' | 'fit' | 'smart';
 export type ResolutionOption = 'source' | '720p' | '1080p' | '4k';
 export type CutStyle = 'seamless' | 'dissolve' | 'hard';
+export type ExportPresetId =
+  | 'custom'
+  | 'tiktok'
+  | 'reels'
+  | 'shorts'
+  | 'youtube_hd'
+  | 'youtube_4k'
+  | 'square';
+
+export interface ExportPresetConfig {
+  id: ExportPresetId;
+  label: string;
+  badge: string;
+  aspect_ratio: AspectRatio;
+  resolution: ResolutionOption;
+  normalize: boolean;
+  target_lufs: number;
+  subtitle_position_y: number;
+  safe_zone: boolean;
+}
+
+export const EXPORT_PRESETS: ExportPresetConfig[] = [
+  {
+    id: 'tiktok',
+    label: 'TikTok',
+    badge: '9:16 · 1080p',
+    aspect_ratio: '9:16',
+    resolution: '1080p',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 72,
+    safe_zone: true,
+  },
+  {
+    id: 'reels',
+    label: 'IG Reels',
+    badge: '9:16 · 1080p',
+    aspect_ratio: '9:16',
+    resolution: '1080p',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 72,
+    safe_zone: true,
+  },
+  {
+    id: 'shorts',
+    label: 'YT Shorts',
+    badge: '9:16 · 1080p',
+    aspect_ratio: '9:16',
+    resolution: '1080p',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 74,
+    safe_zone: true,
+  },
+  {
+    id: 'youtube_hd',
+    label: 'YouTube HD',
+    badge: '16:9 · 1080p',
+    aspect_ratio: '16:9',
+    resolution: '1080p',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 84,
+    safe_zone: false,
+  },
+  {
+    id: 'youtube_4k',
+    label: 'YouTube 4K',
+    badge: '16:9 · 4K',
+    aspect_ratio: '16:9',
+    resolution: '4k',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 84,
+    safe_zone: false,
+  },
+  {
+    id: 'square',
+    label: 'Square 1:1',
+    badge: '1:1 · 1080p',
+    aspect_ratio: '1:1',
+    resolution: '1080p',
+    normalize: true,
+    target_lufs: -14,
+    subtitle_position_y: 80,
+    safe_zone: false,
+  },
+];
 
 export interface VideoAdjustments {
   brightness: number;
@@ -66,15 +207,38 @@ export interface VideoAdjustments {
   cut_style: CutStyle;
   cut_crossfade_ms: number;
   min_keep_duration: number;
+  use_hardware_encoding: boolean;
+  export_preset: ExportPresetId;
 }
 
 export interface AudioSettings {
   volume: number;
   denoise: boolean;
   normalize: boolean;
+  target_lufs: number;
   music_filename: string | null;
   music_original_name?: string | null;
   music_volume: number;
+}
+
+export interface HealthInfo {
+  status: string;
+  ffmpeg: boolean;
+  hardware_encoder: string | null;
+  subtitle_backend: string;
+  mlx_whisper: boolean;
+  opencv: boolean;
+}
+
+export interface JobProgress<T = unknown> {
+  job_id: string;
+  kind: string;
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+  progress: number;
+  stage: string;
+  message: string;
+  result?: T;
+  error?: string | null;
 }
 
 export interface ProjectMetadata {
@@ -93,6 +257,20 @@ export interface ProjectMetadata {
   audio_codec?: string;
   preview_transcoded?: boolean;
   preview_note?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ProjectSummary {
+  project_id: string;
+  filename: string;
+  duration: number;
+  width: number;
+  height: number;
+  thumbnail: string | null;
+  disk_bytes: number;
+  has_saved_state: boolean;
+  updated_at: string | null;
 }
 
 export interface ManualSegment {
@@ -131,7 +309,7 @@ export interface ExportVideoResult {
   size_bytes: number;
 }
 
-export type InspectorTab = 'smart-cut' | 'subtitles' | 'split' | 'adjust' | 'audio';
+export type InspectorTab = 'smart-cut' | 'subtitles' | 'split' | 'erase' | 'adjust' | 'audio';
 
 export const DEFAULT_FILLER_WORDS = [
   'hmm',
@@ -179,12 +357,15 @@ export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
   cut_style: 'seamless',
   cut_crossfade_ms: 50,
   min_keep_duration: 0.25,
+  use_hardware_encoding: true,
+  export_preset: 'custom',
 };
 
 export const DEFAULT_AUDIO: AudioSettings = {
   volume: 1,
   denoise: false,
   normalize: false,
+  target_lufs: -16,
   music_filename: null,
   music_original_name: null,
   music_volume: 0.2,

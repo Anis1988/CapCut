@@ -1,22 +1,32 @@
 import React from 'react';
 import {
+  Check,
+  Cpu,
   Download,
   Film,
+  FolderOpen,
   Redo2,
   Scissors,
+  Shield,
   Undo2,
   Upload,
+  Zap,
 } from 'lucide-react';
-import { AspectRatio, ProjectMetadata } from '../types/editor';
+import { AspectRatio, HealthInfo, ProjectMetadata } from '../types/editor';
 import { formatTime } from '../utils/time';
 
 interface TopBarProps {
   project: ProjectMetadata | null;
+  health: HealthInfo | null;
   effectiveDuration: number;
   aspectRatio: AspectRatio;
+  showSafeZone: boolean;
+  saveStatus: 'idle' | 'saving' | 'saved';
   canUndo: boolean;
   canRedo: boolean;
   onAspectRatioChange: (ratio: AspectRatio) => void;
+  onToggleSafeZone: () => void;
+  onOpenProjects: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onNewUpload: () => void;
@@ -33,11 +43,16 @@ const RATIOS: Array<{ value: AspectRatio; label: string }> = [
 
 export const TopBar: React.FC<TopBarProps> = ({
   project,
+  health,
   effectiveDuration,
   aspectRatio,
+  showSafeZone,
+  saveStatus,
   canUndo,
   canRedo,
   onAspectRatioChange,
+  onToggleSafeZone,
+  onOpenProjects,
   onUndo,
   onRedo,
   onNewUpload,
@@ -46,36 +61,59 @@ export const TopBar: React.FC<TopBarProps> = ({
   const savedSeconds = project ? Math.max(0, project.duration - effectiveDuration) : 0;
 
   return (
-    <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-4 flex items-center justify-between gap-4 select-none">
-      {/* Left: Brand & Project Info */}
-      <div className="flex items-center gap-3 min-w-0">
-        <div className="flex items-center gap-2">
+    <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3.5 flex items-center justify-between gap-3 select-none">
+      {/* Left: Brand, Recent Projects & Project Info */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 shrink-0">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
             <Scissors className="w-4 h-4 stroke-[2.5]" />
           </div>
-          <div className="leading-tight">
+          <div className="leading-tight hidden sm:block">
             <div className="text-sm font-semibold tracking-tight text-white">CapCut Studio</div>
-            <div className="text-[11px] text-zinc-400">Local Personal Editor</div>
+            <div className="text-[10px] text-zinc-400 flex items-center gap-1">
+              {health?.hardware_encoder ? (
+                <>
+                  <Zap className="w-2.5 h-2.5 text-emerald-400" />
+                  <span className="text-emerald-300">GPU Ready</span>
+                </>
+              ) : (
+                <>
+                  <Cpu className="w-2.5 h-2.5 text-zinc-500" />
+                  <span>Local Studio</span>
+                </>
+              )}
+            </div>
           </div>
         </div>
 
+        <button
+          onClick={onOpenProjects}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          title="Open recent auto-saved projects"
+        >
+          <FolderOpen className="w-3.5 h-3.5 text-cyan-400" />
+          <span className="hidden md:inline">Projects</span>
+        </button>
+
         {project && (
           <>
-            <div className="h-6 w-px bg-studio-border mx-1" />
+            <div className="h-6 w-px bg-studio-border" />
             <div className="flex items-center gap-2 min-w-0">
-              <Film className="w-4 h-4 text-zinc-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[200px]">
+              <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0 hidden md:block" />
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[160px]">
                 {project.filename}
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-400 border border-studio-border shrink-0">
-                {project.width}×{project.height} · {project.fps}fps
-              </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0">
+              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0 hidden xl:inline">
                 {formatTime(project.duration)} → <strong className="text-cyan-400">{formatTime(effectiveDuration)}</strong>
               </span>
               {savedSeconds >= 0.5 && (
-                <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-                  -{formatTime(savedSeconds)} cut
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0 hidden lg:inline">
+                  -{formatTime(savedSeconds)}
+                </span>
+              )}
+              {saveStatus === 'saved' && (
+                <span className="text-[10px] text-zinc-500 hidden xl:flex items-center gap-0.5 shrink-0">
+                  <Check className="w-3 h-3 text-emerald-400" /> Saved
                 </span>
               )}
             </div>
@@ -83,30 +121,45 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
       </div>
 
-      {/* Center: Quick Aspect Ratio Switcher */}
+      {/* Center: Quick Aspect Ratio Switcher + Safe Zone */}
       {project && (
-        <div className="hidden lg:flex items-center gap-1 bg-studio-bg p-1 rounded-lg border border-studio-border">
-          {RATIOS.map((r) => (
-            <button
-              key={r.value}
-              onClick={() => onAspectRatioChange(r.value)}
-              className={`px-2.5 py-1 text-xs rounded-md font-medium transition ${
-                aspectRatio === r.value
-                  ? 'bg-studio-elevated text-cyan-400 border border-cyan-500/40'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {r.label}
-            </button>
-          ))}
+        <div className="hidden lg:flex items-center gap-1.5">
+          <div className="flex items-center gap-1 bg-studio-bg p-1 rounded-lg border border-studio-border">
+            {RATIOS.map((r) => (
+              <button
+                key={r.value}
+                onClick={() => onAspectRatioChange(r.value)}
+                className={`px-2 py-1 text-[11px] rounded-md font-medium transition ${
+                  aspectRatio === r.value
+                    ? 'bg-studio-elevated text-cyan-400 border border-cyan-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={onToggleSafeZone}
+            title="Toggle TikTok / Reels / Shorts Safe-Zone Guide"
+            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 transition ${
+              showSafeZone
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                : 'bg-studio-bg text-zinc-400 border-studio-border hover:text-zinc-200'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5" />
+            Safe Zone
+          </button>
         </div>
       )}
 
       {/* Right: Undo/Redo, New, Export */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 shrink-0">
         {project && (
           <>
-            <div className="flex items-center gap-1 mr-1">
+            <div className="flex items-center gap-0.5 mr-1">
               <button
                 onClick={onUndo}
                 disabled={!canUndo}
@@ -127,15 +180,15 @@ export const TopBar: React.FC<TopBarProps> = ({
 
             <button
               onClick={onNewUpload}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition"
             >
               <Upload className="w-3.5 h-3.5" />
-              New Video
+              <span className="hidden sm:inline">New</span>
             </button>
 
             <button
               onClick={onOpenExport}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-zinc-950 transition shadow-sm"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-zinc-950 transition shadow-sm"
             >
               <Download className="w-3.5 h-3.5 stroke-[2.5]" />
               Export MP4

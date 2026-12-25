@@ -2,8 +2,15 @@ import {
   AudioSettings,
   ExportedSplitResult,
   ExportVideoResult,
+  HealthInfo,
+  HighlightClip,
+  JobProgress,
   ProjectMetadata,
+  ProjectSummary,
+  ReframeKeyframe,
+  RemovalRegion,
   ResolutionOption,
+  RetakeGroup,
   SilenceGap,
   SplitPart,
   SubtitleCue,
@@ -28,10 +35,52 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function checkHealth(): Promise<{ status: string; ffmpeg: boolean }> {
+export async function checkHealth(): Promise<HealthInfo> {
   const res = await fetch('/api/health');
+  return handleJson<HealthInfo>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Auto-Save Persistence
+// ---------------------------------------------------------------------------
+
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const res = await fetch('/api/projects');
+  return handleJson<ProjectSummary[]>(res);
+}
+
+export async function loadProject(
+  projectId: string,
+): Promise<{ meta: ProjectMetadata; state: Record<string, unknown> | null }> {
+  const res = await fetch(`/api/projects/${projectId}`);
   return handleJson(res);
 }
+
+export async function saveProjectState(
+  projectId: string,
+  state: Record<string, unknown>,
+): Promise<{ saved: boolean; updated_at: string }> {
+  const res = await fetch(`/api/projects/${projectId}/state`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ state }),
+  });
+  return handleJson(res);
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  const res = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
+  await handleJson(res);
+}
+
+export async function cleanupProjectExports(projectId: string): Promise<{ freed_bytes: number }> {
+  const res = await fetch(`/api/projects/${projectId}/cleanup-exports`, { method: 'POST' });
+  return handleJson(res);
+}
+
+// ---------------------------------------------------------------------------
+// Upload & Media
+// ---------------------------------------------------------------------------
 
 export function uploadVideo(
   file: File,
@@ -91,34 +140,159 @@ export async function uploadMusic(
   return handleJson(res);
 }
 
-export async function transcribeProject(
+// ---------------------------------------------------------------------------
+// SSE Live Progress Jobs + Cancellation
+// ---------------------------------------------------------------------------
+
+export async function cancelJob(jobId: string): Promise<void> {
+  await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+}
+
+export function subscribeJob<T>(
+  jobId: string,
+  onProgress: (info: JobProgress<T>) => void,
+): { promise: Promise<T>; cancel: () => Promise<void> } {
+  let es: EventSource | null = null;
+  let settled = false;
+
+  const promise = new Promise<T>((resolve, reject) => {
+    es = new EventSource(`/api/jobs/${jobId}/stream`);
+
+    es.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data) as JobProgress<T>;
+        onProgress(data);
+        if (data.status === 'completed') {
+          settled = true;
+          es?.close();
+          resolve(data.result as T);
+        } else if (data.status === 'cancelled') {
+          settled = true;
+          es?.close();
+          reject(new Error('CANCELLED'));
+        } else if (data.status === 'failed') {
+          settled = true;
+          es?.close();
+          reject(new Error(data.error || 'Background job failed.'));
+        }
+      } catch {
+        // Ignore transient parse glitches
+      }
+    };
+
+    es.onerror = () => {
+      if (settled) return;
+      es?.close();
+      // Fallback single status poll in case SSE disconnected right on completion
+      fetch(`/api/jobs/${jobId}`)
+        .then((r) => r.json())
+        .then((data: JobProgress<T>) => {
+          onProgress(data);
+          if (data.status === 'completed') resolve(data.result as T);
+          else if (data.status === 'cancelled') reject(new Error('CANCELLED'));
+          else reject(new Error(data.error || 'Connection lost while tracking progress.'));
+        })
+        .catch(() => reject(new Error('Lost connection to backend progress stream.')));
+    };
+  });
+
+  const cancel = async () => {
+    try {
+      await cancelJob(jobId);
+    } catch {
+      // Ignore cancel errors
+    }
+  };
+
+  return { promise, cancel };
+}
+
+export interface TranscribeResult {
+  language: string;
+  language_probability: number;
+  engine_used: string;
+  words: WordToken[];
+  silences: SilenceGap[];
+  retakes: RetakeGroup[];
+  subtitles: SubtitleCue[];
+  filler_count: number;
+  silence_count: number;
+  retake_count: number;
+  estimated_time_saved: number;
+}
+
+export async function startTranscribeJob(
   projectId: string,
   payload: {
     language: string | null;
     model_size: 'tiny' | 'base' | 'small' | 'medium';
+    engine: 'auto' | 'mlx' | 'faster-whisper';
     filler_words: string[];
     silence_threshold_db: number;
     min_silence_duration: number;
     padding_seconds: number;
     max_words_per_cue: number;
   },
-): Promise<{
-  language: string;
-  language_probability: number;
-  words: WordToken[];
-  silences: SilenceGap[];
-  subtitles: SubtitleCue[];
-  filler_count: number;
-  silence_count: number;
-  estimated_time_saved: number;
-}> {
-  const res = await fetch(`/api/projects/${projectId}/transcribe`, {
+): Promise<{ job_id: string }> {
+  const res = await fetch(`/api/projects/${projectId}/jobs/transcribe`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   return handleJson(res);
 }
+
+export async function startExportJob(
+  projectId: string,
+  payload: {
+    cut_ranges: TimeRange[];
+    subtitles: SubtitleCue[];
+    subtitle_style: SubtitleStyle;
+    adjustments: VideoAdjustments;
+    audio: AudioSettings;
+    removal_regions: RemovalRegion[];
+    reframe_keyframes: ReframeKeyframe[];
+    resolution: ResolutionOption;
+    burn_subtitles: boolean;
+    output_name: string;
+  },
+): Promise<{ job_id: string }> {
+  const res = await fetch(`/api/projects/${projectId}/jobs/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function startExportSplitsJob(
+  projectId: string,
+  payload: {
+    parts: SplitPart[];
+    apply_edits: boolean;
+    cut_ranges: TimeRange[];
+    subtitles: SubtitleCue[];
+    subtitle_style: SubtitleStyle;
+    adjustments: VideoAdjustments;
+    audio: AudioSettings;
+    removal_regions: RemovalRegion[];
+    reframe_keyframes: ReframeKeyframe[];
+    resolution: ResolutionOption;
+    burn_subtitles: boolean;
+    parallel_workers: number;
+  },
+): Promise<{ job_id: string }> {
+  const res = await fetch(`/api/projects/${projectId}/jobs/export-splits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+// ---------------------------------------------------------------------------
+// Cuts, Highlights, Smart Reframe & Object Removal
+// ---------------------------------------------------------------------------
 
 export async function detectCuts(
   projectId: string,
@@ -132,11 +306,56 @@ export async function detectCuts(
 ): Promise<{
   words: WordToken[];
   silences: SilenceGap[];
+  retakes: RetakeGroup[];
   filler_count: number;
   silence_count: number;
+  retake_count: number;
   estimated_time_saved: number;
 }> {
   const res = await fetch(`/api/projects/${projectId}/detect-cuts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function findHighlights(
+  projectId: string,
+  payload: {
+    words: WordToken[];
+    silences: SilenceGap[];
+    target_duration: number;
+    min_duration: number;
+    max_duration: number;
+    max_clips: number;
+  },
+): Promise<{ highlights: HighlightClip[] }> {
+  const res = await fetch(`/api/projects/${projectId}/highlights`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function runSmartReframe(
+  projectId: string,
+  payload: { aspect_ratio: '16:9' | '9:16' | '1:1' | '4:5'; sample_interval?: number },
+): Promise<{ keyframes: ReframeKeyframe[]; detector_used: string; face_hits: number }> {
+  const res = await fetch(`/api/projects/${projectId}/smart-reframe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function previewObjectRemoval(
+  projectId: string,
+  payload: { timestamp: number; regions: RemovalRegion[] },
+): Promise<{ preview_url: string }> {
+  const res = await fetch(`/api/projects/${projectId}/preview-removal`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -189,45 +408,4 @@ export async function downloadSubtitles(
   URL.revokeObjectURL(url);
 }
 
-export async function exportVideo(
-  projectId: string,
-  payload: {
-    cut_ranges: TimeRange[];
-    subtitles: SubtitleCue[];
-    subtitle_style: SubtitleStyle;
-    adjustments: VideoAdjustments;
-    audio: AudioSettings;
-    resolution: ResolutionOption;
-    burn_subtitles: boolean;
-    output_name: string;
-  },
-): Promise<ExportVideoResult> {
-  const res = await fetch(`/api/projects/${projectId}/export`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return handleJson<ExportVideoResult>(res);
-}
-
-export async function exportSplits(
-  projectId: string,
-  payload: {
-    parts: SplitPart[];
-    apply_edits: boolean;
-    cut_ranges: TimeRange[];
-    subtitles: SubtitleCue[];
-    subtitle_style: SubtitleStyle;
-    adjustments: VideoAdjustments;
-    audio: AudioSettings;
-    resolution: ResolutionOption;
-    burn_subtitles: boolean;
-  },
-): Promise<ExportedSplitResult> {
-  const res = await fetch(`/api/projects/${projectId}/export-splits`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return handleJson<ExportedSplitResult>(res);
-}
+export type { ExportVideoResult, ExportedSplitResult };
