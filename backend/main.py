@@ -6,6 +6,9 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +71,7 @@ from services.video_processor import get_ffmpeg_capabilities, render_video
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
@@ -173,6 +177,20 @@ def health() -> dict:
         "deepfilternet": HAS_DEEPFILTER,
         "hf_authenticated": _has_hf_token(),
     }
+
+
+@app.post("/api/system/shutdown")
+def shutdown_server(request: Request) -> dict:
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="Shutdown is only allowed from localhost.")
+
+    def _terminate() -> None:
+        time.sleep(0.25)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=_terminate, daemon=True).start()
+    return {"shutting_down": True}
 
 
 @app.get("/api/projects", response_model=list[ProjectSummary])
@@ -830,3 +848,37 @@ def api_download_export(project_id: str, filename: str) -> FileResponse:
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Export file not found.")
     return FileResponse(path=file_path, filename=safe_name)
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_frontend_spa(full_path: str = "") -> Response:
+    """Serves the pre-built production frontend (frontend/dist) for fast single-server Mac app launches."""
+    clean = full_path.lstrip("/")
+    if clean == "api" or clean.startswith("api/") or clean == "media" or clean.startswith("media/"):
+        raise HTTPException(status_code=404, detail="Not found.")
+
+    dist_root = FRONTEND_DIST_DIR.resolve()
+    if not dist_root.exists():
+        return PlainTextResponse(
+            "CapCut Studio production bundle not built yet. Run ./install_mac_app.sh or ./start.sh.",
+            status_code=503,
+        )
+
+    if clean:
+        candidate = (dist_root / clean).resolve()
+        if candidate.is_file() and dist_root in candidate.parents:
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if clean.startswith("assets/")
+                else {"Cache-Control": "no-cache"}
+            )
+            return FileResponse(path=candidate, headers=headers)
+
+    index_file = dist_root / "index.html"
+    if not index_file.exists():
+        return PlainTextResponse(
+            "CapCut Studio index.html missing. Run ./install_mac_app.sh to rebuild the app bundle.",
+            status_code=503,
+        )
+    return FileResponse(path=index_file, headers={"Cache-Control": "no-cache"})
