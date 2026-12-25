@@ -23,12 +23,14 @@ import {
   ReframeKeyframe,
   RemovalRegion,
   RemovalTool,
+  StudioEffectItem,
   SubtitleCue,
   SubtitleStyle,
   TimeRange,
   VideoAdjustments,
 } from '../types/editor';
 import { formatTime } from '../utils/time';
+import { LiveFxCanvas } from './LiveFxCanvas';
 
 interface VideoPreviewProps {
   project: ProjectMetadata | null;
@@ -45,6 +47,7 @@ interface VideoPreviewProps {
   subtitleStyle: SubtitleStyle;
   adjustments: VideoAdjustments;
   audio: AudioSettings;
+  studioEffects: StudioEffectItem[];
   reframeKeyframes: ReframeKeyframe[];
   eraseDrawMode: boolean;
   eraseTool: RemovalTool;
@@ -98,6 +101,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   subtitleStyle,
   adjustments,
   audio,
+  studioEffects,
   reframeKeyframes,
   eraseDrawMode,
   eraseTool,
@@ -193,7 +197,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       blurVideoRef.current.currentTime = t;
     }
 
-    // Handle temporary "Test Cut" preview jump before deleting a selected range
     if (tempSkipRange && !vid.paused) {
       if (t >= tempSkipRange.start && t < tempSkipRange.end - 0.03) {
         if (project && tempSkipRange.end >= project.duration - 0.05) {
@@ -432,11 +435,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                   className="h-full bg-cyan-400 transition-all duration-150"
                 />
               </div>
-              <div className="text-xs text-zinc-400">
-                {uploadProgress < 100
-                  ? 'Sending file to local FFmpeg backend'
-                  : 'Normalizing codec & color profile for smooth browser playback'}
-              </div>
             </div>
           ) : (
             <div className="flex flex-col items-center gap-4">
@@ -446,37 +444,29 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               <div>
                 <h2 className="text-lg font-semibold text-white">Drop a video here to start editing</h2>
                 <p className="text-sm text-zinc-400 mt-1">
-                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, Whisper & OpenCV
+                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, frei0r, Whisper & OpenCV
                 </p>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full pt-3 text-left">
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Sparkles className="w-4 h-4 text-amber-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Auto-Cut & Retakes</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">
-                    Fillers, silences & repeated takes
-                  </div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Fillers, silences & retakes</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Subtitles className="w-4 h-4 text-cyan-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Auto-Subtitles</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">
-                    Karaoke & Hormozi captions
-                  </div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Karaoke & Hormozi captions</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">AI Highlights & Split</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">
-                    Viral clips + parallel ZIP export
-                  </div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Viral clips + parallel ZIP</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Eraser className="w-4 h-4 text-rose-400 mb-1" />
                   <div className="text-xs font-medium text-zinc-200">Object Eraser</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">
-                    Circle & remove any object
-                  </div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Circle & remove any object</div>
                 </div>
               </div>
             </div>
@@ -488,7 +478,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-studio-bg">
-      {/* Stage Canvas */}
       <div
         ref={stageRef}
         className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
@@ -521,7 +510,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             eraseDrawMode ? 'border-rose-500 ring-2 ring-rose-500/40' : 'border-studio-border'
           }`}
         >
-          {/* Blurred background preview for Blur reframe mode */}
           {adjustments.reframe_mode === 'blur' && adjustments.aspect_ratio !== 'original' && (
             <video
               ref={blurVideoRef}
@@ -580,24 +568,34 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             }`}
           />
 
-          {/* Instant Object Removal Preview Frame Overlay */}
+          {/* Real-Time Canvas FX Overlay (Glow, Light Leak, RGB Split, Glitch, Shake, VHS, Grain, Blur) */}
+          {!removalPreviewUrl && (
+            <LiveFxCanvas
+              videoRef={videoRef}
+              width={frameDimensions.width}
+              height={frameDimensions.height}
+              currentTime={currentTime}
+              isPlaying={isPlaying}
+              effects={studioEffects}
+            />
+          )}
+
           {removalPreviewUrl && (
             <div className="absolute inset-0 z-[25] bg-black flex items-center justify-center">
               <img
                 src={removalPreviewUrl}
-                alt="Object removal preview"
+                alt="AI FX / Object removal preview"
                 className="w-full h-full object-contain"
               />
               <button
                 onClick={onClearRemovalPreview}
                 className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-semibold shadow flex items-center gap-1 hover:bg-emerald-400"
               >
-                Erased Frame Preview <X className="w-3 h-3" />
+                Snapshot Preview <X className="w-3 h-3" />
               </button>
             </div>
           )}
 
-          {/* SVG Mask Overlay + Interactive Drawing Surface */}
           {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && (
             <svg
               viewBox="0 0 1000 1000"
@@ -656,8 +654,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 );
               })}
 
-              {draftPoints.length >= 2 && (
-                eraseTool === 'box' ? (
+              {draftPoints.length >= 2 &&
+                (eraseTool === 'box' ? (
                   <rect
                     x={Math.min(draftPoints[0].x, draftPoints[1].x) * 1000}
                     y={Math.min(draftPoints[0].y, draftPoints[1].y) * 1000}
@@ -683,12 +681,10 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   />
-                )
-              )}
+                ))}
             </svg>
           )}
 
-          {/* TikTok / Reels / Shorts Safe-Zone Overlay Guide */}
           {showSafeZone && (
             <div className="absolute inset-0 z-20 pointer-events-none">
               <div className="absolute top-0 left-0 right-0 h-[11%] bg-amber-500/15 border-b border-dashed border-amber-400/70 flex items-end justify-center pb-1">
@@ -709,7 +705,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {/* Centered Play Indicator when Paused */}
           {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !removalPreviewUrl && (
             <button
               onClick={togglePlay}
@@ -720,7 +715,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </button>
           )}
 
-          {/* Auto-Rebuilding Chrome Preview Spinner */}
           {rebuildingPreview && (
             <div className="absolute inset-0 z-30 bg-black/80 flex flex-col items-center justify-center p-6 text-center gap-2">
               <Loader2 className="w-8 h-8 text-cyan-400 animate-spin" />
@@ -731,16 +725,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {/* Media Decode Error Overlay */}
           {videoError && !rebuildingPreview && (
             <div className="absolute inset-0 z-30 bg-black/85 flex flex-col items-center justify-center p-4 text-center gap-2.5 overflow-y-auto">
               <AlertTriangle className="w-8 h-8 text-amber-400 shrink-0" />
               <div className="text-sm font-medium text-white">Preview Playback Error</div>
               <div className="text-[11px] text-zinc-300 break-words max-w-full px-2">{videoError}</div>
-              <div className="text-[10px] font-mono text-zinc-500 break-all max-w-full px-2">
-                codec: {project.video_codec || '?'} / {project.audio_codec || 'none'} · transcoded:{' '}
-                {String(Boolean(project.preview_transcoded))}
-              </div>
               <button
                 onClick={() => {
                   setVideoError(null);
@@ -754,7 +743,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {/* Live Animated Subtitle / Karaoke Overlay */}
           {activeCue && !removalPreviewUrl && (
             <div
               style={{ top: `${subtitleStyle.position_y}%` }}

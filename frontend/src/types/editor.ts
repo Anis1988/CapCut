@@ -22,6 +22,30 @@ export type MakeupPreset = 'custom' | 'natural' | 'soft_glam' | 'studio' | 'bold
 export type BackgroundEffectMode = 'none' | 'bokeh' | 'bw_bg' | 'studio_dim' | 'neon_aura' | 'color_bg';
 export type ParticleEffectType = 'none' | 'sparkles' | 'bokeh_orbs' | 'hearts' | 'confetti' | 'snow';
 
+export type StudioEffectType =
+  | 'gaussian_blur'
+  | 'motion_blur'
+  | 'glow'
+  | 'glitch'
+  | 'camera_shake'
+  | 'rgb_split'
+  | 'chromatic_aberration'
+  | 'film_grain'
+  | 'vhs'
+  | 'zoom_pulse'
+  | 'light_leak';
+
+export interface StudioEffectItem {
+  id: string;
+  type: StudioEffectType;
+  label: string;
+  enabled: boolean;
+  intensity: number; // 0..1
+  speed: number; // 0.2..3.0
+  start: number; // seconds, 0 = full clip
+  end: number; // seconds, 0 or >= duration = full clip
+}
+
 export interface MakeupSettings {
   enabled: boolean;
   preset: MakeupPreset;
@@ -51,6 +75,7 @@ export interface VideoFxSettings {
   makeup: MakeupSettings;
   background: BackgroundEffectSettings;
   particles: ParticleEffectSettings;
+  studio_effects: StudioEffectItem[];
 }
 
 export interface RemovalRegion {
@@ -292,6 +317,7 @@ export interface HealthInfo {
   subtitle_backend: string;
   zscale_tonemap?: boolean;
   sidechain_ducking?: boolean;
+  frei0r_available?: boolean;
   mlx_whisper: boolean;
   parakeet_mlx: boolean;
   silero_vad: boolean;
@@ -486,4 +512,5 @@ export const DEFAULT_VIDEO_FX: VideoFxSettings = {
     behind_person: false,
     seed: 42,
   },
+  studio_effects: [],
 };

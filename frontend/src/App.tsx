@@ -636,6 +636,7 @@ export default function App() {
             makeup: { ...DEFAULT_VIDEO_FX.makeup, ...(vfx.makeup || {}) },
             background: { ...DEFAULT_VIDEO_FX.background, ...(vfx.background || {}) },
             particles: { ...DEFAULT_VIDEO_FX.particles, ...(vfx.particles || {}) },
+            studio_effects: Array.isArray(vfx.studio_effects) ? vfx.studio_effects : [],
           });
         }
         if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
@@ -1152,7 +1153,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Workspace: Preview + Right Inspector */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <VideoPreview
           project={project}
@@ -1169,6 +1169,7 @@ export default function App() {
           subtitleStyle={subtitleStyle}
           adjustments={adjustments}
           audio={audio}
+          studioEffects={videoFx.studio_effects || []}
           reframeKeyframes={reframeKeyframes}
           eraseDrawMode={eraseDrawMode}
           eraseTool={eraseTool}
@@ -1191,7 +1192,6 @@ export default function App() {
           videoRef={videoRef}
         />
 
-        {/* Right Inspector Panel */}
         <aside className="w-[385px] xl:w-[420px] shrink-0 border-l border-studio-border bg-studio-panel flex flex-col min-h-0">
           <div className="grid grid-cols-7 border-b border-studio-border shrink-0">
             {TABS.map((tab) => (
@@ -1344,7 +1344,10 @@ export default function App() {
             {activeTab === 'fx' && (
               <FxTab
                 hasProject={Boolean(project)}
+                duration={project?.duration || 0}
+                currentTime={currentTime}
                 mediapipeAvailable={Boolean(health?.mediapipe)}
+                frei0rAvailable={Boolean(health?.frei0r_available)}
                 videoFx={videoFx}
                 isPreviewing={isPreviewingFx}
                 hasPreviewImage={Boolean(fxPreviewUrl)}
@@ -1424,7 +1427,6 @@ export default function App() {
         </aside>
       </div>
 
-      {/* Bottom NLE Multi-Track Timeline */}
       {project && (
         <Timeline
           project={project}
@@ -1453,7 +1455,6 @@ export default function App() {
         />
       )}
 
-      {/* Recent Projects Drawer */}
       <RecentProjectsDrawer
         open={showProjectsDrawer}
         loading={loadingProjects}
@@ -1466,7 +1467,6 @@ export default function App() {
         onCleanupExports={handleCleanupProjectExports}
       />
 
-      {/* Export Modal */}
       {showExportModal && project && (
         <ExportModal
           project={project}
