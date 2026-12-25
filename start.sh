@@ -8,8 +8,16 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   exit 1
 fi
 
-# Quiet non-fatal Hugging Face Hub unauthenticated warnings unless overridden
+# Quiet non-fatal Hugging Face Hub unauthenticated download warnings unless overridden
 export HF_HUB_VERBOSITY="${HF_HUB_VERBOSITY:-error}"
+
+# Wire Homebrew frei0r plugin path if installed (zero extra downloads)
+for fdir in "/opt/homebrew/lib/frei0r-1" "/opt/homebrew/opt/frei0r/lib/frei0r-1" "/usr/local/lib/frei0r-1"; do
+  if [ -d "$fdir" ]; then
+    export FREI0R_PATH="${FREI0R_PATH:-$fdir}"
+    break
+  fi
+done
 
 cd "$ROOT_DIR/backend"
 
@@ -21,32 +29,6 @@ if command -v uv >/dev/null 2>&1; then
   fi
   source .venv/bin/activate
   uv pip install -r requirements.txt
-
-  # Free Apple Silicon MLX GPU transcription engines (Parakeet TDT + MLX Whisper)
-  if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-    if ! python -c "import mlx_whisper" >/dev/null 2>&1; then
-      echo "==> Installing free Apple Silicon GPU transcription (mlx-whisper)..."
-      uv pip install mlx-whisper >/dev/null 2>&1 || echo "    (Skipped mlx-whisper)"
-    fi
-    if ! python -c "import parakeet_mlx" >/dev/null 2>&1; then
-      echo "==> Installing free Apple Silicon Parakeet TDT (parakeet-mlx)..."
-      uv pip install parakeet-mlx >/dev/null 2>&1 || echo "    (Skipped parakeet-mlx)"
-    fi
-  fi
-
-  # Free MediaPipe face tracking for Smart Auto-Reframe
-  if ! python -c "import mediapipe" >/dev/null 2>&1; then
-    echo "==> Installing free MediaPipe face detector (optional)..."
-    uv pip install mediapipe >/dev/null 2>&1 || echo "    (Skipped mediapipe; using OpenCV face+motion)"
-  fi
-
-  # Free Big-LaMa neural inpainting (installed with --no-deps to avoid legacy pillow<10 metadata pin)
-  if [ "${CAPCUT_SKIP_LAMA:-0}" != "1" ] && ! python -c "import simple_lama_inpainting" >/dev/null 2>&1; then
-    echo "==> Installing free Big-LaMa AI Object Eraser (torch + simple-lama-inpainting)..."
-    uv pip install torch torchvision >/dev/null 2>&1 && \
-      uv pip install --no-deps simple-lama-inpainting==0.1.2 >/dev/null 2>&1 || \
-      echo "    (Skipped LaMa; using fast OpenCV inpainting)"
-  fi
 else
   PYTHON_BIN=""
   for candidate in python3.12 python3.11 python3.13 python3.10 python3; do
@@ -63,12 +45,10 @@ else
 
   PY_VER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
   echo "==> Setting up Python backend (using $PYTHON_BIN / Python $PY_VER)..."
-  echo "    Tip: install uv (brew install uv) for 10x faster setup."
 
   if [ -d ".venv" ]; then
     VENV_VER="$("$ROOT_DIR/backend/.venv/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "")"
     if [ "$VENV_VER" != "$PY_VER" ]; then
-      echo "==> Recreating .venv for Python $PY_VER (was $VENV_VER)..."
       rm -rf .venv
     fi
   fi
@@ -79,36 +59,7 @@ else
 
   source .venv/bin/activate
   python -m pip install --upgrade pip >/dev/null 2>&1 || true
-
-  if ! pip install -r requirements.txt; then
-    echo ""
-    echo "Error: Failed to install Python dependencies with Python $PY_VER."
-    echo "Fix on macOS: brew install python@3.12 && rm -rf backend/.venv && ./start.sh"
-    exit 1
-  fi
-
-  if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-    if ! python -c "import mlx_whisper" >/dev/null 2>&1; then
-      echo "==> Installing free Apple Silicon GPU transcription (mlx-whisper)..."
-      pip install -q mlx-whisper >/dev/null 2>&1 || echo "    (Skipped mlx-whisper)"
-    fi
-    if ! python -c "import parakeet_mlx" >/dev/null 2>&1; then
-      echo "==> Installing free Apple Silicon Parakeet TDT (parakeet-mlx)..."
-      pip install -q parakeet-mlx >/dev/null 2>&1 || echo "    (Skipped parakeet-mlx)"
-    fi
-  fi
-
-  if ! python -c "import mediapipe" >/dev/null 2>&1; then
-    echo "==> Installing free MediaPipe face detector (optional)..."
-    pip install -q mediapipe >/dev/null 2>&1 || echo "    (Skipped mediapipe; using OpenCV face+motion)"
-  fi
-
-  if [ "${CAPCUT_SKIP_LAMA:-0}" != "1" ] && ! python -c "import simple_lama_inpainting" >/dev/null 2>&1; then
-    echo "==> Installing free Big-LaMa AI Object Eraser (torch + simple-lama-inpainting)..."
-    pip install -q torch torchvision >/dev/null 2>&1 && \
-      pip install -q --no-deps simple-lama-inpainting==0.1.2 >/dev/null 2>&1 || \
-      echo "    (Skipped LaMa; using fast OpenCV inpainting)"
-  fi
+  pip install -r requirements.txt
 fi
 
 echo "==> Setting up Frontend..."

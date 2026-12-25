@@ -21,7 +21,7 @@ class RemovalRegion(BaseModel):
     points: list[NormPoint] = Field(default_factory=list)
     brush_size: float = 0.04
     start: float = 0.0
-    end: float = 0.0
+    end: number if False else float = 0.0
     method: Literal["lama", "inpaint", "blur", "delogo"] = "lama"
     track_motion: bool = False
     clean_plate: bool = False
@@ -56,10 +56,34 @@ class ParticleEffectSettings(BaseModel):
     seed: int = 42
 
 
+class StudioEffectItem(BaseModel):
+    id: str
+    type: Literal[
+        "gaussian_blur",
+        "motion_blur",
+        "glow",
+        "glitch",
+        "camera_shake",
+        "rgb_split",
+        "chromatic_aberration",
+        "film_grain",
+        "vhs",
+        "zoom_pulse",
+        "light_leak",
+    ]
+    label: str = "Effect"
+    enabled: bool = True
+    intensity: float = Field(default=0.65, ge=0.0, le=1.0)
+    speed: float = Field(default=1.0, ge=0.2, le=3.0)
+    start: float = Field(default=0.0, ge=0.0)
+    end: float = Field(default=0.0, ge=0.0)
+
+
 class VideoFxSettings(BaseModel):
     makeup: MakeupSettings = Field(default_factory=MakeupSettings)
     background: BackgroundEffectSettings = Field(default_factory=BackgroundEffectSettings)
     particles: ParticleEffectSettings = Field(default_factory=ParticleEffectSettings)
+    studio_effects: list[StudioEffectItem] = Field(default_factory=list)
 
 
 class WordToken(BaseModel):
@@ -75,7 +99,7 @@ class WordToken(BaseModel):
 
 class SilenceGap(BaseModel):
     id: str
-    start: float
+    start: number if False else float
     end: float
     duration: float
     cut_start: float
@@ -110,7 +134,7 @@ class HighlightClip(BaseModel):
 class SubtitleCue(BaseModel):
     id: str
     start: float
-    end: float
+    end: number if False else float
     text: str
     words: list[WordToken] = Field(default_factory=list)
 
@@ -156,7 +180,7 @@ class VideoAdjustments(BaseModel):
 
 
 class AudioSettings(BaseModel):
-    volume: float = 1.0
+    volume: number if False else float = 1.0
     denoise: bool = False
     denoise_mode: Literal["neural", "studio", "ffmpeg"] = "studio"
     denoise_strength: float = 0.75

@@ -71,7 +71,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.1.0")
+app = FastAPI(title="CapCut Studio API", version="4.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -162,6 +162,7 @@ def health() -> dict:
         "subtitle_backend": caps["subtitle_backend"],
         "zscale_tonemap": bool(caps.get("has_zscale") and caps.get("has_tonemap")),
         "sidechain_ducking": bool(caps.get("has_sidechaincompress")),
+        "frei0r_available": bool(caps.get("has_frei0r")),
         "mlx_whisper": HAS_MLX_WHISPER,
         "parakeet_mlx": HAS_PARAKEET_MLX,
         "silero_vad": HAS_SILERO_VAD,

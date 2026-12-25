@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from models import (
     AudioSettings,
     ReframeKeyframe,
     RemovalRegion,
+    StudioEffectItem,
     SubtitleCue,
     SubtitleStyle,
     TimeRange,
@@ -39,19 +41,40 @@ from services.subtitle_renderer import build_png_subtitle_concat
 _FFMPEG_INFO_CACHE: Optional[dict] = None
 
 
+def _detect_frei0r_dir() -> Optional[str]:
+    for env_key in ("FREI0R_PATH", "FREI0R_PLUGIN_PATH"):
+        val = os.environ.get(env_key)
+        if val and Path(val).exists():
+            return val
+    for candidate in (
+        "/opt/homebrew/lib/frei0r-1",
+        "/opt/homebrew/opt/frei0r/lib/frei0r-1",
+        "/usr/local/lib/frei0r-1",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 def _probe_filters(ffmpeg_bin: str) -> dict[str, bool]:
+    env = os.environ.copy()
+    fdir = _detect_frei0r_dir()
+    if fdir:
+        env["FREI0R_PATH"] = fdir
     try:
         out = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-filters"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=env,
         ).stdout
         return {
             "has_libass": bool(re.search(r"\bass\b", out)),
             "has_zscale": bool(re.search(r"\bzscale\b", out)),
             "has_tonemap": bool(re.search(r"\btonemap\b", out)),
             "has_sidechaincompress": bool(re.search(r"\bsidechaincompress\b", out)),
+            "has_frei0r": bool(re.search(r"\bfrei0r\b", out)) and fdir is not None,
         }
     except Exception:
         return {
@@ -59,6 +82,7 @@ def _probe_filters(ffmpeg_bin: str) -> dict[str, bool]:
             "has_zscale": False,
             "has_tonemap": False,
             "has_sidechaincompress": False,
+            "has_frei0r": False,
         }
 
 
@@ -162,26 +186,27 @@ def get_ffmpeg_capabilities() -> dict:
     chosen_bin = default_bin
     flt = _probe_filters(default_bin)
 
-    if not flt["has_libass"]:
-        for candidate in (
-            "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
-            "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
-        ):
-            if Path(candidate).exists():
-                cand_flt = _probe_filters(candidate)
-                if cand_flt["has_libass"]:
-                    chosen_bin = candidate
-                    flt = cand_flt
-                    break
+    for candidate in (
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+        "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
+    ):
+        if Path(candidate).exists():
+            cand_flt = _probe_filters(candidate)
+            if cand_flt["has_libass"] or (not flt["has_frei0r"] and cand_flt["has_frei0r"]):
+                chosen_bin = candidate
+                flt = cand_flt
+                break
 
     flag = _detect_filter_flag_for_bin(chosen_bin)
     hw = _probe_hardware_capabilities(chosen_bin)
     _FFMPEG_INFO_CACHE = {
         "ffmpeg_bin": chosen_bin,
+        "frei0r_dir": _detect_frei0r_dir(),
         "has_libass": flt["has_libass"],
         "has_zscale": flt["has_zscale"],
         "has_tonemap": flt["has_tonemap"],
         "has_sidechaincompress": flt["has_sidechaincompress"],
+        "has_frei0r": flt["has_frei0r"],
         "filter_flag": flag,
         "subtitle_backend": "libass" if flt["has_libass"] else "pillow_overlay",
         "hardware_encoder": hw["hardware_encoder"],
@@ -366,6 +391,65 @@ def _escape_ffmpeg_path(path: Path) -> str:
     return s
 
 
+def _build_studio_effect_filters(
+    items: list[StudioEffectItem],
+    has_frei0r: bool,
+) -> list[str]:
+    """Translates timeline-bounded Studio FX into native FFmpeg / frei0r filters."""
+    filters: list[str] = []
+    for fx in items:
+        if not fx.enabled:
+            continue
+        k = max(0.05, min(1.0, float(fx.intensity)))
+        spd = max(0.2, min(3.0, float(fx.speed)))
+        enable = ""
+        if fx.end > fx.start:
+            enable = f":enable='between(t,{fx.start:.3f},{fx.end:.3f})'"
+
+        if fx.type == "gaussian_blur":
+            sigma = max(1.0, k * 14.0)
+            filters.append(f"gblur=sigma={sigma:.2f}{enable}")
+        elif fx.type == "motion_blur":
+            steps = max(2, int(round(3 + k * 7)))
+            filters.append(f"tmix=frames={steps}:weights='{' '.join(['1'] * steps)}'{enable}")
+        elif fx.type == "glow":
+            if has_frei0r:
+                filters.append(f"frei0r=filter_name=glow:filter_params='{k:.2f}'{enable}")
+            else:
+                filters.append(f"eq=brightness={(0.05 * k):.3f}:contrast={(1.0 + 0.14 * k):.3f}{enable}")
+        elif fx.type == "rgb_split":
+            shift = max(2, int(round(k * 14)))
+            filters.append(f"rgbashift=rh=-{shift}:bh={shift}:rv={shift // 2}{enable}")
+        elif fx.type == "chromatic_aberration":
+            shift = max(1, int(round(k * 7)))
+            filters.append(f"rgbashift=rh=-{shift}:bh={shift}{enable}")
+        elif fx.type == "film_grain":
+            strength = max(4, int(round(k * 28)))
+            filters.append(f"noise=alls={strength}:allf=t+u{enable}")
+        elif fx.type == "vhs":
+            shift = max(1, int(round(k * 6)))
+            filters.append(f"rgbashift=rh=-{shift}:bh={shift},noise=alls={int(6 + k * 14)}:allf=t{enable}")
+        elif fx.type == "glitch":
+            shift = max(4, int(round(k * 24)))
+            filters.append(f"rgbashift=rh=-{shift}:bh={shift}:rv={shift},noise=alls={int(8 + k * 20)}:allf=t{enable}")
+        elif fx.type == "camera_shake":
+            amp = max(2.0, k * 14.0)
+            filters.append(
+                f"crop=iw-{int(amp*2)}:ih-{int(amp*2)}:"
+                f"'{amp:.1f}+{amp:.1f}*sin(t*{35*spd:.1f})':'{amp:.1f}+{amp:.1f}*cos(t*{43*spd:.1f})',"
+                f"scale=iw+{int(amp*2)}:ih+{int(amp*2)}:flags=lanczos{enable}"
+            )
+        elif fx.type == "zoom_pulse":
+            amp = k * 0.12
+            filters.append(
+                f"crop=iw/(1+{amp:.3f}*0.5*(1+sin(t*{4.2*spd:.2f}))):ih/(1+{amp:.3f}*0.5*(1+sin(t*{4.2*spd:.2f}))),"
+                f"scale=iw:ih:flags=lanczos{enable}"
+            )
+        elif fx.type == "light_leak":
+            filters.append(f"eq=brightness={(0.08 * k):.3f}:saturation={(1.0 + 0.25 * k):.3f}{enable}")
+    return filters
+
+
 def _color_filter_chain(adj: VideoAdjustments) -> list[str]:
     filters: list[str] = []
     brightness = adj.brightness
@@ -488,6 +572,7 @@ def render_video(
     caps = get_ffmpeg_capabilities()
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
+    has_frei0r = bool(caps.get("has_frei0r"))
     script_flag = caps["filter_flag"]
 
     w_end = duration if window_end is None else min(duration, window_end)
@@ -757,6 +842,8 @@ def render_video(
         v_label = "vref"
 
     v_post: list[str] = _color_filter_chain(adjustments)
+    if video_fx and video_fx.studio_effects:
+        v_post.extend(_build_studio_effect_filters(video_fx.studio_effects, has_frei0r))
 
     if adjustments.fade_in > 0.05:
         v_post.append(f"fade=t=in:st=0:d={adjustments.fade_in:.2f}")
