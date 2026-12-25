@@ -41,6 +41,7 @@ interface VideoPreviewProps {
   currentTime: number;
   isPlaying: boolean;
   loopPlayback: boolean;
+  loopRange: TimeRange | null;
   skipCuts: boolean;
   showSafeZone: boolean;
   cutRanges: TimeRange[];
@@ -65,6 +66,7 @@ interface VideoPreviewProps {
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
   onToggleLoopPlayback: () => void;
+  onToggleRangeLoop: () => void;
   onToggleSkipCuts: () => void;
   onSplitAtPlayhead: () => void;
   videoRef: React.RefObject<HTMLVideoElement>;
@@ -97,6 +99,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   currentTime,
   isPlaying,
   loopPlayback,
+  loopRange,
   skipCuts,
   showSafeZone,
   cutRanges,
@@ -121,6 +124,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onTimeUpdate,
   onPlayStateChange,
   onToggleLoopPlayback,
+  onToggleRangeLoop,
   onToggleSkipCuts,
   onSplitAtPlayhead,
   videoRef,
@@ -138,6 +142,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   const [isDrawing, setIsDrawing] = useState(false);
   const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
+
+  const effectiveNativeLoop = loopPlayback && !loopRange;
 
   useEffect(() => {
     setVideoError(null);
@@ -188,12 +194,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (!vid) return;
     vid.playbackRate = Math.max(0.25, Math.min(4.0, adjustments.speed));
     vid.volume = muted ? 0 : Math.min(1, Math.max(0, audio.volume));
-    vid.loop = loopPlayback;
+    vid.loop = effectiveNativeLoop;
     if (blurVideoRef.current) {
       blurVideoRef.current.playbackRate = vid.playbackRate;
-      blurVideoRef.current.loop = loopPlayback;
+      blurVideoRef.current.loop = effectiveNativeLoop;
     }
-  }, [adjustments.speed, audio.volume, loopPlayback, muted, videoRef, project]);
+  }, [adjustments.speed, audio.volume, effectiveNativeLoop, muted, videoRef, project]);
 
   const handleTimeUpdate = () => {
     const vid = videoRef.current;
@@ -202,6 +208,15 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
     if (blurVideoRef.current && Math.abs(blurVideoRef.current.currentTime - t) > 0.25) {
       blurVideoRef.current.currentTime = t;
+    }
+
+    if (loopRange && loopRange.end > loopRange.start + 0.05 && !vid.paused) {
+      if (t >= loopRange.end - 0.02 || t < loopRange.start - 0.05) {
+        vid.currentTime = loopRange.start;
+        if (blurVideoRef.current) blurVideoRef.current.currentTime = loopRange.start;
+        onTimeUpdate(loopRange.start);
+        return;
+      }
     }
 
     if (tempSkipRange && !vid.paused) {
@@ -264,11 +279,19 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }
 
     if (vid.paused || vid.ended) {
-      const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : project?.duration || 0;
-      if (vid.ended || (mediaDur > 0 && vid.currentTime >= mediaDur - 0.1)) {
-        vid.currentTime = 0;
-        if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
-        onTimeUpdate(0);
+      if (loopRange && loopRange.end > loopRange.start + 0.05) {
+        if (vid.currentTime < loopRange.start || vid.currentTime >= loopRange.end - 0.05) {
+          vid.currentTime = loopRange.start;
+          if (blurVideoRef.current) blurVideoRef.current.currentTime = loopRange.start;
+          onTimeUpdate(loopRange.start);
+        }
+      } else {
+        const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : project?.duration || 0;
+        if (vid.ended || (mediaDur > 0 && vid.currentTime >= mediaDur - 0.1)) {
+          vid.currentTime = 0;
+          if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
+          onTimeUpdate(0);
+        }
       }
 
       const playPromise = vid.play();
@@ -501,7 +524,21 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         ref={stageRef}
         className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
       >
-        {tempSkipRange && isPlaying && (
+        {loopRange && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-amber-400/95 text-zinc-950 text-[11px] font-semibold shadow-lg flex items-center gap-2">
+            <span>
+              A-B Loop: {formatTime(loopRange.start, true)} → {formatTime(loopRange.end, true)}
+            </span>
+            <button
+              onClick={onToggleRangeLoop}
+              className="px-1.5 py-0.5 rounded bg-black/20 hover:bg-black/35 text-[10px]"
+            >
+              Stop
+            </button>
+          </div>
+        )}
+
+        {!loopRange && tempSkipRange && isPlaying && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-cyan-500/90 text-zinc-950 text-[11px] font-semibold shadow-lg">
             Testing cut transition ({formatTime(tempSkipRange.start, true)} → {formatTime(tempSkipRange.end, true)})
           </div>
@@ -534,7 +571,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               ref={blurVideoRef}
               src={project.video_url}
               muted
-              loop={loopPlayback}
+              loop={effectiveNativeLoop}
               playsInline
               preload="auto"
               className="absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-60 pointer-events-none"
@@ -545,7 +582,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             key={project.video_url}
             ref={videoRef}
             src={project.video_url}
-            loop={loopPlayback}
+            loop={effectiveNativeLoop}
             preload="auto"
             playsInline
             onTimeUpdate={handleTimeUpdate}
@@ -559,6 +596,19 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               onPlayStateChange(false);
             }}
             onEnded={() => {
+              if (loopRange && loopRange.end > loopRange.start + 0.05) {
+                const vid = videoRef.current;
+                if (vid) {
+                  vid.currentTime = loopRange.start;
+                  vid.play().catch(() => {});
+                }
+                if (blurVideoRef.current) {
+                  blurVideoRef.current.currentTime = loopRange.start;
+                  blurVideoRef.current.play().catch(() => {});
+                }
+                onTimeUpdate(loopRange.start);
+                return;
+              }
               if (loopPlayback) {
                 const vid = videoRef.current;
                 if (vid) {
@@ -881,6 +931,22 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           >
             <Repeat className="w-3.5 h-3.5" />
             <span>Loop: {loopPlayback ? 'ON' : 'OFF'}</span>
+          </button>
+          <button
+            onClick={onToggleRangeLoop}
+            aria-pressed={Boolean(loopRange)}
+            title={
+              loopRange
+                ? `A-B Loop active (${formatTime(loopRange.start, true)}–${formatTime(loopRange.end, true)}) — click to clear`
+                : 'Loop only the selected timeline range (or 5s around playhead if none is selected)'
+            }
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 transition ${
+              loopRange
+                ? 'bg-amber-400/20 text-amber-200 border-amber-400/60 shadow-sm'
+                : 'bg-studio-elevated hover:bg-zinc-800 text-zinc-400 border-studio-border'
+            }`}
+          >
+            <span>{loopRange ? 'A-B: ON' : 'A-B Loop'}</span>
           </button>
           <div className="h-5 w-px bg-studio-border mx-1" />
           <button

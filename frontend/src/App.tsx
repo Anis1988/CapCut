@@ -151,6 +151,7 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopPlayback, setLoopPlayback] = useState(false);
+  const [loopRange, setLoopRange] = useState<TimeRange | null>(null);
   const [skipCuts, setSkipCuts] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [rippleView, setRippleView] = useState(false);
@@ -256,6 +257,7 @@ export default function App() {
         audio,
         videoFx,
         loopPlayback,
+        loopRange,
         detectedLanguage,
         engineUsed,
         vadUsed,
@@ -292,6 +294,7 @@ export default function App() {
     audio,
     videoFx,
     loopPlayback,
+    loopRange,
     detectedLanguage,
     engineUsed,
     vadUsed,
@@ -410,6 +413,11 @@ export default function App() {
       setSelectedRange(null);
       setSelectedSegmentId(null);
       setTempSkipRange(null);
+      setLoopRange((prev) =>
+        prev && Math.abs(prev.start - range.start) < 0.05 && Math.abs(prev.end - range.end) < 0.05
+          ? null
+          : prev,
+      );
     },
     [project, naturalSnap, words, silences, manualSegments, setManualSegments],
   );
@@ -448,6 +456,40 @@ export default function App() {
     },
     [project, handleSeek],
   );
+
+  const handleToggleRangeLoop = useCallback(() => {
+    if (!project) return;
+    if (loopRange) {
+      setLoopRange(null);
+      return;
+    }
+
+    let nextRange: TimeRange | null = null;
+    if (selectedRange && selectedRange.end - selectedRange.start >= 0.1) {
+      nextRange = { start: selectedRange.start, end: selectedRange.end };
+    } else if (selectedSegmentId) {
+      const seg = manualSegments.find((s) => s.id === selectedSegmentId);
+      if (seg && seg.end - seg.start >= 0.1) {
+        nextRange = { start: seg.start, end: seg.end };
+      }
+    }
+
+    if (!nextRange) {
+      const start = Number(Math.max(0, currentTime).toFixed(3));
+      const end = Number(Math.min(project.duration, start + 5).toFixed(3));
+      if (end - start < 0.1) return;
+      nextRange = { start, end };
+    }
+
+    setLoopRange(nextRange);
+    setTempSkipRange(null);
+    const vid = videoRef.current;
+    if (vid) {
+      vid.currentTime = nextRange.start;
+      vid.play().catch(() => {});
+    }
+    setCurrentTime(nextRange.start);
+  }, [project, loopRange, selectedRange, selectedSegmentId, manualSegments, currentTime]);
 
   const handleToggleDeleteSegment = useCallback(
     (segId: string) => {
@@ -524,6 +566,10 @@ export default function App() {
         setSelectedRange(null);
         setSelectedSegmentId(null);
         setTempSkipRange(null);
+        setLoopRange(null);
+      } else if (e.key.toLowerCase() === 'l' && e.shiftKey) {
+        e.preventDefault();
+        setLoopPlayback((v) => !v);
       } else if (e.key.toLowerCase() === 'j') {
         handleSeek(Math.max(0, currentTime - 5));
       } else if (e.key.toLowerCase() === 'l') {
@@ -550,6 +596,7 @@ export default function App() {
     setCurrentTime(0);
     setIsPlaying(false);
     setLoopPlayback(false);
+    setLoopRange(null);
     resetEditable(meta.duration);
     useEditorStore.temporal.getState().clear();
     setHighlights([]);
@@ -636,6 +683,12 @@ export default function App() {
           });
         }
         if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
+        if (s.loopRange && typeof s.loopRange === 'object') {
+          const lr = s.loopRange as TimeRange;
+          if (typeof lr.start === 'number' && typeof lr.end === 'number' && lr.end > lr.start) {
+            setLoopRange({ start: lr.start, end: lr.end });
+          }
+        }
         if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
         if (typeof s.vadUsed === 'string') setVadUsed(s.vadUsed);
@@ -1134,6 +1187,7 @@ export default function App() {
           currentTime={currentTime}
           isPlaying={isPlaying}
           loopPlayback={loopPlayback}
+          loopRange={loopRange}
           skipCuts={skipCuts}
           showSafeZone={showSafeZone}
           cutRanges={cutRanges}
@@ -1161,6 +1215,7 @@ export default function App() {
           onTimeUpdate={setCurrentTime}
           onPlayStateChange={setIsPlaying}
           onToggleLoopPlayback={() => setLoopPlayback((v) => !v)}
+          onToggleRangeLoop={handleToggleRangeLoop}
           onToggleSkipCuts={() => setSkipCuts((v) => !v)}
           onSplitAtPlayhead={handleSplitAtPlayhead}
           videoRef={videoRef}
