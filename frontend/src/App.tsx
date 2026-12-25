@@ -72,14 +72,17 @@ import {
   SplitPart,
   SubtitleCue,
   SubtitleStyle,
+  TimeRange,
   VadMode,
   VideoAdjustments,
   WordToken,
 } from './types/editor';
 import {
+  applyRangeCutToSegments,
   collectAllCutRanges,
   computeEffectiveDuration,
   rebuildSubtitleCuesFromWords,
+  snapEdgeToNaturalBoundary,
 } from './utils/time';
 
 const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
@@ -106,7 +109,6 @@ export default function App() {
   const subtitles = useEditorStore((s) => s.subtitles);
   const removalRegions = useEditorStore((s) => s.removalRegions);
 
-  const setWords = useEditorStore((s) => s.setWords);
   const setSilences = useEditorStore((s) => s.setSilences);
   const setManualSegments = useEditorStore((s) => s.setManualSegments);
   const setSubtitles = useEditorStore((s) => s.setSubtitles);
@@ -140,12 +142,15 @@ export default function App() {
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  // Playback & UI overlays
+  // Playback, Selection & UI overlays
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null);
+  const [naturalSnap, setNaturalSnap] = useState(true);
+  const [tempSkipRange, setTempSkipRange] = useState<TimeRange | null>(null);
 
   // Style & settings state
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE);
@@ -309,23 +314,109 @@ export default function App() {
     setRemovalPreviewUrl(null);
   }, []);
 
+  const handleSplitAtTime = useCallback(
+    (rawTime: number) => {
+      if (!project) return;
+      const t = Number(rawTime.toFixed(3));
+      if (t <= 0.1 || t >= project.duration - 0.1) return;
+
+      const targetIdx = manualSegments.findIndex((s) => t > s.start + 0.1 && t < s.end - 0.1);
+      if (targetIdx === -1) return;
+
+      const seg = manualSegments[targetIdx];
+      const left: ManualSegment = { id: `seg_${Date.now()}_a`, start: seg.start, end: t, deleted: seg.deleted };
+      const right: ManualSegment = { id: `seg_${Date.now()}_b`, start: t, end: seg.end, deleted: seg.deleted };
+      const updated = [...manualSegments];
+      updated.splice(targetIdx, 1, left, right);
+      setManualSegments(updated);
+      setSelectedSegmentId(right.id);
+    },
+    [project, manualSegments, setManualSegments],
+  );
+
   const handleSplitAtPlayhead = useCallback(() => {
-    if (!project) return;
-    const t = Number(currentTime.toFixed(3));
-    if (t <= 0.1 || t >= project.duration - 0.1) return;
+    handleSplitAtTime(currentTime);
+  }, [handleSplitAtTime, currentTime]);
 
-    const targetIdx = manualSegments.findIndex((s) => t > s.start + 0.1 && t < s.end - 0.1);
-    if (targetIdx === -1) return;
+  const handleDeleteRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
 
-    const seg = manualSegments[targetIdx];
-    const left: ManualSegment = { id: `seg_${Date.now()}_a`, start: seg.start, end: t, deleted: seg.deleted };
-    const right: ManualSegment = { id: `seg_${Date.now()}_b`, start: t, end: seg.end, deleted: seg.deleted };
-    const updated = [...manualSegments];
-    updated.splice(targetIdx, 1, left, right);
-    setManualSegments(updated);
-    setSelectedSegmentId(right.id);
-  }, [project, currentTime, manualSegments, setManualSegments]);
+      const updatedSegments = applyRangeCutToSegments(
+        manualSegments,
+        start,
+        end,
+        'delete',
+        project.duration,
+      );
+      setManualSegments(updatedSegments);
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      setTempSkipRange(null);
+    },
+    [project, naturalSnap, words, silences, manualSegments, setManualSegments],
+  );
 
+  const handleKeepOnlyRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
+
+      const updatedSegments = applyRangeCutToSegments(
+        manualSegments,
+        start,
+        end,
+        'keep-only',
+        project.duration,
+      );
+      setManualSegments(updatedSegments);
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      setTempSkipRange(null);
+      handleSeek(start);
+    },
+    [project, naturalSnap, words, silences, manualSegments, setManualSegments, handleSeek],
+  );
+
+  const handleTestCutRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      const preRoll = Math.max(0, range.start - 1.5);
+      setSkipCuts(true);
+      setTempSkipRange(range);
+      handleSeek(preRoll);
+      const vid = videoRef.current;
+      if (vid) {
+        vid.currentTime = preRoll;
+        vid.play().catch(() => {});
+      }
+    },
+    [project, handleSeek],
+  );
+
+  const handleToggleDeleteSegment = useCallback(
+    (segId: string) => {
+      setManualSegments((prev) =>
+        prev.map((s) => (s.id === segId ? { ...s, deleted: !s.deleted } : s)),
+      );
+    },
+    [setManualSegments],
+  );
+
+  // Global keyboard shortcuts (Space, S, I, O, Delete/Backspace, J/L, Esc, Cmd/Ctrl+Z)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
@@ -348,6 +439,32 @@ export default function App() {
       } else if (e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleSplitAtPlayhead();
+      } else if (e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        const t = Number(currentTime.toFixed(3));
+        setSelectedRange((prev) => {
+          if (prev && t < prev.end - 0.1) return { start: t, end: prev.end };
+          return { start: t, end: Math.min(project.duration, Number((t + 2).toFixed(3))) };
+        });
+      } else if (e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        const t = Number(currentTime.toFixed(3));
+        setSelectedRange((prev) => {
+          if (prev && t > prev.start + 0.1) return { start: prev.start, end: t };
+          return { start: Math.max(0, Number((t - 2).toFixed(3))), end: t };
+        });
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedRange) {
+          e.preventDefault();
+          handleDeleteRange(selectedRange);
+        } else if (selectedSegmentId) {
+          e.preventDefault();
+          handleToggleDeleteSegment(selectedSegmentId);
+        }
+      } else if (e.key === 'Escape') {
+        setSelectedRange(null);
+        setSelectedSegmentId(null);
+        setTempSkipRange(null);
       } else if (e.key.toLowerCase() === 'j') {
         handleSeek(Math.max(0, currentTime - 5));
       } else if (e.key.toLowerCase() === 'l') {
@@ -356,7 +473,18 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [project, currentTime, handleSeek, handleSplitAtPlayhead, handleUndo, handleRedo]);
+  }, [
+    project,
+    currentTime,
+    selectedRange,
+    selectedSegmentId,
+    handleSeek,
+    handleSplitAtPlayhead,
+    handleDeleteRange,
+    handleToggleDeleteSegment,
+    handleUndo,
+    handleRedo,
+  ]);
 
   const resetWorkspaceForMeta = (meta: ProjectMetadata) => {
     setProject(meta);
@@ -380,6 +508,8 @@ export default function App() {
     setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
     setShowSafeZone(false);
     setSelectedSegmentId(null);
+    setSelectedRange(null);
+    setTempSkipRange(null);
   };
 
   const handleUploadFile = async (file: File) => {
@@ -624,12 +754,6 @@ export default function App() {
           ? rebuildSubtitleCuesFromWords(restoredWords, subtitleStyle.max_words_per_line)
           : subtitles,
     });
-  };
-
-  const handleToggleDeleteSegment = (segId: string) => {
-    setManualSegments((prev) =>
-      prev.map((s) => (s.id === segId ? { ...s, deleted: !s.deleted } : s)),
-    );
   };
 
   const handleFindHighlights = async (cfg: { targetDuration: number; maxClips: number }) => {
@@ -897,6 +1021,7 @@ export default function App() {
           setProject(null);
           setExportResult(null);
           setEraseDrawMode(false);
+          setSelectedRange(null);
         }}
         onOpenExport={() => {
           setExportResult(null);
@@ -928,6 +1053,7 @@ export default function App() {
           skipCuts={skipCuts}
           showSafeZone={showSafeZone}
           cutRanges={cutRanges}
+          tempSkipRange={tempSkipRange}
           subtitles={subtitles}
           subtitleStyle={subtitleStyle}
           adjustments={adjustments}
@@ -940,6 +1066,7 @@ export default function App() {
           removalPreviewUrl={removalPreviewUrl}
           onAddRemovalRegion={handleAddRemovalRegion}
           onClearRemovalPreview={() => setRemovalPreviewUrl(null)}
+          onClearTempSkipRange={() => setTempSkipRange(null)}
           onExitEraseDrawMode={() => setEraseDrawMode(false)}
           onUploadFile={handleUploadFile}
           onRebuildPreview={handleRebuildPreview}
@@ -1166,13 +1293,21 @@ export default function App() {
           currentTime={currentTime}
           manualSegments={manualSegments}
           selectedSegmentId={selectedSegmentId}
+          selectedRange={selectedRange}
+          naturalSnap={naturalSnap}
           cutRanges={cutRanges}
           silences={silences}
           subtitles={subtitles}
           splitParts={splitParts}
           onSeek={handleSeek}
           onSelectSegment={setSelectedSegmentId}
+          onChangeSelectedRange={setSelectedRange}
+          onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
           onSplitAtPlayhead={handleSplitAtPlayhead}
+          onSplitAtTime={handleSplitAtTime}
+          onDeleteRange={handleDeleteRange}
+          onKeepOnlyRange={handleKeepOnlyRange}
+          onTestCutRange={handleTestCutRange}
           onToggleDeleteSegment={handleToggleDeleteSegment}
           onUpdateSilenceRange={handleUpdateSilenceRange}
           onToggleSilenceDelete={handleToggleSilenceDelete}

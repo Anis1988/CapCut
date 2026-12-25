@@ -40,6 +40,7 @@ interface VideoPreviewProps {
   skipCuts: boolean;
   showSafeZone: boolean;
   cutRanges: TimeRange[];
+  tempSkipRange: TimeRange | null;
   subtitles: SubtitleCue[];
   subtitleStyle: SubtitleStyle;
   adjustments: VideoAdjustments;
@@ -52,6 +53,7 @@ interface VideoPreviewProps {
   removalPreviewUrl: string | null;
   onAddRemovalRegion: (points: NormPoint[]) => void;
   onClearRemovalPreview: () => void;
+  onClearTempSkipRange: () => void;
   onExitEraseDrawMode: () => void;
   onUploadFile: (file: File) => void;
   onRebuildPreview: () => void;
@@ -91,6 +93,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   skipCuts,
   showSafeZone,
   cutRanges,
+  tempSkipRange,
   subtitles,
   subtitleStyle,
   adjustments,
@@ -103,6 +106,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   removalPreviewUrl,
   onAddRemovalRegion,
   onClearRemovalPreview,
+  onClearTempSkipRange,
   onExitEraseDrawMode,
   onUploadFile,
   onRebuildPreview,
@@ -189,6 +193,26 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       blurVideoRef.current.currentTime = t;
     }
 
+    // Handle temporary "Test Cut" preview jump before deleting a selected range
+    if (tempSkipRange && !vid.paused) {
+      if (t >= tempSkipRange.start && t < tempSkipRange.end - 0.03) {
+        if (project && tempSkipRange.end >= project.duration - 0.05) {
+          vid.pause();
+          blurVideoRef.current?.pause();
+          onPlayStateChange(false);
+          onClearTempSkipRange();
+          return;
+        }
+        vid.currentTime = tempSkipRange.end + 0.01;
+        if (blurVideoRef.current) blurVideoRef.current.currentTime = tempSkipRange.end + 0.01;
+        onTimeUpdate(tempSkipRange.end + 0.01);
+        return;
+      }
+      if (t > tempSkipRange.end + 2.2) {
+        onClearTempSkipRange();
+      }
+    }
+
     if (skipCuts && !vid.paused && cutRanges.length > 0) {
       const hit = cutRanges.find((r) => t >= r.start && t < r.end - 0.03);
       if (hit) {
@@ -241,6 +265,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       vid.pause();
       blurVideoRef.current?.pause();
       onPlayStateChange(false);
+      if (tempSkipRange) onClearTempSkipRange();
     }
   };
 
@@ -255,8 +280,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   const activeCue = useMemo(() => {
     if (!subtitleStyle.enabled) return null;
+    if (skipCuts && cutRanges.some((r) => currentTime >= r.start && currentTime <= r.end)) {
+      return null;
+    }
     return subtitles.find((c) => currentTime >= c.start && currentTime <= c.end) || null;
-  }, [subtitles, subtitleStyle.enabled, currentTime]);
+  }, [subtitles, subtitleStyle.enabled, currentTime, skipCuts, cutRanges]);
 
   const cssFilter = useMemo(() => {
     const b = 1 + adjustments.brightness;
@@ -465,6 +493,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         ref={stageRef}
         className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
       >
+        {tempSkipRange && isPlaying && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-cyan-500/90 text-zinc-950 text-[11px] font-semibold shadow-lg">
+            Testing cut transition ({formatTime(tempSkipRange.start, true)} → {formatTime(tempSkipRange.end, true)})
+          </div>
+        )}
+
         {eraseDrawMode && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-rose-500 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
             <Eraser className="w-3.5 h-3.5" />
@@ -518,6 +552,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             onEnded={() => {
               blurVideoRef.current?.pause();
               onPlayStateChange(false);
+              if (tempSkipRange) onClearTempSkipRange();
             }}
             onError={(e) => {
               if (!project.preview_transcoded && autoRebuiltForProjectRef.current !== project.project_id) {

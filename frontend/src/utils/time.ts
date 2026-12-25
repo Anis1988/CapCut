@@ -77,7 +77,6 @@ export function collectAllCutRanges(
     }
   }
 
-  // Merge adjacent cuts and absorb tiny micro-slivers shorter than minKeepDuration
   return mergeCutRanges(ranges, Math.max(0.04, minKeepDuration));
 }
 
@@ -88,6 +87,134 @@ export function computeEffectiveDuration(
 ): number {
   const cutTotal = cutRanges.reduce((acc, r) => acc + Math.max(0, r.end - r.start), 0);
   return Math.max(0, (totalDuration - cutTotal) / Math.max(0.25, speed));
+}
+
+/**
+ * Snaps a manual cut edge to the nearest natural word or silence boundary within `maxSnap`
+ * seconds so manual scene cuts never chop mid-syllable.
+ */
+export function snapEdgeToNaturalBoundary(
+  time: number,
+  edge: 'start' | 'end',
+  words: WordToken[],
+  silences: SilenceGap[],
+  duration: number,
+  maxSnap = 0.22,
+): number {
+  if (words.length === 0 && silences.length === 0) {
+    return Number(Math.max(0, Math.min(duration, time)).toFixed(3));
+  }
+
+  // If the edge lands right inside a spoken word, push it to the nearest safe word boundary
+  for (const w of words) {
+    if (w.deleted) continue;
+    if (time > w.start + 0.015 && time < w.end - 0.015) {
+      const distLeft = time - w.start;
+      const distRight = w.end - time;
+      const candidate =
+        distLeft <= distRight ? Math.max(0, w.start - 0.02) : Math.min(duration, w.end + 0.02);
+      if (Math.abs(candidate - time) <= Math.max(maxSnap, 0.35)) {
+        return Number(candidate.toFixed(3));
+      }
+    }
+  }
+
+  // Otherwise snap to the closest silence boundary or word gap if within maxSnap
+  const candidates: number[] = [];
+  for (const s of silences) {
+    candidates.push(edge === 'start' ? s.cut_start : s.cut_end);
+  }
+  for (const w of words) {
+    if (!w.deleted) {
+      candidates.push(edge === 'start' ? Math.min(duration, w.end + 0.02) : Math.max(0, w.start - 0.02));
+    }
+  }
+
+  let best = time;
+  let bestDist = maxSnap;
+  for (const c of candidates) {
+    const d = Math.abs(c - time);
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return Number(Math.max(0, Math.min(duration, best)).toFixed(3));
+}
+
+/**
+ * Applies a range cut (`delete` removes [cutStart, cutEnd], `keep-only` removes everything outside)
+ * onto manualSegments and merges adjacent segments with the same deleted state.
+ */
+export function applyRangeCutToSegments(
+  segments: ManualSegment[],
+  cutStart: number,
+  cutEnd: number,
+  mode: 'delete' | 'keep-only',
+  duration: number,
+): ManualSegment[] {
+  const s = Number(Math.max(0, Math.min(duration, Math.min(cutStart, cutEnd))).toFixed(3));
+  const e = Number(Math.max(0, Math.min(duration, Math.max(cutStart, cutEnd))).toFixed(3));
+  if (e - s < 0.05) return segments;
+
+  const baseSegments =
+    segments.length > 0
+      ? segments
+      : [{ id: 'seg_0', start: 0, end: duration, deleted: false }];
+
+  const next: ManualSegment[] = [];
+  const stamp = Date.now();
+  let counter = 0;
+  const makeId = () => `seg_${stamp}_${counter++}`;
+
+  for (const seg of baseSegments) {
+    if (mode === 'delete') {
+      if (seg.end <= s + 0.02 || seg.start >= e - 0.02) {
+        next.push(seg);
+        continue;
+      }
+      if (s - seg.start > 0.04) {
+        next.push({ id: makeId(), start: seg.start, end: s, deleted: seg.deleted });
+      }
+      const midStart = Math.max(seg.start, s);
+      const midEnd = Math.min(seg.end, e);
+      if (midEnd - midStart > 0.02) {
+        next.push({ id: makeId(), start: midStart, end: midEnd, deleted: true });
+      }
+      if (seg.end - e > 0.04) {
+        next.push({ id: makeId(), start: e, end: seg.end, deleted: seg.deleted });
+      }
+    } else {
+      // keep-only: mark everything outside [s, e] as deleted, keep inside as not deleted
+      if (seg.end <= s + 0.02 || seg.start >= e - 0.02) {
+        next.push({ ...seg, deleted: true });
+        continue;
+      }
+      if (s - seg.start > 0.04) {
+        next.push({ id: makeId(), start: seg.start, end: s, deleted: true });
+      }
+      const midStart = Math.max(seg.start, s);
+      const midEnd = Math.min(seg.end, e);
+      if (midEnd - midStart > 0.02) {
+        next.push({ id: makeId(), start: midStart, end: midEnd, deleted: false });
+      }
+      if (seg.end - e > 0.04) {
+        next.push({ id: makeId(), start: e, end: seg.end, deleted: true });
+      }
+    }
+  }
+
+  // Merge adjacent segments that are both deleted to keep the timeline crisp and easy to restore
+  const merged: ManualSegment[] = [];
+  for (const seg of next) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.deleted && seg.deleted && Math.abs(prev.end - seg.start) < 0.05) {
+      prev.end = seg.end;
+    } else {
+      merged.push(seg);
+    }
+  }
+  return merged;
 }
 
 export function rebuildSubtitleCuesFromWords(
