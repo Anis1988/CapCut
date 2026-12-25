@@ -7,12 +7,14 @@ import os
 import re
 import shutil
 import signal
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator, Optional
 
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
@@ -22,6 +24,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from models import (
     DetectCutsRequest,
@@ -72,10 +75,12 @@ BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
+MOVIES_EXPORT_DIR = Path.home() / "Movies" / "CapCut Studio"
+STYLE_PRESETS_FILE = STORAGE_DIR / "style_presets.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.2.0")
+app = FastAPI(title="CapCut Studio API", version="4.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -88,8 +93,56 @@ app.add_middleware(
 app.mount("/media", StaticFiles(directory=str(STORAGE_DIR)), name="media")
 
 
+class RevealInFinderRequest(BaseModel):
+    path: Optional[str] = None
+    project_id: Optional[str] = None
+    filename: Optional[str] = None
+
+
+class StylePresetPayload(BaseModel):
+    id: Optional[str] = None
+    name: str
+    description: str = ""
+    category: str = "custom"
+    adjustments: dict[str, Any] = {}
+    subtitleStyle: dict[str, Any] = {}
+    audio: dict[str, Any] = {}
+    videoFx: dict[str, Any] = {}
+    showSafeZone: bool = False
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_localhost(request: Request) -> bool:
+    client_host = request.client.host if request.client else ""
+    return client_host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+def _copy_to_movies_folder(src_path: Path, filename: str) -> Optional[Path]:
+    try:
+        MOVIES_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(filename).name
+        dest_path = MOVIES_EXPORT_DIR / safe_name
+        shutil.copy2(src_path, dest_path)
+        return dest_path
+    except OSError:
+        return None
+
+
+def _load_style_presets() -> list[dict[str, Any]]:
+    if not STYLE_PRESETS_FILE.exists():
+        return []
+    try:
+        data = json.loads(STYLE_PRESETS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_style_presets(items: list[dict[str, Any]]) -> None:
+    STYLE_PRESETS_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
 
 
 def _has_hf_token() -> bool:
@@ -181,8 +234,7 @@ def health() -> dict:
 
 @app.post("/api/system/shutdown")
 def shutdown_server(request: Request) -> dict:
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
+    if not _is_localhost(request):
         raise HTTPException(status_code=403, detail="Shutdown is only allowed from localhost.")
 
     def _terminate() -> None:
@@ -191,6 +243,102 @@ def shutdown_server(request: Request) -> dict:
 
     threading.Thread(target=_terminate, daemon=True).start()
     return {"shutting_down": True}
+
+
+@app.post("/api/system/reveal-in-finder")
+def reveal_in_finder(req: RevealInFinderRequest, request: Request) -> dict:
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Finder reveal is only allowed from localhost.")
+
+    target: Optional[Path] = None
+    if req.project_id and req.filename:
+        safe_name = Path(req.filename).name
+        movies_candidate = MOVIES_EXPORT_DIR / safe_name
+        export_candidate = _project_dir(req.project_id) / "exports" / safe_name
+        if movies_candidate.exists():
+            target = movies_candidate
+        elif export_candidate.exists():
+            copied = _copy_to_movies_folder(export_candidate, safe_name)
+            target = copied if copied and copied.exists() else export_candidate
+        else:
+            raise HTTPException(status_code=404, detail="Exported file not found.")
+    elif req.path:
+        candidate = Path(req.path).expanduser().resolve()
+        allowed_roots = (STORAGE_DIR.resolve(), MOVIES_EXPORT_DIR.resolve())
+        if not any(candidate == root or root in candidate.parents for root in allowed_roots):
+            raise HTTPException(status_code=403, detail="Path is outside allowed export folders.")
+        if not candidate.exists():
+            MOVIES_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            target = MOVIES_EXPORT_DIR
+        else:
+            target = candidate
+    else:
+        MOVIES_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        target = MOVIES_EXPORT_DIR
+
+    try:
+        if sys.platform == "darwin":
+            cmd = ["open", "-R", str(target)] if target.is_file() else ["open", str(target)]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform.startswith("linux"):
+            open_target = target.parent if target.is_file() else target
+            subprocess.Popen(["xdg-open", str(open_target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open Finder: {exc}") from exc
+
+    return {"revealed": True, "path": str(target), "folder": str(MOVIES_EXPORT_DIR)}
+
+
+@app.get("/api/style-presets")
+def list_style_presets() -> list[dict[str, Any]]:
+    return _load_style_presets()
+
+
+@app.post("/api/style-presets")
+def save_style_preset(payload: StylePresetPayload) -> dict[str, Any]:
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Preset name cannot be empty.")
+
+    presets = _load_style_presets()
+    preset_id = payload.id or f"custom_{uuid.uuid4().hex[:8]}"
+    record = {
+        "id": preset_id,
+        "name": clean_name,
+        "description": payload.description.strip(),
+        "category": payload.category if payload.category in ("makeup", "nursing", "custom") else "custom",
+        "builtIn": False,
+        "adjustments": payload.adjustments,
+        "subtitleStyle": payload.subtitleStyle,
+        "audio": payload.audio,
+        "videoFx": payload.videoFx,
+        "showSafeZone": bool(payload.showSafeZone),
+        "updated_at": _utc_now(),
+    }
+    presets = [p for p in presets if p.get("id") != preset_id]
+    presets.insert(0, record)
+    _save_style_presets(presets)
+    return record
+
+
+@app.delete("/api/style-presets/{preset_id}")
+def delete_style_preset(preset_id: str) -> dict[str, Any]:
+    presets = _load_style_presets()
+    next_presets = [p for p in presets if p.get("id") != preset_id]
+    _save_style_presets(next_presets)
+    return {"deleted": True, "id": preset_id}
+
+
+@app.post("/api/projects/{project_id}/save-to-movies/{filename}")
+def save_export_to_movies(project_id: str, filename: str) -> dict[str, str]:
+    safe_name = Path(filename).name
+    src_path = _project_dir(project_id) / "exports" / safe_name
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="Export file not found.")
+    dest = _copy_to_movies_folder(src_path, safe_name)
+    if dest is None:
+        raise HTTPException(status_code=500, detail="Could not write to ~/Movies/CapCut Studio.")
+    return {"saved_path": str(dest), "folder": str(MOVIES_EXPORT_DIR)}
 
 
 @app.get("/api/projects", response_model=list[ProjectSummary])
@@ -541,11 +689,13 @@ def start_export_job(project_id: str, req: ExportRequest) -> dict:
             video_fx=req.video_fx,
             job_id=job_id,
         )
+        saved_movies_path = _copy_to_movies_folder(out_path, filename)
         return {
             "filename": filename,
             "download_url": f"/api/projects/{project_id}/download/{filename}",
             "preview_url": f"/media/{project_id}/exports/{filename}",
             "size_bytes": out_path.stat().st_size,
+            "saved_path": str(saved_movies_path) if saved_movies_path else None,
         }
 
     rec = job_manager.launch("export", "Preparing FFmpeg render", _run)
@@ -797,11 +947,13 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    saved_movies_path = _copy_to_movies_folder(out_path, filename)
     return {
         "filename": filename,
         "download_url": f"/api/projects/{project_id}/download/{filename}",
         "preview_url": f"/media/{project_id}/exports/{filename}",
         "size_bytes": out_path.stat().st_size,
+        "saved_path": str(saved_movies_path) if saved_movies_path else None,
     }
 
 

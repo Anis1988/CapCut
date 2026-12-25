@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand';
 import {
   AlertCircle,
+  Check,
   Eraser,
   Music,
   Scissors,
@@ -34,14 +35,23 @@ import {
   uploadMusic,
   uploadVideo,
 } from './api/client';
+import {
+  deleteStylePreset,
+  listStylePresets,
+  saveStylePreset,
+  StylePreset,
+  StylePresetCategory,
+} from './api/studioExtras';
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { ExportModal } from './components/ExportModal';
 import { FxTab } from './components/FxTab';
+import { GuideModal } from './components/GuideModal';
 import { ObjectEraseTab } from './components/ObjectEraseTab';
 import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
 import { SplitTab } from './components/SplitTab';
+import { StylePresetsModal } from './components/StylePresetsModal';
 import { SubtitlesTab } from './components/SubtitlesTab';
 import { Timeline } from './components/Timeline';
 import { TopBar } from './components/TopBar';
@@ -155,8 +165,13 @@ export default function App() {
   const [uploadingMusic, setUploadingMusic] = useState(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [infoToast, setInfoToast] = useState<string | null>(null);
 
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const [showStylesModal, setShowStylesModal] = useState(false);
+  const [showGuideModal, setShowGuideModal] = useState(false);
+  const [customStylePresets, setCustomStylePresets] = useState<StylePreset[]>([]);
+  const [savingStylePreset, setSavingStylePreset] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
@@ -219,6 +234,13 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState<JobProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportVideoResult | null>(null);
 
+  const flashToast = useCallback((msg: string) => {
+    setInfoToast(msg);
+    window.setTimeout(() => {
+      setInfoToast((curr) => (curr === msg ? null : curr));
+    }, 3200);
+  }, []);
+
   const refreshProjects = useCallback(async () => {
     setLoadingProjects(true);
     try {
@@ -228,6 +250,15 @@ export default function App() {
       // Ignore transient error
     } finally {
       setLoadingProjects(false);
+    }
+  }, []);
+
+  const refreshStylePresets = useCallback(async () => {
+    try {
+      const items = await listStylePresets();
+      setCustomStylePresets(items);
+    } catch {
+      // Ignore transient error
     }
   }, []);
 
@@ -248,7 +279,8 @@ export default function App() {
         );
       });
     refreshProjects();
-  }, [refreshProjects]);
+    refreshStylePresets();
+  }, [refreshProjects, refreshStylePresets]);
 
   useEffect(() => {
     if (!project) return;
@@ -472,6 +504,105 @@ export default function App() {
     subtitleStyle.animate_pop,
   ]);
 
+  const handleApplyStylePreset = useCallback(
+    (preset: StylePreset) => {
+      const nextCodec =
+        preset.adjustments.video_codec === 'hevc_10bit' && !health?.hevc_encoder
+          ? 'h264'
+          : preset.adjustments.video_codec;
+
+      setAdjustments((prev) => ({
+        ...prev,
+        ...preset.adjustments,
+        ...(nextCodec ? { video_codec: nextCodec } : {}),
+        use_hardware_encoding: Boolean(health?.hardware_encoder || health?.hevc_encoder),
+      }));
+
+      setSubtitleStyle((prev) => {
+        const merged = { ...prev, ...preset.subtitleStyle };
+        if (
+          words.length > 0 &&
+          preset.subtitleStyle.max_words_per_line &&
+          preset.subtitleStyle.max_words_per_line !== prev.max_words_per_line
+        ) {
+          setSubtitles(rebuildSubtitleCuesFromWords(words, merged.max_words_per_line));
+        }
+        return merged;
+      });
+
+      setAudio((prev) => {
+        const {
+          music_filename: _ignoreFile,
+          music_original_name: _ignoreOrig,
+          ...safeAudioPatch
+        } = preset.audio;
+        return {
+          ...prev,
+          ...safeAudioPatch,
+          denoise_mode:
+            safeAudioPatch.denoise_mode ||
+            (health?.deepfilternet ? 'neural' : health?.noisereduce ? 'studio' : 'ffmpeg'),
+        };
+      });
+
+      if (preset.videoFx) {
+        setVideoFx((prev) => ({
+          ...prev,
+          makeup: { ...prev.makeup, ...(preset.videoFx?.makeup || {}) },
+          background: { ...prev.background, ...(preset.videoFx?.background || {}) },
+          particles: { ...prev.particles, ...(preset.videoFx?.particles || {}) },
+        }));
+        setFxPreviewUrl(null);
+      }
+
+      setShowSafeZone(Boolean(preset.showSafeZone));
+      flashToast(`Applied style: ${preset.name}`);
+    },
+    [health, words, setSubtitles, flashToast],
+  );
+
+  const handleSaveCurrentStylePreset = useCallback(
+    async (meta: { name: string; description: string; category: StylePresetCategory }) => {
+      setSavingStylePreset(true);
+      try {
+        const { music_filename: _mf, music_original_name: _mo, ...audioToSave } = audio;
+        await saveStylePreset({
+          name: meta.name,
+          description: meta.description,
+          category: meta.category,
+          adjustments,
+          subtitleStyle,
+          audio: audioToSave,
+          videoFx: {
+            makeup: videoFx.makeup,
+            background: videoFx.background,
+            particles: videoFx.particles,
+          },
+          showSafeZone,
+        });
+        await refreshStylePresets();
+        flashToast(`Saved style: ${meta.name}`);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Could not save style preset.');
+      } finally {
+        setSavingStylePreset(false);
+      }
+    },
+    [adjustments, subtitleStyle, audio, videoFx, showSafeZone, refreshStylePresets, flashToast],
+  );
+
+  const handleDeleteStylePreset = useCallback(
+    async (presetId: string) => {
+      try {
+        await deleteStylePreset(presetId);
+        await refreshStylePresets();
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Could not delete style preset.');
+      }
+    },
+    [refreshStylePresets],
+  );
+
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
     if (vid) vid.currentTime = time;
@@ -656,6 +787,17 @@ export default function App() {
         return;
       }
 
+      if (e.key === 'Escape') {
+        if (showGuideModal) {
+          setShowGuideModal(false);
+          return;
+        }
+        if (showStylesModal) {
+          setShowStylesModal(false);
+          return;
+        }
+      }
+
       if (!project) return;
       const frameStep = 1 / Math.max(24, Math.min(60, project.fps || 30));
       if (e.code === 'Space') {
@@ -718,6 +860,8 @@ export default function App() {
     currentTime,
     selectedRange,
     selectedSegmentId,
+    showGuideModal,
+    showStylesModal,
     handleSeek,
     handleSplitAtPlayhead,
     handleDeleteRange,
@@ -1265,6 +1409,11 @@ export default function App() {
           refreshProjects();
           setShowProjectsDrawer(true);
         }}
+        onOpenStyles={() => {
+          refreshStylePresets();
+          setShowStylesModal(true);
+        }}
+        onOpenGuide={() => setShowGuideModal(true)}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onNewUpload={() => {
@@ -1287,6 +1436,18 @@ export default function App() {
           </div>
           <button onClick={() => setErrorBanner(null)} className="text-rose-300 hover:text-white">
             <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {infoToast && (
+        <div className="bg-emerald-500/15 border-b border-emerald-500/35 px-4 py-1.5 flex items-center justify-between text-xs text-emerald-200 shrink-0">
+          <div className="flex items-center gap-2">
+            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>{infoToast}</span>
+          </div>
+          <button onClick={() => setInfoToast(null)} className="text-emerald-300 hover:text-white">
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
@@ -1602,6 +1763,19 @@ export default function App() {
         onDeleteProject={handleDeleteSavedProject}
         onCleanupExports={handleCleanupProjectExports}
       />
+
+      <StylePresetsModal
+        open={showStylesModal}
+        hasProject={Boolean(project)}
+        customPresets={customStylePresets}
+        savingPreset={savingStylePreset}
+        onClose={() => setShowStylesModal(false)}
+        onApplyPreset={handleApplyStylePreset}
+        onSaveCurrentStyle={handleSaveCurrentStylePreset}
+        onDeletePreset={handleDeleteStylePreset}
+      />
+
+      <GuideModal open={showGuideModal} onClose={() => setShowGuideModal(false)} />
 
       {showExportModal && project && (
         <ExportModal

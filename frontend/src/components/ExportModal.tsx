@@ -4,11 +4,13 @@ import {
   Crown,
   Download,
   Film,
+  FolderOpen,
   Loader2,
   Square,
   X,
   Zap,
 } from 'lucide-react';
+import { revealInFinder } from '../api/studioExtras';
 import {
   AudioBitrateOption,
   EXPORT_PRESETS,
@@ -90,9 +92,32 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       : '1080p',
   );
   const [burnSubtitles, setBurnSubtitles] = useState(subtitleStyle.enabled && subtitleCount > 0);
+  const [revealingFinder, setRevealingFinder] = useState(false);
+  const [finderNote, setFinderNote] = useState<string | null>(null);
 
   const hardwareEncoder = health?.hardware_encoder || null;
   const fileExtLabel = adjustments.video_codec === 'prores' ? 'MOV' : 'MP4';
+  const savedPath = result
+    ? (result as ExportVideoResult & { saved_path?: string | null }).saved_path || null
+    : null;
+
+  const handleRevealInFinder = async () => {
+    if (!result || revealingFinder) return;
+    setRevealingFinder(true);
+    setFinderNote(null);
+    try {
+      const res = await revealInFinder({
+        path: savedPath || undefined,
+        project_id: project.project_id,
+        filename: result.filename,
+      });
+      setFinderNote(`Opened in Finder: ${res.path}`);
+    } catch (err) {
+      setFinderNote(err instanceof Error ? err.message : 'Could not open Finder.');
+    } finally {
+      setRevealingFinder(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -302,6 +327,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 className="accent-cyan-400 w-4 h-4"
               />
             </label>
+
+            <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-studio-bg/80 border border-studio-border text-[11px] text-zinc-400">
+              <FolderOpen className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span>
+                Finished videos automatically save to <strong className="text-zinc-200">Movies → CapCut Studio</strong>
+              </span>
+            </div>
           </div>
 
           {/* Live SSE Progress Bar + Cancel */}
@@ -336,19 +368,43 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
           {result && !isExporting && (
             <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-                  <CheckCircle2 className="w-4 h-4" />
-                  Export Complete ({formatBytes(result.size_bytes)})
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    Export Complete ({formatBytes(result.size_bytes)})
+                  </div>
+                  <div className="text-[10px] text-emerald-200/80 pl-6">
+                    {savedPath
+                      ? `Saved to Movies / CapCut Studio / ${result.filename}`
+                      : `Ready: ${result.filename}`}
+                  </div>
                 </div>
-                <a
-                  href={result.download_url}
-                  download={result.filename}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" /> Download {fileExtLabel}
-                </a>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={handleRevealInFinder}
+                    disabled={revealingFinder}
+                    className="px-3 py-1.5 rounded-lg bg-studio-panel hover:bg-studio-elevated text-emerald-200 border border-emerald-400/50 text-xs font-semibold flex items-center gap-1.5 transition"
+                  >
+                    {revealingFinder ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5 text-emerald-300" />
+                    )}
+                    Show in Finder
+                  </button>
+                  <a
+                    href={result.download_url}
+                    download={result.filename}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-zinc-950 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download {fileExtLabel}
+                  </a>
+                </div>
               </div>
+              {finderNote && (
+                <div className="text-[10px] text-zinc-300 pl-6 truncate">{finderNote}</div>
+              )}
             </div>
           )}
 

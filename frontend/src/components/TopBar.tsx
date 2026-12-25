@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  BookOpen,
   Check,
   Cpu,
   Crown,
   Download,
   Film,
   FolderOpen,
+  Palette,
   Redo2,
   Scissors,
   Shield,
@@ -30,6 +32,8 @@ interface TopBarProps {
   onToggleSafeZone: () => void;
   onApplyMaxQuality: () => void;
   onOpenProjects: () => void;
+  onOpenStyles: () => void;
+  onOpenGuide: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onNewUpload: () => void;
@@ -58,6 +62,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleSafeZone,
   onApplyMaxQuality,
   onOpenProjects,
+  onOpenStyles,
+  onOpenGuide,
   onUndo,
   onRedo,
   onNewUpload,
@@ -67,8 +73,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3.5 flex items-center justify-between gap-3 select-none">
-      {/* Left: Brand, Recent Projects & Project Info */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      {/* Left: Brand, Projects, My Styles & Project Info */}
+      <div className="flex items-center gap-2 min-w-0">
         <div className="flex items-center gap-2 shrink-0">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
             <Scissors className="w-4 h-4 stroke-[2.5]" />
@@ -102,15 +108,33 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className="hidden md:inline">Projects</span>
         </button>
 
+        <button
+          onClick={onOpenStyles}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-fuchsia-200 border border-fuchsia-500/35 transition shrink-0"
+          title="One-click Makeup & Nursing styles or save your own preset"
+        >
+          <Palette className="w-3.5 h-3.5 text-fuchsia-400" />
+          <span className="hidden md:inline">Styles</span>
+        </button>
+
+        <button
+          onClick={onOpenGuide}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
+          title="Open the simple plain-English feature guide"
+        >
+          <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+          <span className="hidden md:inline">Guide</span>
+        </button>
+
         {project && (
           <>
-            <div className="h-6 w-px bg-studio-border" />
-            <div className="flex items-center gap-2 min-w-0">
-              <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0 hidden md:block" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[140px]">
+            <div className="h-6 w-px bg-studio-border hidden xl:block" />
+            <div className="hidden xl:flex items-center gap-2 min-w-0">
+              <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[125px]">
                 {project.filename}
               </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0 hidden xl:inline">
+              <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0 hidden 2xl:inline">
                 {formatTime(project.duration)} → <strong className="text-cyan-400">{formatTime(effectiveDuration)}</strong>
               </span>
               {savedSeconds >= 0.5 && (
@@ -162,7 +186,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <button
             onClick={onApplyMaxQuality}
-            title="One-click Max Quality for Apple Silicon (Large-v3-Turbo, Silero VAD, Master VideoToolbox HEVC 10-bit, Lanczos, 320k Audio, Studio Voice Isolation, AI LaMa)"
+            title="Toggle Max Quality ON/OFF (Whisper Large-v3 Max, Silero VAD, Master VideoToolbox HEVC 10-bit Q88, 320k Audio, Broadcast Vocal Polish, AI LaMa)"
             className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1 transition ${
               isMaxQuality
                 ? 'bg-gradient-to-r from-amber-400/20 to-emerald-400/20 text-amber-200 border-amber-400/60 shadow-sm'
