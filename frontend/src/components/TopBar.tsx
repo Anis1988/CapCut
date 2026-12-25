@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  BookA,
   BookOpen,
   Check,
   Cpu,
@@ -37,6 +38,7 @@ interface TopBarProps {
   onOpenStitch: () => void;
   onOpenBeforeAfter: () => void;
   onOpenStyles: () => void;
+  onOpenDictionary: () => void;
   onOpenGuide: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -69,6 +71,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenStitch,
   onOpenBeforeAfter,
   onOpenStyles,
+  onOpenDictionary,
   onOpenGuide,
   onUndo,
   onRedo,
@@ -79,7 +82,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3 flex items-center justify-between gap-2 select-none">
-      {/* Left: Brand, Projects, Stitch, Before/After, Styles, Guide */}
+      {/* Left: Brand, Projects, Stitch, Before/After, Styles, Vocab, Guide */}
       <div className="flex items-center gap-1.5 min-w-0">
         <div className="flex items-center gap-2 shrink-0 mr-0.5">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
@@ -142,6 +145,15 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         <button
+          onClick={onOpenDictionary}
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-emerald-200 border border-emerald-500/35 transition shrink-0"
+          title="Custom Makeup Brands & Nursing/NCLEX Spell-Boost Dictionary"
+        >
+          <BookA className="w-3.5 h-3.5 text-emerald-400" />
+          <span className="hidden xl:inline">Vocab</span>
+        </button>
+
+        <button
           onClick={onOpenGuide}
           className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition shrink-0"
           title="Open the simple plain-English feature guide"
@@ -155,7 +167,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <div className="h-6 w-px bg-studio-border hidden 2xl:block" />
             <div className="hidden 2xl:flex items-center gap-2 min-w-0">
               <Film className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-200 truncate max-w-[100px]">
+              <span className="text-xs font-medium text-zinc-200 truncate max-w-[90px]">
                 {project.filename}
               </span>
               <span className="text-[11px] px-2 py-0.5 rounded bg-studio-elevated text-zinc-300 border border-studio-border shrink-0">

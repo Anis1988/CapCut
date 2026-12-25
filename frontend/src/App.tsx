@@ -56,9 +56,12 @@ import {
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { BeforeAfterModal } from './components/BeforeAfterModal';
+import { DictionaryModal } from './components/DictionaryModal';
 import { ExportModal } from './components/ExportModal';
 import { FxTab } from './components/FxTab';
 import { GuideModal } from './components/GuideModal';
+import { LiveAudioMixer } from './components/LiveAudioMixer';
+import { MotionTimelineStrip } from './components/MotionTimelineStrip';
 import { ObjectEraseTab } from './components/ObjectEraseTab';
 import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
@@ -186,6 +189,7 @@ export default function App() {
   const [pendingStitchFiles, setPendingStitchFiles] = useState<File[]>([]);
   const [showBeforeAfterModal, setShowBeforeAfterModal] = useState(false);
   const [showStylesModal, setShowStylesModal] = useState(false);
+  const [showDictionaryModal, setShowDictionaryModal] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [customStylePresets, setCustomStylePresets] = useState<StylePreset[]>([]);
   const [savingStylePreset, setSavingStylePreset] = useState(false);
@@ -1033,6 +1037,10 @@ export default function App() {
           setShowStylesModal(false);
           return;
         }
+        if (showDictionaryModal) {
+          setShowDictionaryModal(false);
+          return;
+        }
         if (showBeforeAfterModal) {
           setShowBeforeAfterModal(false);
           return;
@@ -1105,6 +1113,7 @@ export default function App() {
     zoomPickMode,
     showGuideModal,
     showStylesModal,
+    showDictionaryModal,
     showBeforeAfterModal,
     handleSeek,
     handleSplitAtPlayhead,
@@ -1657,6 +1666,15 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-studio-bg text-zinc-100 overflow-hidden">
+      <LiveAudioMixer
+        projectId={project?.project_id || null}
+        videoRef={videoRef}
+        isPlaying={isPlaying}
+        audio={audio}
+        voiceoverTracks={voiceoverTracks}
+        speedRamps={speedRamps}
+      />
+
       <TopBar
         project={project}
         health={health}
@@ -1685,6 +1703,7 @@ export default function App() {
           refreshStylePresets();
           setShowStylesModal(true);
         }}
+        onOpenDictionary={() => setShowDictionaryModal(true)}
         onOpenGuide={() => setShowGuideModal(true)}
         onUndo={handleUndo}
         onRedo={handleRedo}
@@ -2077,39 +2096,66 @@ export default function App() {
       </div>
 
       {project && (
-        <Timeline
-          project={project}
-          currentTime={currentTime}
-          manualSegments={manualSegments}
-          selectedSegmentId={selectedSegmentId}
-          selectedRange={selectedRange}
-          naturalSnap={naturalSnap}
-          rippleView={rippleView}
-          cutRanges={cutRanges}
-          silences={silences}
-          subtitles={subtitles}
-          studioEffects={videoFx.studio_effects || []}
-          removalRegions={removalRegions}
-          splitParts={splitParts}
-          onSeek={handleSeek}
-          onSelectSegment={setSelectedSegmentId}
-          onChangeSelectedRange={setSelectedRange}
-          onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
-          onToggleRippleView={() => setRippleView((v) => !v)}
-          onSplitAtPlayhead={handleSplitAtPlayhead}
-          onSplitAtTime={handleSplitAtTime}
-          onDeleteRange={handleDeleteRange}
-          onKeepOnlyRange={handleKeepOnlyRange}
-          onTestCutRange={handleTestCutRange}
-          onToggleDeleteSegment={handleToggleDeleteSegment}
-          onUpdateSilenceRange={handleUpdateSilenceRange}
-          onToggleSilenceDelete={handleToggleSilenceDelete}
-          onUpdateStudioEffect={handleUpdateStudioEffect}
-          onUpdateRemovalRegion={(id, patch) =>
-            setRemovalRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
-          }
-          onRestoreAllCuts={handleRestoreAllCuts}
-        />
+        <>
+          <Timeline
+            project={project}
+            currentTime={currentTime}
+            manualSegments={manualSegments}
+            selectedSegmentId={selectedSegmentId}
+            selectedRange={selectedRange}
+            naturalSnap={naturalSnap}
+            rippleView={rippleView}
+            cutRanges={cutRanges}
+            silences={silences}
+            subtitles={subtitles}
+            studioEffects={videoFx.studio_effects || []}
+            removalRegions={removalRegions}
+            splitParts={splitParts}
+            onSeek={handleSeek}
+            onSelectSegment={setSelectedSegmentId}
+            onChangeSelectedRange={setSelectedRange}
+            onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
+            onToggleRippleView={() => setRippleView((v) => !v)}
+            onSplitAtPlayhead={handleSplitAtPlayhead}
+            onSplitAtTime={handleSplitAtTime}
+            onDeleteRange={handleDeleteRange}
+            onKeepOnlyRange={handleKeepOnlyRange}
+            onTestCutRange={handleTestCutRange}
+            onToggleDeleteSegment={handleToggleDeleteSegment}
+            onUpdateSilenceRange={handleUpdateSilenceRange}
+            onToggleSilenceDelete={handleToggleSilenceDelete}
+            onUpdateStudioEffect={handleUpdateStudioEffect}
+            onUpdateRemovalRegion={(id, patch) =>
+              setRemovalRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+            }
+            onRestoreAllCuts={handleRestoreAllCuts}
+          />
+          <MotionTimelineStrip
+            duration={project.duration}
+            currentTime={currentTime}
+            speedRamps={speedRamps}
+            zoomCues={zoomCues}
+            voiceoverTracks={voiceoverTracks}
+            productTags={productTags}
+            pipOverlays={pipOverlays}
+            onSeek={handleSeek}
+            onUpdateSpeedRamp={(id, patch) =>
+              setSpeedRamps((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+            }
+            onUpdateZoomCue={(id, patch) =>
+              setZoomCues((prev) => prev.map((z) => (z.id === id ? { ...z, ...patch } : z)))
+            }
+            onUpdateVoiceover={(id, patch) =>
+              setVoiceoverTracks((prev) => prev.map((v) => (v.id === id ? { ...v, ...patch } : v)))
+            }
+            onUpdateProductTag={(id, patch) =>
+              setProductTags((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+            }
+            onUpdatePipOverlay={(id, patch) =>
+              setPipOverlays((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)))
+            }
+          />
+        </>
       )}
 
       <RecentProjectsDrawer
@@ -2156,6 +2202,18 @@ export default function App() {
         onApplyPreset={handleApplyStylePreset}
         onSaveCurrentStyle={handleSaveCurrentStylePreset}
         onDeletePreset={handleDeleteStylePreset}
+      />
+
+      <DictionaryModal
+        open={showDictionaryModal}
+        hasCaptions={words.length > 0 || subtitles.length > 0}
+        words={words}
+        subtitles={subtitles}
+        onClose={() => setShowDictionaryModal(false)}
+        onApplyCorrected={(nextWords, nextSubs, count) => {
+          applyBatch({ words: nextWords, subtitles: nextSubs });
+          if (count > 0) flashToast(`Spell-boosted ${count} term(s) in captions`);
+        }}
       />
 
       <GuideModal open={showGuideModal} onClose={() => setShowGuideModal(false)} />
