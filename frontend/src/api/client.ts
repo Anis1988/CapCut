@@ -19,6 +19,7 @@ import {
   TimeRange,
   VadMode,
   VideoAdjustments,
+  VideoFxSettings,
   WhisperModelSize,
   WordToken,
 } from '../types/editor';
@@ -246,6 +247,7 @@ export async function startExportJob(
     audio: AudioSettings;
     removal_regions: RemovalRegion[];
     reframe_keyframes: ReframeKeyframe[];
+    video_fx: VideoFxSettings;
     resolution: ResolutionOption;
     burn_subtitles: boolean;
     output_name: string;
@@ -271,6 +273,7 @@ export async function startExportSplitsJob(
     audio: AudioSettings;
     removal_regions: RemovalRegion[];
     reframe_keyframes: ReframeKeyframe[];
+    video_fx: VideoFxSettings;
     resolution: ResolutionOption;
     burn_subtitles: boolean;
     parallel_workers: number;
@@ -352,6 +355,18 @@ export async function previewObjectRemoval(
   payload: { timestamp: number; regions: RemovalRegion[] },
 ): Promise<{ preview_url: string }> {
   const res = await fetch(`/api/projects/${projectId}/preview-removal`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function previewVideoFx(
+  projectId: string,
+  payload: { timestamp: number; video_fx: VideoFxSettings },
+): Promise<{ preview_url: string }> {
+  const res = await fetch(`/api/projects/${projectId}/preview-fx`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

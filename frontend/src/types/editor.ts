@@ -18,6 +18,41 @@ export type VideoCodecOption = 'h264' | 'hevc_10bit' | 'prores';
 export type AudioBitrateOption = '192k' | '256k' | '320k';
 export type HdrMode = 'auto_tonemap' | 'preserve_hdr' | 'off';
 
+export type MakeupPreset = 'custom' | 'natural' | 'soft_glam' | 'studio' | 'bold_lip';
+export type BackgroundEffectMode = 'none' | 'bokeh' | 'bw_bg' | 'studio_dim' | 'neon_aura' | 'color_bg';
+export type ParticleEffectType = 'none' | 'sparkles' | 'bokeh_orbs' | 'hearts' | 'confetti' | 'snow';
+
+export interface MakeupSettings {
+  enabled: boolean;
+  preset: MakeupPreset;
+  skin_smooth: number;
+  lip_intensity: number;
+  lip_color: string;
+  blush_intensity: number;
+  blush_color: string;
+  eye_brighten: number;
+}
+
+export interface BackgroundEffectSettings {
+  mode: BackgroundEffectMode;
+  blur_strength: number;
+  bg_color: string;
+  aura_color: string;
+}
+
+export interface ParticleEffectSettings {
+  effect: ParticleEffectType;
+  density: number;
+  behind_person: boolean;
+  seed: number;
+}
+
+export interface VideoFxSettings {
+  makeup: MakeupSettings;
+  background: BackgroundEffectSettings;
+  particles: ParticleEffectSettings;
+}
+
 export interface RemovalRegion {
   id: string;
   label: string;
@@ -352,7 +387,7 @@ export interface ExportVideoResult {
   size_bytes: number;
 }
 
-export type InspectorTab = 'smart-cut' | 'subtitles' | 'split' | 'erase' | 'adjust' | 'audio';
+export type InspectorTab = 'smart-cut' | 'subtitles' | 'split' | 'fx' | 'erase' | 'adjust' | 'audio';
 
 export const DEFAULT_FILLER_WORDS = [
   'hmm',
@@ -426,4 +461,29 @@ export const DEFAULT_AUDIO: AudioSettings = {
   music_original_name: null,
   music_volume: 0.2,
   music_ducking: true,
+};
+
+export const DEFAULT_VIDEO_FX: VideoFxSettings = {
+  makeup: {
+    enabled: false,
+    preset: 'natural',
+    skin_smooth: 0.45,
+    lip_intensity: 0.35,
+    lip_color: '#C94A5A',
+    blush_intensity: 0.25,
+    blush_color: '#E87A86',
+    eye_brighten: 0.25,
+  },
+  background: {
+    mode: 'none',
+    blur_strength: 0.6,
+    bg_color: '#111827',
+    aura_color: '#22D3EE',
+  },
+  particles: {
+    effect: 'none',
+    density: 0.5,
+    behind_person: false,
+    seed: 42,
+  },
 };

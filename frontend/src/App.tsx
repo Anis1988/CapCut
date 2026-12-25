@@ -8,6 +8,7 @@ import {
   Sliders,
   Sparkles,
   Subtitles,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -21,6 +22,7 @@ import {
   listProjects,
   loadProject,
   previewObjectRemoval,
+  previewVideoFx,
   rebuildPreview,
   runSmartReframe,
   saveProjectState,
@@ -35,6 +37,7 @@ import {
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { ExportModal } from './components/ExportModal';
+import { FxTab } from './components/FxTab';
 import { ObjectEraseTab } from './components/ObjectEraseTab';
 import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
@@ -51,6 +54,7 @@ import {
   DEFAULT_AUDIO,
   DEFAULT_FILLER_WORDS,
   DEFAULT_SUBTITLE_STYLE,
+  DEFAULT_VIDEO_FX,
   ExportedSplitResult,
   ExportPresetConfig,
   ExportVideoResult,
@@ -75,6 +79,7 @@ import {
   TimeRange,
   VadMode,
   VideoAdjustments,
+  VideoFxSettings,
   WhisperModelSize,
   WordToken,
 } from './types/editor';
@@ -87,9 +92,10 @@ import {
 } from './utils/time';
 
 const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
-  { id: 'smart-cut', label: 'Smart Cut', icon: <Sparkles className="w-3.5 h-3.5" /> },
-  { id: 'subtitles', label: 'Subtitles', icon: <Subtitles className="w-3.5 h-3.5" /> },
-  { id: 'split', label: 'Split/AI', icon: <Scissors className="w-3.5 h-3.5" /> },
+  { id: 'smart-cut', label: 'Cut', icon: <Sparkles className="w-3.5 h-3.5" /> },
+  { id: 'subtitles', label: 'Subs', icon: <Subtitles className="w-3.5 h-3.5" /> },
+  { id: 'split', label: 'Split', icon: <Scissors className="w-3.5 h-3.5" /> },
+  { id: 'fx', label: 'AI FX', icon: <Wand2 className="w-3.5 h-3.5" /> },
   { id: 'erase', label: 'Erase', icon: <Eraser className="w-3.5 h-3.5" /> },
   { id: 'adjust', label: 'Adjust', icon: <Sliders className="w-3.5 h-3.5" /> },
   { id: 'audio', label: 'Audio', icon: <Music className="w-3.5 h-3.5" /> },
@@ -153,8 +159,8 @@ export default function App() {
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(DEFAULT_SUBTITLE_STYLE);
   const [adjustments, setAdjustments] = useState<VideoAdjustments>(DEFAULT_ADJUSTMENTS);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO);
+  const [videoFx, setVideoFx] = useState<VideoFxSettings>(DEFAULT_VIDEO_FX);
 
-  // Smart Cut & ASR state
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
   const [vadUsed, setVadUsed] = useState<string | null>(null);
@@ -188,6 +194,8 @@ export default function App() {
   const [eraseDefaultMethod, setEraseDefaultMethod] = useState<RemovalMethod>('lama');
   const [isPreviewingRemoval, setIsPreviewingRemoval] = useState(false);
   const [removalPreviewUrl, setRemovalPreviewUrl] = useState<string | null>(null);
+  const [isPreviewingFx, setIsPreviewingFx] = useState(false);
+  const [fxPreviewUrl, setFxPreviewUrl] = useState<string | null>(null);
 
   const [showExportModal, setShowExportModal] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -243,6 +251,7 @@ export default function App() {
         subtitleStyle,
         adjustments,
         audio,
+        videoFx,
         detectedLanguage,
         engineUsed,
         vadUsed,
@@ -277,6 +286,7 @@ export default function App() {
     subtitleStyle,
     adjustments,
     audio,
+    videoFx,
     detectedLanguage,
     engineUsed,
     vadUsed,
@@ -317,7 +327,6 @@ export default function App() {
     );
   }, [adjustments, audio, modelSize]);
 
-  // 1-Click Max Quality Mastering Preset tuned for Apple M5 Pro (24GB RAM, 1TB SSD)
   const handleApplyMaxQuality = useCallback(() => {
     setModelSize('large-v3-turbo');
     setAsrEngine('auto');
@@ -366,6 +375,7 @@ export default function App() {
     }
     setCurrentTime(time);
     setRemovalPreviewUrl(null);
+    setFxPreviewUrl(null);
   }, []);
 
   const handleSplitAtTime = useCallback(
@@ -550,6 +560,7 @@ export default function App() {
     setReframeKeyframes([]);
     setReframeMeta(null);
     setRemovalPreviewUrl(null);
+    setFxPreviewUrl(null);
     setEraseDrawMode(false);
     setExportedSplitsResult(null);
     setExportResult(null);
@@ -558,6 +569,7 @@ export default function App() {
     setVadUsed(null);
     setAdjustments(DEFAULT_ADJUSTMENTS);
     setAudio(DEFAULT_AUDIO);
+    setVideoFx(DEFAULT_VIDEO_FX);
     setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
     setShowSafeZone(false);
     setSelectedSegmentId(null);
@@ -617,6 +629,14 @@ export default function App() {
         }
         if (s.audio && typeof s.audio === 'object') {
           setAudio({ ...DEFAULT_AUDIO, ...(s.audio as Partial<AudioSettings>) });
+        }
+        if (s.videoFx && typeof s.videoFx === 'object') {
+          const vfx = s.videoFx as Partial<VideoFxSettings>;
+          setVideoFx({
+            makeup: { ...DEFAULT_VIDEO_FX.makeup, ...(vfx.makeup || {}) },
+            background: { ...DEFAULT_VIDEO_FX.background, ...(vfx.background || {}) },
+            particles: { ...DEFAULT_VIDEO_FX.particles, ...(vfx.particles || {}) },
+          });
         }
         if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
@@ -903,6 +923,7 @@ export default function App() {
         audio,
         removal_regions: removalRegions,
         reframe_keyframes: reframeKeyframes,
+        video_fx: videoFx,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         parallel_workers: cfg.parallelWorkers,
@@ -941,6 +962,7 @@ export default function App() {
         audio,
         removal_regions: removalRegions,
         reframe_keyframes: reframeKeyframes,
+        video_fx: videoFx,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
@@ -1036,11 +1058,30 @@ export default function App() {
         timestamp: currentTime,
         regions: removalRegions,
       });
+      setFxPreviewUrl(null);
       setRemovalPreviewUrl(res.preview_url);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Could not preview object removal.');
     } finally {
       setIsPreviewingRemoval(false);
+    }
+  };
+
+  const handlePreviewFxFrame = async () => {
+    if (!project) return;
+    setErrorBanner(null);
+    setIsPreviewingFx(true);
+    try {
+      const res = await previewVideoFx(project.project_id, {
+        timestamp: currentTime,
+        video_fx: videoFx,
+      });
+      setRemovalPreviewUrl(null);
+      setFxPreviewUrl(res.preview_url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Could not preview AI FX.');
+    } finally {
+      setIsPreviewingFx(false);
     }
   };
 
@@ -1061,6 +1102,8 @@ export default function App() {
       setUploadingMusic(false);
     }
   };
+
+  const activeFramePreviewUrl = fxPreviewUrl || removalPreviewUrl;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-studio-bg text-zinc-100 overflow-hidden">
@@ -1131,9 +1174,12 @@ export default function App() {
           eraseTool={eraseTool}
           eraseBrushSize={eraseBrushSize}
           removalRegions={removalRegions}
-          removalPreviewUrl={removalPreviewUrl}
+          removalPreviewUrl={activeFramePreviewUrl}
           onAddRemovalRegion={handleAddRemovalRegion}
-          onClearRemovalPreview={() => setRemovalPreviewUrl(null)}
+          onClearRemovalPreview={() => {
+            setRemovalPreviewUrl(null);
+            setFxPreviewUrl(null);
+          }}
           onClearTempSkipRange={() => setTempSkipRange(null)}
           onExitEraseDrawMode={() => setEraseDrawMode(false)}
           onUploadFile={handleUploadFile}
@@ -1146,8 +1192,8 @@ export default function App() {
         />
 
         {/* Right Inspector Panel */}
-        <aside className="w-[375px] xl:w-[410px] shrink-0 border-l border-studio-border bg-studio-panel flex flex-col min-h-0">
-          <div className="grid grid-cols-6 border-b border-studio-border shrink-0">
+        <aside className="w-[385px] xl:w-[420px] shrink-0 border-l border-studio-border bg-studio-panel flex flex-col min-h-0">
+          <div className="grid grid-cols-7 border-b border-studio-border shrink-0">
             {TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -1292,6 +1338,22 @@ export default function App() {
                 onExportSplits={handleExportSplits}
                 onCancelExportSplits={() => cancelSplitsRef.current?.()}
                 onSeek={handleSeek}
+              />
+            )}
+
+            {activeTab === 'fx' && (
+              <FxTab
+                hasProject={Boolean(project)}
+                mediapipeAvailable={Boolean(health?.mediapipe)}
+                videoFx={videoFx}
+                isPreviewing={isPreviewingFx}
+                hasPreviewImage={Boolean(fxPreviewUrl)}
+                onChange={(next) => {
+                  setVideoFx(next);
+                  setFxPreviewUrl(null);
+                }}
+                onPreviewFrame={handlePreviewFxFrame}
+                onClearPreview={() => setFxPreviewUrl(null)}
               />
             )}
 
