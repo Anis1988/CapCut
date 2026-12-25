@@ -1,46 +1,91 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from models import AudioSettings, SubtitleCue, SubtitleStyle, TimeRange, VideoAdjustments
 from services.subtitle_engine import compute_keep_ranges, remap_subtitles, write_ass_file
+from services.subtitle_renderer import build_png_subtitle_concat
 
-_FILTER_SCRIPT_FLAG: Optional[str] = None
+_FFMPEG_INFO_CACHE: Optional[dict] = None
 
 
-def detect_filter_script_flag() -> str:
-    """
-    FFmpeg 7.1+ / 8.x / 9.x replaced `-filter_complex_script` with `-/filter_complex`.
-    Detects the installed FFmpeg version once so exports work across FFmpeg 5 through 9+.
-    """
-    global _FILTER_SCRIPT_FLAG
-    if _FILTER_SCRIPT_FLAG is not None:
-        return _FILTER_SCRIPT_FLAG
-
+def _binary_has_libass(ffmpeg_bin: str) -> bool:
     try:
-        ver_out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
+        out = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        return bool(re.search(r"\bass\b", out))
+    except Exception:
+        return False
+
+
+def _detect_filter_flag_for_bin(ffmpeg_bin: str) -> str:
+    try:
+        ver_out = subprocess.run(
+            [ffmpeg_bin, "-version"], capture_output=True, text=True, timeout=10
+        ).stdout
         match = re.search(r"ffmpeg version\s+(?:n)?(\d+)\.(\d+)", ver_out)
         if match:
             major, minor = int(match.group(1)), int(match.group(2))
             if major > 7 or (major == 7 and minor >= 1):
-                _FILTER_SCRIPT_FLAG = "-/filter_complex"
-                return _FILTER_SCRIPT_FLAG
-            _FILTER_SCRIPT_FLAG = "-filter_complex_script"
-            return _FILTER_SCRIPT_FLAG
+                return "-/filter_complex"
+            return "-filter_complex_script"
 
         help_out = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True, text=True
+            [ffmpeg_bin, "-hide_banner", "-h", "full"],
+            capture_output=True,
+            text=True,
+            timeout=10,
         ).stdout
-        _FILTER_SCRIPT_FLAG = (
-            "-filter_complex_script" if "-filter_complex_script" in help_out else "-/filter_complex"
-        )
+        return "-filter_complex_script" if "-filter_complex_script" in help_out else "-/filter_complex"
     except Exception:
-        _FILTER_SCRIPT_FLAG = "-/filter_complex"
+        return "-/filter_complex"
 
-    return _FILTER_SCRIPT_FLAG
+
+def get_ffmpeg_capabilities() -> dict:
+    """
+    Resolves the best available FFmpeg binary (auto-preferring Homebrew ffmpeg-full if
+    the default ffmpeg lacks libass), checks libass support, and picks the right
+    filter_complex file flag (-/filter_complex vs -filter_complex_script).
+    """
+    global _FFMPEG_INFO_CACHE
+    if _FFMPEG_INFO_CACHE is not None:
+        return _FFMPEG_INFO_CACHE
+
+    default_bin = shutil.which("ffmpeg") or "ffmpeg"
+    chosen_bin = default_bin
+    has_libass = _binary_has_libass(default_bin)
+
+    # Check keg-only Homebrew ffmpeg-full locations if default ffmpeg lacks libass
+    if not has_libass:
+        for candidate in (
+            "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+            "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
+        ):
+            if Path(candidate).exists() and _binary_has_libass(candidate):
+                chosen_bin = candidate
+                has_libass = True
+                break
+
+    flag = _detect_filter_flag_for_bin(chosen_bin)
+    _FFMPEG_INFO_CACHE = {
+        "ffmpeg_bin": chosen_bin,
+        "has_libass": has_libass,
+        "filter_flag": flag,
+        "subtitle_backend": "libass" if has_libass else "pillow_overlay",
+    }
+    return _FFMPEG_INFO_CACHE
+
+
+def detect_filter_script_flag() -> str:
+    return get_ffmpeg_capabilities()["filter_flag"]
 
 
 def _resolve_target_dimensions(
@@ -198,8 +243,14 @@ def render_video(
 ) -> Path:
     """
     Renders an edited video using FFmpeg with seamless cuts, reframe, color,
-    audio enhancement, and synced ASS subtitles. Compatible with FFmpeg 5–9+.
+    audio enhancement, and synced subtitles (libass when available, or automatic
+    Pillow transparent PNG overlay fallback for Homebrew FFmpeg builds without libass).
     """
+    caps = get_ffmpeg_capabilities()
+    ffmpeg_bin = caps["ffmpeg_bin"]
+    has_libass = caps["has_libass"]
+    script_flag = caps["filter_flag"]
+
     w_end = duration if window_end is None else min(duration, window_end)
     min_keep = max(0.0, min(1.0, adjustments.min_keep_duration))
     keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges, min_keep_duration=min_keep)
@@ -226,7 +277,6 @@ def render_video(
             )
         total_pre_speed = seg.end - seg.start
     elif cut_style == "dissolve" and crossfade_sec >= 0.03:
-        # Paired video xfade + audio acrossfade for ultra-smooth continuation
         norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
         for idx, seg in enumerate(keep_ranges):
             filter_parts.append(
@@ -271,7 +321,6 @@ def render_video(
 
         total_pre_speed = running_dur
     elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
-        # Crisp frame-accurate video + zero-drift J/L audio crossfade (no pops, natural room tone)
         v_inputs: list[str] = []
         for idx, seg in enumerate(keep_ranges):
             filter_parts.append(
@@ -282,7 +331,6 @@ def render_video(
         _build_seamless_audio_chain(keep_ranges, duration, crossfade_sec, filter_parts)
         total_pre_speed = sum(r.end - r.start for r in keep_ranges)
     else:
-        # Classic hard cut (with 8ms de-click micro-fades on audio edges)
         concat_inputs: list[str] = []
         for idx, seg in enumerate(keep_ranges):
             seg_dur = seg.end - seg.start
@@ -343,35 +391,52 @@ def render_video(
         )
         v_label = "vref"
 
-    # Color adjustments & filters
+    # Color adjustments & fades
     v_post: list[str] = _color_filter_chain(adjustments)
 
-    # Fade in / out
     if adjustments.fade_in > 0.05:
         v_post.append(f"fade=t=in:st=0:d={adjustments.fade_in:.2f}")
     if adjustments.fade_out > 0.05 and effective_duration > adjustments.fade_out:
         st_out = max(0.0, effective_duration - adjustments.fade_out)
         v_post.append(f"fade=t=out:st={st_out:.2f}:d={adjustments.fade_out:.2f}")
 
-    # Burn-in ASS subtitles (re-timed for cuts & dissolve overlaps)
+    # Subtitle burn-in preparation
+    use_music = music_path is not None and music_path.exists()
     ass_path: Optional[Path] = None
+    png_sub_dir: Optional[Path] = None
+    png_manifest_path: Optional[Path] = None
+    png_overlay_y = 0
+
     if burn_subtitles and subtitle_style.enabled and subtitles:
         remapped = remap_subtitles(
             subtitles, keep_ranges, speed=speed, join_overlaps=join_overlaps or None
         )
         if remapped:
-            ass_path = output_video.with_suffix(".ass")
-            write_ass_file(remapped, subtitle_style, ass_path, play_res_x=out_w, play_res_y=out_h)
-            v_post.append(f"ass='{_escape_ffmpeg_path(ass_path)}'")
+            if has_libass:
+                ass_path = output_video.with_suffix(".ass")
+                write_ass_file(remapped, subtitle_style, ass_path, play_res_x=out_w, play_res_y=out_h)
+                v_post.append(f"ass=filename='{_escape_ffmpeg_path(ass_path)}'")
+            else:
+                png_sub_dir = output_video.parent / f".subs_{output_video.stem}"
+                built = build_png_subtitle_concat(
+                    remapped, subtitle_style, png_sub_dir, out_w=out_w, out_h=out_h
+                )
+                if built is not None:
+                    png_manifest_path, png_overlay_y = built
 
     if v_post:
         filter_parts.append(f"[{v_label}]{','.join(v_post)}[vout]")
         v_label = "vout"
 
+    if png_manifest_path is not None:
+        sub_input_idx = 2 if use_music else 1
+        filter_parts.append(
+            f"[{v_label}][{sub_input_idx}:v]overlay=x=0:y={png_overlay_y}:eof_action=pass[vsub]"
+        )
+        v_label = "vsub"
+
     # Audio pipeline
     a_label: Optional[str] = None
-    use_music = music_path is not None and music_path.exists()
-
     if has_audio:
         a_chain: list[str] = []
         if abs(speed - 1.0) > 0.01:
@@ -407,11 +472,12 @@ def render_video(
 
     filter_script = output_video.with_suffix(".filter.txt")
     filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
-    script_flag = detect_filter_script_flag()
 
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(input_video)]
+    cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(input_video)]
     if use_music:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+    if png_manifest_path is not None:
+        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
 
     cmd.extend([script_flag, str(filter_script), "-map", f"[{v_label}]"])
     if a_label:
@@ -436,5 +502,7 @@ def render_video(
         filter_script.unlink(missing_ok=True)
         if ass_path and ass_path.exists():
             ass_path.unlink(missing_ok=True)
+        if png_sub_dir and png_sub_dir.exists():
+            shutil.rmtree(png_sub_dir, ignore_errors=True)
 
     return output_video

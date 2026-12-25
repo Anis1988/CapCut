@@ -11,7 +11,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from fastapi.testclient import TestClient  # noqa: E402
 from main import app  # noqa: E402
-from services.video_processor import detect_filter_script_flag  # noqa: E402
+from services.video_processor import get_ffmpeg_capabilities  # noqa: E402
 
 
 def _make_sample_video(path: Path) -> None:
@@ -36,11 +36,13 @@ def _make_sample_video(path: Path) -> None:
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health check & FFmpeg flag detection
+    # 1. Health check & FFmpeg capability detection
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
-    flag = detect_filter_script_flag()
-    print(f"[PASS] /api/health (filter flag: {flag})")
+    caps = get_ffmpeg_capabilities()
+    print(
+        f"[PASS] /api/health (flag={caps['filter_flag']}, subtitle_backend={caps['subtitle_backend']}, bin={caps['ffmpeg_bin']})"
+    )
 
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / "sample.mp4"
@@ -102,16 +104,26 @@ def run_smoke_tests() -> None:
         assert len(r.json()["parts"]) == 2
         print("[PASS] /split-plan (2 parts)")
 
-        # 6a. Export MP4 — Seamless J/L-cut audio crossfade + micro-sliver merge
+        # 6a. Export MP4 — Seamless J/L-cut + Word-level Hormozi subtitle burn-in
         r = client.post(
             f"/api/projects/{pid}/export",
             json={
                 "cut_ranges": [
                     {"start": 1.8, "end": 2.5},
-                    {"start": 2.6, "end": 3.8},  # 0.1s sliver absorbed automatically
+                    {"start": 2.6, "end": 3.8},
                 ],
                 "subtitles": [
-                    {"id": "cue_0", "start": 0.2, "end": 1.7, "text": "Seamless Cut Test", "words": []},
+                    {
+                        "id": "cue_0",
+                        "start": 0.2,
+                        "end": 1.7,
+                        "text": "Seamless Cut Test",
+                        "words": [
+                            {"id": "w0", "text": "Seamless", "start": 0.2, "end": 0.7, "probability": 0.99, "is_filler": False, "deleted": False},
+                            {"id": "w1", "text": "Cut", "start": 0.7, "end": 1.1, "probability": 0.99, "is_filler": False, "deleted": False},
+                            {"id": "w2", "text": "Test", "start": 1.1, "end": 1.7, "probability": 0.99, "is_filler": False, "deleted": False},
+                        ],
+                    },
                 ],
                 "adjustments": {
                     "cut_style": "seamless",
@@ -125,7 +137,7 @@ def run_smoke_tests() -> None:
         )
         assert r.status_code == 200, f"seamless export failed: {r.text}"
         assert r.json()["size_bytes"] > 1000
-        print(f"[PASS] /export seamless ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
+        print(f"[PASS] /export seamless + subtitles ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
 
         # 6b. Export MP4 — Smooth Dissolve (video xfade + audio acrossfade)
         r = client.post(
@@ -147,7 +159,7 @@ def run_smoke_tests() -> None:
         )
         assert r.status_code == 200, f"dissolve export failed: {r.text}"
         assert r.json()["size_bytes"] > 1000
-        print(f"[PASS] /export dissolve ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
+        print(f"[PASS] /export dissolve + subtitles ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
 
 
 if __name__ == "__main__":
