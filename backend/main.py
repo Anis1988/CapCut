@@ -43,12 +43,21 @@ from models import (
     SmartReframeResponse,
     SplitPlanRequest,
     SplitPlanResponse,
+    SubtitleCue,
     SubtitleExportRequest,
     TranscribeRequest,
     TranscribeResponse,
+    WordToken,
 )
 from services.audio_enhancer import HAS_DEEPFILTER, HAS_NOISEREDUCE
 from services.before_after import capture_video_frame_png, render_before_after_video
+from services.custom_dictionary import (
+    MAKEUP_STARTER_TERMS,
+    NURSING_STARTER_TERMS,
+    apply_dictionary_to_transcript,
+    load_dictionary,
+    save_dictionary,
+)
 from services.fx_processor import preview_fx_frame
 from services.highlights import find_best_highlights
 from services.job_manager import job_manager
@@ -88,10 +97,11 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 MOVIES_EXPORT_DIR = Path.home() / "Movies" / "CapCut Studio"
 STYLE_PRESETS_FILE = STORAGE_DIR / "style_presets.json"
+CUSTOM_DICTIONARY_FILE = STORAGE_DIR / "custom_dictionary.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.6.0")
+app = FastAPI(title="CapCut Studio API", version="4.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -120,6 +130,16 @@ class StylePresetPayload(BaseModel):
     audio: dict[str, Any] = {}
     videoFx: dict[str, Any] = {}
     showSafeZone: bool = False
+
+
+class DictionaryPayload(BaseModel):
+    terms: list[str] = Field(default_factory=list)
+
+
+class ApplyDictionaryRequest(BaseModel):
+    words: list[WordToken] = Field(default_factory=list)
+    subtitles: list[SubtitleCue] = Field(default_factory=list)
+    terms: Optional[list[str]] = None
 
 
 class ExportRequestV2(ExportRequest):
@@ -393,6 +413,32 @@ def reveal_in_finder(req: RevealInFinderRequest, request: Request) -> dict:
     return {"revealed": True, "path": str(target), "folder": str(MOVIES_EXPORT_DIR)}
 
 
+@app.get("/api/dictionary")
+def get_custom_dictionary() -> dict[str, Any]:
+    return {
+        "terms": load_dictionary(CUSTOM_DICTIONARY_FILE),
+        "makeup_pack": MAKEUP_STARTER_TERMS,
+        "nursing_pack": NURSING_STARTER_TERMS,
+    }
+
+
+@app.put("/api/dictionary")
+def update_custom_dictionary(payload: DictionaryPayload) -> dict[str, Any]:
+    saved = save_dictionary(CUSTOM_DICTIONARY_FILE, payload.terms)
+    return {"terms": saved, "count": len(saved)}
+
+
+@app.post("/api/dictionary/apply")
+def apply_custom_dictionary(req: ApplyDictionaryRequest) -> dict[str, Any]:
+    terms = req.terms if req.terms is not None else load_dictionary(CUSTOM_DICTIONARY_FILE)
+    words, subs, count = apply_dictionary_to_transcript(req.words, req.subtitles, terms)
+    return {
+        "words": [w.model_dump() if hasattr(w, "model_dump") else w for w in words],
+        "subtitles": [s.model_dump() if hasattr(s, "model_dump") else s for s in subs],
+        "corrections": count,
+    }
+
+
 @app.get("/api/style-presets")
 def list_style_presets() -> list[dict[str, Any]]:
     return _load_style_presets()
@@ -563,6 +609,13 @@ def transcribe_voiceover_track(project_id: str, req: VoiceoverTranscribeRequest)
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Voiceover transcription failed: {exc}") from exc
+
+    dict_terms = load_dictionary(CUSTOM_DICTIONARY_FILE)
+    if dict_terms:
+        _, fixed_subs, _ = apply_dictionary_to_transcript(
+            result.get("words", []), result.get("subtitles", []), dict_terms
+        )
+        result["subtitles"] = fixed_subs
 
     offset = max(0.0, float(req.start_time))
     shifted_cues = []
@@ -1036,6 +1089,13 @@ def start_transcribe_job(project_id: str, req: TranscribeRequest) -> dict:
             max_words_per_cue=req.max_words_per_cue,
             job_id=job_id,
         )
+        dict_terms = load_dictionary(CUSTOM_DICTIONARY_FILE)
+        if dict_terms:
+            fixed_words, fixed_subs, _ = apply_dictionary_to_transcript(
+                res["words"], res["subtitles"], dict_terms
+            )
+            res["words"] = fixed_words
+            res["subtitles"] = fixed_subs
         return TranscribeResponse(**res).model_dump()
 
     rec = job_manager.launch("transcribe", "Preparing transcription", _run)
@@ -1238,6 +1298,14 @@ def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeRespons
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
+
+    dict_terms = load_dictionary(CUSTOM_DICTIONARY_FILE)
+    if dict_terms:
+        fixed_words, fixed_subs, _ = apply_dictionary_to_transcript(
+            result["words"], result["subtitles"], dict_terms
+        )
+        result["words"] = fixed_words
+        result["subtitles"] = fixed_subs
 
     return TranscribeResponse(**result)
 
