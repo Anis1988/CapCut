@@ -688,10 +688,10 @@ export default function App() {
           subtitles: Array.isArray(s.subtitles) ? (s.subtitles as SubtitleCue[]) : [],
           removalRegions: Array.isArray(s.removalRegions)
             ? (s.removalRegions as RemovalRegion[]).map((r) => ({
-                clean_plate: false,
-                temporal_stabilize: true,
-                smart_silhouette: false,
                 ...r,
+                clean_plate: r.clean_plate ?? false,
+                temporal_stabilize: r.temporal_stabilize ?? true,
+                smart_silhouette: r.smart_silhouette ?? false,
               }))
             : [],
         });
