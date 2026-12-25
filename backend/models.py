@@ -24,6 +24,9 @@ class RemovalRegion(BaseModel):
     end: float = 0.0
     method: Literal["lama", "inpaint", "blur", "delogo"] = "lama"
     track_motion: bool = False
+    clean_plate: bool = False
+    temporal_stabilize: bool = True
+    smart_silhouette: bool = False
     anchor_time: float = 0.0
     enabled: bool = True
 
@@ -93,6 +96,7 @@ class SubtitleStyle(BaseModel):
     position_y: int = 78
     uppercase: bool = True
     max_words_per_line: int = 4
+    animate_pop: bool = True
 
 
 class VideoAdjustments(BaseModel):
@@ -113,18 +117,25 @@ class VideoAdjustments(BaseModel):
     video_codec: Literal["h264", "hevc_10bit", "prores"] = "h264"
     audio_bitrate: Literal["192k", "256k", "320k"] = "256k"
     high_precision_ai: bool = False
+    hdr_mode: Literal["auto_tonemap", "preserve_hdr", "off"] = "auto_tonemap"
+    detail_enhance: bool = False
+    auto_punch_in: bool = False
+    punch_in_scale: float = Field(default=1.06, ge=1.02, le=1.2)
     export_preset: Literal["custom", "tiktok", "reels", "shorts", "youtube_hd", "youtube_4k", "square"] = "custom"
 
 
 class AudioSettings(BaseModel):
     volume: float = 1.0
     denoise: bool = False
-    denoise_mode: Literal["studio", "ffmpeg"] = "studio"
+    denoise_mode: Literal["neural", "studio", "ffmpeg"] = "studio"
     denoise_strength: float = 0.75
+    vocal_polish: bool = False
     normalize: bool = False
+    two_pass_loudnorm: bool = True
     target_lufs: float = -16.0
     music_filename: Optional[str] = None
     music_volume: float = 0.2
+    music_ducking: bool = True
 
 
 class ReframeKeyframe(BaseModel):
@@ -148,6 +159,11 @@ class ProjectMetadata(BaseModel):
     thumbnails: list[str]
     video_codec: str = ""
     audio_codec: str = ""
+    pix_fmt: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+    is_hdr: bool = False
     preview_transcoded: bool = False
     preview_note: Optional[str] = None
     created_at: Optional[str] = None
@@ -175,6 +191,7 @@ class TranscribeRequest(BaseModel):
     model_size: Literal["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"] = "large-v3-turbo"
     engine: Literal["auto", "parakeet", "mlx", "faster-whisper"] = "auto"
     vad_mode: Literal["silero", "db"] = "silero"
+    tight_timestamps: bool = True
     filler_words: list[str] = Field(
         default_factory=lambda: [
             "hmm", "hm", "hein", "euh", "uh", "um", "ah", "er", "erm",
@@ -201,6 +218,7 @@ class TranscribeResponse(BaseModel):
     language_probability: float
     engine_used: str = "faster-whisper"
     vad_used: str = "silero"
+    timestamps_refined: bool = False
     words: list[WordToken]
     silences: list[SilenceGap]
     retakes: list[RetakeGroup] = Field(default_factory=list)
@@ -303,7 +321,7 @@ class ExportSplitsRequest(BaseModel):
     reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
-    parallel_workers: int = Field(default=3, ge=1, le=6)
+    parallel_workers: int = Field(default=4, ge=1, le=6)
 
 
 class SubtitleExportRequest(BaseModel):
