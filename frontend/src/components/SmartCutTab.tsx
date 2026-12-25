@@ -3,22 +3,34 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Repeat2,
   RotateCcw,
   Scissors,
   Sparkles,
+  Square,
   Wand2,
   X,
 } from 'lucide-react';
-import { CutStyle, SilenceGap, WordToken } from '../types/editor';
+import {
+  CutStyle,
+  JobProgress,
+  RetakeGroup,
+  SilenceGap,
+  WordToken,
+} from '../types/editor';
 import { formatTime } from '../utils/time';
 
 interface SmartCutTabProps {
   hasProject: boolean;
+  mlxAvailable: boolean;
   isTranscribing: boolean;
+  transcribeProgress: JobProgress | null;
   isRescanning: boolean;
   detectedLanguage: string | null;
+  engineUsed: string | null;
   words: WordToken[];
   silences: SilenceGap[];
+  retakes: RetakeGroup[];
   fillerWords: string[];
   silenceThresholdDb: number;
   minSilenceDuration: number;
@@ -38,12 +50,19 @@ interface SmartCutTabProps {
     cut_crossfade_ms?: number;
     min_keep_duration?: number;
   }) => void;
-  onTranscribe: (language: string | null, modelSize: 'tiny' | 'base' | 'small' | 'medium') => void;
+  onTranscribe: (
+    language: string | null,
+    modelSize: 'tiny' | 'base' | 'small' | 'medium',
+    engine: 'auto' | 'mlx' | 'faster-whisper',
+  ) => void;
+  onCancelTranscribe: () => void;
   onRescanCuts: () => void;
   onToggleWordDelete: (wordId: string) => void;
   onToggleSilenceDelete: (silenceId: string) => void;
+  onToggleRetakeDelete: (retakeId: string) => void;
   onAutoCutFillers: () => void;
   onAutoCutSilences: () => void;
+  onAutoCutRetakes: () => void;
   onRestoreAll: () => void;
   onSeek: (time: number) => void;
 }
@@ -56,11 +75,15 @@ const CUT_STYLES: Array<{ id: CutStyle; label: string; desc: string }> = [
 
 export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   hasProject,
+  mlxAvailable,
   isTranscribing,
+  transcribeProgress,
   isRescanning,
   detectedLanguage,
+  engineUsed,
   words,
   silences,
+  retakes,
   fillerWords,
   silenceThresholdDb,
   minSilenceDuration,
@@ -73,21 +96,26 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   onChangeSilenceConfig,
   onChangeCutFlow,
   onTranscribe,
+  onCancelTranscribe,
   onRescanCuts,
   onToggleWordDelete,
   onToggleSilenceDelete,
+  onToggleRetakeDelete,
   onAutoCutFillers,
   onAutoCutSilences,
+  onAutoCutRetakes,
   onRestoreAll,
   onSeek,
 }) => {
   const [language, setLanguage] = useState<string>('auto');
   const [modelSize, setModelSize] = useState<'tiny' | 'base' | 'small' | 'medium'>('base');
+  const [engine, setEngine] = useState<'auto' | 'mlx' | 'faster-whisper'>('auto');
   const [newFiller, setNewFiller] = useState('');
 
   const fillerCount = useMemo(() => words.filter((w) => w.is_filler).length, [words]);
   const deletedFillers = useMemo(() => words.filter((w) => w.is_filler && w.deleted).length, [words]);
   const deletedSilences = useMemo(() => silences.filter((s) => s.deleted).length, [silences]);
+  const deletedRetakes = useMemo(() => retakes.filter((r) => r.deleted).length, [retakes]);
 
   const addFiller = () => {
     const cleaned = newFiller.trim().toLowerCase();
@@ -99,7 +127,6 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
     setNewFiller('');
   };
 
-  // Interleave transcript words and silence gaps chronologically
   const timelineTokens = useMemo(() => {
     type Item =
       | { kind: 'word'; start: number; word: WordToken }
@@ -116,7 +143,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video to enable auto-transcription, filler word removal (“hmm”, “hein”, “uh”), and silence cutting.
+        Upload a video to enable GPU-accelerated transcription, filler removal (“hmm”, “hein”, “uh”), auto-retake removal, and silence cutting.
       </div>
     );
   }
@@ -125,27 +152,34 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
     <div className="p-4 space-y-4 overflow-y-auto h-full">
       {/* Transcription Controls */}
       <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="text-xs font-semibold text-white flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
             Whisper AI Transcription
           </div>
-          {detectedLanguage && (
-            <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-              Lang: {detectedLanguage}
-            </span>
-          )}
+          <div className="flex items-center gap-1">
+            {detectedLanguage && (
+              <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                {detectedLanguage}
+              </span>
+            )}
+            {engineUsed && (
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                {engineUsed}
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-1.5">
           <div>
-            <label className="text-[11px] text-zinc-400 block mb-1">Language</label>
+            <label className="text-[10px] text-zinc-400 block mb-1">Language</label>
             <select
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
-              className="w-full bg-studio-panel border border-studio-border rounded-lg px-2 py-1.5 text-xs text-zinc-200"
+              className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
             >
-              <option value="auto">Auto-Detect</option>
+              <option value="auto">Auto</option>
               <option value="en">English</option>
               <option value="fr">French</option>
               <option value="ar">Arabic</option>
@@ -154,37 +188,158 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             </select>
           </div>
           <div>
-            <label className="text-[11px] text-zinc-400 block mb-1">Model Speed</label>
+            <label className="text-[10px] text-zinc-400 block mb-1">Model</label>
             <select
               value={modelSize}
               onChange={(e) => setModelSize(e.target.value as 'tiny' | 'base' | 'small' | 'medium')}
-              className="w-full bg-studio-panel border border-studio-border rounded-lg px-2 py-1.5 text-xs text-zinc-200"
+              className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
             >
-              <option value="tiny">Tiny (Fastest)</option>
-              <option value="base">Base (Balanced)</option>
-              <option value="small">Small (Accurate)</option>
-              <option value="medium">Medium (Best)</option>
+              <option value="tiny">Tiny</option>
+              <option value="base">Base</option>
+              <option value="small">Small</option>
+              <option value="medium">Medium</option>
+            </select>
+          </div>
+          <div>
+            <label className="text-[10px] text-zinc-400 block mb-1">Engine</label>
+            <select
+              value={engine}
+              onChange={(e) => setEngine(e.target.value as 'auto' | 'mlx' | 'faster-whisper')}
+              className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200"
+            >
+              <option value="auto">{mlxAvailable ? 'Auto (MLX GPU)' : 'Auto (CPU)'}</option>
+              {mlxAvailable && <option value="mlx">MLX GPU</option>}
+              <option value="faster-whisper">faster-whisper</option>
             </select>
           </div>
         </div>
 
-        <button
-          onClick={() => onTranscribe(language === 'auto' ? null : language, modelSize)}
-          disabled={isTranscribing}
-          className="w-full py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-2 transition"
-        >
-          {isTranscribing ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" /> Transcribing & Scanning...
-            </>
-          ) : (
-            <>
-              <Sparkles className="w-4 h-4" />
-              {words.length > 0 ? 'Re-Transcribe Video' : 'Transcribe & Detect Fillers / Gaps'}
-            </>
-          )}
-        </button>
+        {isTranscribing ? (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-cyan-300 font-medium flex items-center gap-1.5 truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                {transcribeProgress?.stage || 'Transcribing...'}
+              </span>
+              <span className="font-mono text-zinc-300 shrink-0">
+                {Math.round(transcribeProgress?.progress || 0)}%
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-studio-panel overflow-hidden border border-studio-border">
+              <div
+                style={{ width: `${Math.max(4, transcribeProgress?.progress || 4)}%` }}
+                className="h-full bg-cyan-400 transition-all duration-200"
+              />
+            </div>
+            <div className="flex items-center justify-between text-[10px] text-zinc-400">
+              <span className="truncate">{transcribeProgress?.message || 'Analyzing audio...'}</span>
+              <button
+                onClick={onCancelTranscribe}
+                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 flex items-center gap-1 shrink-0"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" /> Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            onClick={() => onTranscribe(language === 'auto' ? null : language, modelSize, engine)}
+            className="w-full py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-zinc-950 font-semibold text-xs flex items-center justify-center gap-2 transition"
+          >
+            <Sparkles className="w-4 h-4" />
+            {words.length > 0 ? 'Re-Transcribe Video' : 'Transcribe & Detect Fillers / Retakes'}
+          </button>
+        )}
       </div>
+
+      {/* Bulk One-Click Cut Actions */}
+      {(words.length > 0 || silences.length > 0) && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              onClick={onAutoCutFillers}
+              className="py-2 px-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+            >
+              <span className="flex items-center gap-1">
+                <Scissors className="w-3 h-3" /> Fillers
+              </span>
+              <span className="text-[10px] opacity-80">{fillerCount} found</span>
+            </button>
+            <button
+              onClick={onAutoCutRetakes}
+              className="py-2 px-2 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+            >
+              <span className="flex items-center gap-1">
+                <Repeat2 className="w-3 h-3" /> Retakes
+              </span>
+              <span className="text-[10px] opacity-80">{retakes.length} found</span>
+            </button>
+            <button
+              onClick={onAutoCutSilences}
+              className="py-2 px-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 transition"
+            >
+              <span className="flex items-center gap-1">
+                <Scissors className="w-3 h-3" /> Silences
+              </span>
+              <span className="text-[10px] opacity-80">{silences.length} gaps</span>
+            </button>
+          </div>
+
+          {(deletedFillers > 0 || deletedSilences > 0 || deletedRetakes > 0) && (
+            <button
+              onClick={onRestoreAll}
+              className="w-full py-1.5 rounded-lg bg-studio-elevated hover:bg-zinc-800 text-zinc-300 border border-studio-border text-[11px] flex items-center justify-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Restore All ({deletedFillers} fillers · {deletedRetakes} retakes · {deletedSilences} gaps)
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Auto-Retakes / Repeated Sentences Inspector */}
+      {retakes.length > 0 && (
+        <div className="p-3 rounded-xl bg-studio-bg border border-purple-500/30 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-semibold text-purple-200 flex items-center gap-1.5">
+              <Repeat2 className="w-3.5 h-3.5 text-purple-400" />
+              Detected Retakes ({retakes.length})
+            </div>
+            <span className="text-[10px] text-zinc-400">Click to toggle Cut</span>
+          </div>
+          <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+            {retakes.map((rk) => (
+              <div
+                key={rk.id}
+                onClick={() => {
+                  onToggleRetakeDelete(rk.id);
+                  onSeek(rk.start);
+                }}
+                className={`p-2 rounded-lg border text-[11px] cursor-pointer transition ${
+                  rk.deleted
+                    ? 'bg-rose-500/15 border-rose-500/40 opacity-75'
+                    : 'bg-studio-panel border-studio-border hover:border-purple-400/60'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-0.5">
+                  <span className="font-mono">
+                    {formatTime(rk.start, true)} → {formatTime(rk.end, true)}
+                  </span>
+                  <span className={rk.deleted ? 'text-rose-300 font-semibold' : 'text-purple-300'}>
+                    {rk.deleted ? 'Cut' : rk.reason}
+                  </span>
+                </div>
+                <div className={`text-zinc-200 ${rk.deleted ? 'line-through text-rose-200' : ''}`}>
+                  “{rk.take_text}”
+                </div>
+                <div className="text-[10px] text-emerald-400/90 mt-0.5 truncate">
+                  Kept: “{rk.kept_text}”
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Natural Cut Flow Controls */}
       <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2.5">
@@ -353,38 +508,6 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         </div>
       </div>
 
-      {/* Bulk One-Click Cut Actions */}
-      {(words.length > 0 || silences.length > 0) && (
-        <div className="space-y-2">
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              onClick={onAutoCutFillers}
-              className="py-2 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-xs font-medium flex items-center justify-center gap-1.5 transition"
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              Cut Fillers ({fillerCount})
-            </button>
-            <button
-              onClick={onAutoCutSilences}
-              className="py-2 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 text-xs font-medium flex items-center justify-center gap-1.5 transition"
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              Cut Silences ({silences.length})
-            </button>
-          </div>
-
-          {(deletedFillers > 0 || deletedSilences > 0) && (
-            <button
-              onClick={onRestoreAll}
-              className="w-full py-1.5 rounded-lg bg-studio-elevated hover:bg-zinc-800 text-zinc-300 border border-studio-border text-xs flex items-center justify-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Restore All ({deletedFillers} fillers, {deletedSilences} silences cut)
-            </button>
-          )}
-        </div>
-      )}
-
       {/* Interactive Transcript Editor */}
       {timelineTokens.length > 0 && (
         <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2">
@@ -425,12 +548,16 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
                     onToggleWordDelete(w.id);
                     onSeek(w.start);
                   }}
-                  title={`${formatTime(w.start, true)} (${w.is_filler ? 'Filler word' : 'Click to toggle cut'})`}
+                  title={`${formatTime(w.start, true)} (${
+                    w.is_filler ? 'Filler' : w.is_retake ? 'Repeated retake' : 'Click to toggle cut'
+                  })`}
                   className={`px-1 py-0.5 rounded transition ${
                     w.deleted
                       ? 'bg-rose-500/20 text-rose-300 line-through opacity-70'
                       : w.is_filler
                       ? 'bg-amber-500/25 text-amber-200 border border-amber-500/40'
+                      : w.is_retake
+                      ? 'bg-purple-500/25 text-purple-200 border border-purple-500/40'
                       : isCurrent
                       ? 'bg-cyan-400/25 text-cyan-200'
                       : 'text-zinc-200 hover:bg-studio-elevated'

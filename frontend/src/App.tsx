@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Eraser,
   Music,
   Scissors,
   Sliders,
@@ -10,19 +11,31 @@ import {
 } from 'lucide-react';
 import {
   checkHealth,
+  cleanupProjectExports,
+  deleteProject,
   detectCuts,
   downloadSubtitles,
-  exportSplits,
-  exportVideo,
+  findHighlights,
   generateSplitPlan,
+  listProjects,
+  loadProject,
+  previewObjectRemoval,
   rebuildPreview,
-  transcribeProject,
+  runSmartReframe,
+  saveProjectState,
+  startExportJob,
+  startExportSplitsJob,
+  startTranscribeJob,
+  subscribeJob,
+  TranscribeResult,
   uploadMusic,
   uploadVideo,
 } from './api/client';
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { ExportModal } from './components/ExportModal';
+import { ObjectEraseTab } from './components/ObjectEraseTab';
+import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
 import { SplitTab } from './components/SplitTab';
 import { SubtitlesTab } from './components/SubtitlesTab';
@@ -36,11 +49,22 @@ import {
   DEFAULT_FILLER_WORDS,
   DEFAULT_SUBTITLE_STYLE,
   ExportedSplitResult,
+  ExportPresetConfig,
   ExportVideoResult,
+  HealthInfo,
+  HighlightClip,
   InspectorTab,
+  JobProgress,
   ManualSegment,
+  NormPoint,
   ProjectMetadata,
+  ProjectSummary,
+  ReframeKeyframe,
+  RemovalMethod,
+  RemovalRegion,
+  RemovalTool,
   ResolutionOption,
+  RetakeGroup,
   SilenceGap,
   SplitPart,
   SubtitleCue,
@@ -57,6 +81,7 @@ import {
 interface HistorySnapshot {
   words: WordToken[];
   silences: SilenceGap[];
+  retakes: RetakeGroup[];
   manualSegments: ManualSegment[];
   subtitles: SubtitleCue[];
 }
@@ -64,14 +89,20 @@ interface HistorySnapshot {
 const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
   { id: 'smart-cut', label: 'Smart Cut', icon: <Sparkles className="w-3.5 h-3.5" /> },
   { id: 'subtitles', label: 'Subtitles', icon: <Subtitles className="w-3.5 h-3.5" /> },
-  { id: 'split', label: 'Split', icon: <Scissors className="w-3.5 h-3.5" /> },
+  { id: 'split', label: 'Split/AI', icon: <Scissors className="w-3.5 h-3.5" /> },
+  { id: 'erase', label: 'Erase', icon: <Eraser className="w-3.5 h-3.5" /> },
   { id: 'adjust', label: 'Adjust', icon: <Sliders className="w-3.5 h-3.5" /> },
   { id: 'audio', label: 'Audio', icon: <Music className="w-3.5 h-3.5" /> },
 ];
 
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const cancelTranscribeRef = useRef<(() => Promise<void>) | null>(null);
+  const cancelExportRef = useRef<(() => Promise<void>) | null>(null);
+  const cancelSplitsRef = useRef<(() => Promise<void>) | null>(null);
+  const skipNextAutoSaveRef = useRef(false);
 
+  const [health, setHealth] = useState<HealthInfo | null>(null);
   const [project, setProject] = useState<ProjectMetadata | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -80,14 +111,22 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Playback state
+  // Recent projects & auto-save state
+  const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
+  const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  // Playback & UI overlays
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
+  const [showSafeZone, setShowSafeZone] = useState(false);
 
   // Editing state
   const [words, setWords] = useState<WordToken[]>([]);
   const [silences, setSilences] = useState<SilenceGap[]>([]);
+  const [retakes, setRetakes] = useState<RetakeGroup[]>([]);
   const [manualSegments, setManualSegments] = useState<ManualSegment[]>([]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [subtitles, setSubtitles] = useState<SubtitleCue[]>([]);
@@ -95,34 +134,67 @@ export default function App() {
   const [adjustments, setAdjustments] = useState<VideoAdjustments>(DEFAULT_ADJUSTMENTS);
   const [audio, setAudio] = useState<AudioSettings>(DEFAULT_AUDIO);
 
-  // Smart Cut settings
+  // Smart Cut & SSE transcription state
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+  const [engineUsed, setEngineUsed] = useState<string | null>(null);
   const [fillerWords, setFillerWords] = useState<string[]>(DEFAULT_FILLER_WORDS);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(-35);
   const [minSilenceDuration, setMinSilenceDuration] = useState(0.55);
   const [paddingSeconds, setPaddingSeconds] = useState(0.14);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribeProgress, setTranscribeProgress] = useState<JobProgress | null>(null);
   const [isRescanning, setIsRescanning] = useState(false);
 
-  // Split state
+  // AI Highlights & Split state
+  const [highlights, setHighlights] = useState<HighlightClip[]>([]);
+  const [isFindingHighlights, setIsFindingHighlights] = useState(false);
   const [splitParts, setSplitParts] = useState<SplitPart[]>([]);
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [isExportingSplits, setIsExportingSplits] = useState(false);
+  const [splitExportProgress, setSplitExportProgress] = useState<JobProgress | null>(null);
   const [exportedSplitsResult, setExportedSplitsResult] = useState<ExportedSplitResult | null>(null);
 
-  // Export modal state
+  // Smart Auto-Reframe tracking
+  const [reframeKeyframes, setReframeKeyframes] = useState<ReframeKeyframe[]>([]);
+  const [reframeMeta, setReframeMeta] = useState<{ detector: string; faceHits: number } | null>(null);
+  const [isTrackingReframe, setIsTrackingReframe] = useState(false);
+
+  // Interactive Object Removal
+  const [eraseDrawMode, setEraseDrawMode] = useState(false);
+  const [eraseTool, setEraseTool] = useState<RemovalTool>('lasso');
+  const [eraseBrushSize, setEraseBrushSize] = useState(0.04);
+  const [eraseDefaultMethod, setEraseDefaultMethod] = useState<RemovalMethod>('inpaint');
+  const [removalRegions, setRemovalRegions] = useState<RemovalRegion[]>([]);
+  const [isPreviewingRemoval, setIsPreviewingRemoval] = useState(false);
+  const [removalPreviewUrl, setRemovalPreviewUrl] = useState<string | null>(null);
+
+  // Export modal state (SSE)
   const [showExportModal, setShowExportModal] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<JobProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportVideoResult | null>(null);
 
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<HistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
-  // Verify backend & FFmpeg availability on mount
+  const refreshProjects = useCallback(async () => {
+    setLoadingProjects(true);
+    try {
+      const items = await listProjects();
+      setRecentProjects(items);
+    } catch {
+      // Ignore transient error
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
+
+  // Verify backend capabilities on mount
   useEffect(() => {
     checkHealth()
       .then((res) => {
+        setHealth(res);
         if (!res.ffmpeg) {
           setErrorBanner('FFmpeg was not detected by the backend. Install it with: brew install ffmpeg');
         }
@@ -132,41 +204,106 @@ export default function App() {
           'Backend API is not responding on http://localhost:8000. Check your ./start.sh terminal output.',
         );
       });
-  }, []);
+    refreshProjects();
+  }, [refreshProjects]);
+
+  // Debounced Project Auto-Save (saves all edits to backend/storage/<id>/state.json)
+  useEffect(() => {
+    if (!project) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
+
+    setSaveStatus('saving');
+    const timer = window.setTimeout(() => {
+      const statePayload = {
+        words,
+        silences,
+        retakes,
+        manualSegments,
+        subtitles,
+        subtitleStyle,
+        adjustments,
+        audio,
+        detectedLanguage,
+        engineUsed,
+        fillerWords,
+        silenceThresholdDb,
+        minSilenceDuration,
+        paddingSeconds,
+        highlights,
+        splitParts,
+        reframeKeyframes,
+        reframeMeta,
+        removalRegions,
+        showSafeZone,
+      };
+      saveProjectState(project.project_id, statePayload)
+        .then(() => setSaveStatus('saved'))
+        .catch(() => setSaveStatus('idle'));
+    }, 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    project,
+    words,
+    silences,
+    retakes,
+    manualSegments,
+    subtitles,
+    subtitleStyle,
+    adjustments,
+    audio,
+    detectedLanguage,
+    engineUsed,
+    fillerWords,
+    silenceThresholdDb,
+    minSilenceDuration,
+    paddingSeconds,
+    highlights,
+    splitParts,
+    reframeKeyframes,
+    reframeMeta,
+    removalRegions,
+    showSafeZone,
+  ]);
 
   const pushHistory = useCallback(() => {
     setUndoStack((prev) => [
       ...prev.slice(-29),
-      { words, silences, manualSegments, subtitles },
+      { words, silences, retakes, manualSegments, subtitles },
     ]);
     setRedoStack([]);
-  }, [words, silences, manualSegments, subtitles]);
+  }, [words, silences, retakes, manualSegments, subtitles]);
 
   const handleUndo = useCallback(() => {
     setUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      setRedoStack((r) => [...r, { words, silences, manualSegments, subtitles }]);
+      setRedoStack((r) => [...r, { words, silences, retakes, manualSegments, subtitles }]);
       setWords(last.words);
       setSilences(last.silences);
+      setRetakes(last.retakes);
       setManualSegments(last.manualSegments);
       setSubtitles(last.subtitles);
       return prev.slice(0, -1);
     });
-  }, [words, silences, manualSegments, subtitles]);
+  }, [words, silences, retakes, manualSegments, subtitles]);
 
   const handleRedo = useCallback(() => {
     setRedoStack((prev) => {
       if (prev.length === 0) return prev;
       const next = prev[prev.length - 1];
-      setUndoStack((u) => [...u, { words, silences, manualSegments, subtitles }]);
+      setUndoStack((u) => [...u, { words, silences, retakes, manualSegments, subtitles }]);
       setWords(next.words);
       setSilences(next.silences);
+      setRetakes(next.retakes);
       setManualSegments(next.manualSegments);
       setSubtitles(next.subtitles);
       return prev.slice(0, -1);
     });
-  }, [words, silences, manualSegments, subtitles]);
+  }, [words, silences, retakes, manualSegments, subtitles]);
 
   const cutRanges = useMemo(
     () => collectAllCutRanges(words, silences, manualSegments, adjustments.min_keep_duration),
@@ -184,6 +321,7 @@ export default function App() {
       vid.currentTime = time;
     }
     setCurrentTime(time);
+    setRemovalPreviewUrl(null);
   }, []);
 
   const handleSplitAtPlayhead = useCallback(() => {
@@ -237,32 +375,115 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [project, currentTime, handleSeek, handleSplitAtPlayhead, handleUndo, handleRedo]);
 
+  const resetWorkspaceForMeta = (meta: ProjectMetadata) => {
+    setProject(meta);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setWords([]);
+    setSilences([]);
+    setRetakes([]);
+    setSubtitles([]);
+    setHighlights([]);
+    setSplitParts([]);
+    setReframeKeyframes([]);
+    setReframeMeta(null);
+    setRemovalRegions([]);
+    setRemovalPreviewUrl(null);
+    setEraseDrawMode(false);
+    setExportedSplitsResult(null);
+    setExportResult(null);
+    setDetectedLanguage(null);
+    setEngineUsed(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    setAdjustments(DEFAULT_ADJUSTMENTS);
+    setAudio(DEFAULT_AUDIO);
+    setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
+    setShowSafeZone(false);
+    setManualSegments([{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }]);
+    setSelectedSegmentId(null);
+  };
+
   const handleUploadFile = async (file: File) => {
     setErrorBanner(null);
     setUploading(true);
     setUploadProgress(0);
     try {
       const meta = await uploadVideo(file, (pct) => setUploadProgress(pct));
-      setProject(meta);
-      setCurrentTime(0);
-      setIsPlaying(false);
-      setWords([]);
-      setSilences([]);
-      setSubtitles([]);
-      setSplitParts([]);
-      setExportedSplitsResult(null);
-      setExportResult(null);
-      setDetectedLanguage(null);
-      setUndoStack([]);
-      setRedoStack([]);
-      setAdjustments(DEFAULT_ADJUSTMENTS);
-      setAudio(DEFAULT_AUDIO);
-      setManualSegments([{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }]);
-      setSelectedSegmentId(null);
+      resetWorkspaceForMeta(meta);
+      refreshProjects();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleOpenSavedProject = async (projectId: string) => {
+    setErrorBanner(null);
+    try {
+      const { meta, state } = await loadProject(projectId);
+      skipNextAutoSaveRef.current = true;
+      resetWorkspaceForMeta(meta);
+
+      if (state && typeof state === 'object') {
+        const s = state as Record<string, unknown>;
+        if (Array.isArray(s.words)) setWords(s.words as WordToken[]);
+        if (Array.isArray(s.silences)) setSilences(s.silences as SilenceGap[]);
+        if (Array.isArray(s.retakes)) setRetakes(s.retakes as RetakeGroup[]);
+        if (Array.isArray(s.manualSegments) && s.manualSegments.length > 0) {
+          setManualSegments(s.manualSegments as ManualSegment[]);
+        }
+        if (Array.isArray(s.subtitles)) setSubtitles(s.subtitles as SubtitleCue[]);
+        if (s.subtitleStyle && typeof s.subtitleStyle === 'object') {
+          setSubtitleStyle({ ...DEFAULT_SUBTITLE_STYLE, ...(s.subtitleStyle as Partial<SubtitleStyle>) });
+        }
+        if (s.adjustments && typeof s.adjustments === 'object') {
+          setAdjustments({ ...DEFAULT_ADJUSTMENTS, ...(s.adjustments as Partial<VideoAdjustments>) });
+        }
+        if (s.audio && typeof s.audio === 'object') {
+          setAudio({ ...DEFAULT_AUDIO, ...(s.audio as Partial<AudioSettings>) });
+        }
+        if (typeof s.detectedLanguage === 'string') setDetectedLanguage(s.detectedLanguage);
+        if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
+        if (Array.isArray(s.fillerWords)) setFillerWords(s.fillerWords as string[]);
+        if (typeof s.silenceThresholdDb === 'number') setSilenceThresholdDb(s.silenceThresholdDb);
+        if (typeof s.minSilenceDuration === 'number') setMinSilenceDuration(s.minSilenceDuration);
+        if (typeof s.paddingSeconds === 'number') setPaddingSeconds(s.paddingSeconds);
+        if (Array.isArray(s.highlights)) setHighlights(s.highlights as HighlightClip[]);
+        if (Array.isArray(s.splitParts)) setSplitParts(s.splitParts as SplitPart[]);
+        if (Array.isArray(s.reframeKeyframes)) setReframeKeyframes(s.reframeKeyframes as ReframeKeyframe[]);
+        if (s.reframeMeta && typeof s.reframeMeta === 'object') {
+          setReframeMeta(s.reframeMeta as { detector: string; faceHits: number });
+        }
+        if (Array.isArray(s.removalRegions)) setRemovalRegions(s.removalRegions as RemovalRegion[]);
+        if (typeof s.showSafeZone === 'boolean') setShowSafeZone(s.showSafeZone);
+      }
+      setSaveStatus('saved');
+      setShowProjectsDrawer(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Could not open saved project.');
+    }
+  };
+
+  const handleDeleteSavedProject = async (projectId: string) => {
+    try {
+      await deleteProject(projectId);
+      if (project?.project_id === projectId) {
+        setProject(null);
+      }
+      refreshProjects();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to delete project.');
+    }
+  };
+
+  const handleCleanupProjectExports = async (projectId: string) => {
+    try {
+      await cleanupProjectExports(projectId);
+      refreshProjects();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to clean up exports.');
     }
   };
 
@@ -280,32 +501,45 @@ export default function App() {
     }
   };
 
+  // SSE Live Transcription Job + Cancel
   const handleTranscribe = async (
     language: string | null,
     modelSize: 'tiny' | 'base' | 'small' | 'medium',
+    engine: 'auto' | 'mlx' | 'faster-whisper',
   ) => {
     if (!project) return;
     setErrorBanner(null);
     setIsTranscribing(true);
+    setTranscribeProgress(null);
     try {
-      const res = await transcribeProject(project.project_id, {
+      const { job_id } = await startTranscribeJob(project.project_id, {
         language,
         model_size: modelSize,
+        engine,
         filler_words: fillerWords,
         silence_threshold_db: silenceThresholdDb,
         min_silence_duration: minSilenceDuration,
         padding_seconds: paddingSeconds,
         max_words_per_cue: subtitleStyle.max_words_per_line,
       });
+      const sub = subscribeJob<TranscribeResult>(job_id, (info) => setTranscribeProgress(info));
+      cancelTranscribeRef.current = sub.cancel;
+      const res = await sub.promise;
       pushHistory();
       setDetectedLanguage(res.language);
+      setEngineUsed(res.engine_used);
       setWords(res.words);
       setSilences(res.silences);
+      setRetakes(res.retakes || []);
       setSubtitles(res.subtitles);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Transcription failed.');
+      if (err instanceof Error && err.message !== 'CANCELLED') {
+        setErrorBanner(err.message);
+      }
     } finally {
+      cancelTranscribeRef.current = null;
       setIsTranscribing(false);
+      setTranscribeProgress(null);
     }
   };
 
@@ -324,6 +558,7 @@ export default function App() {
       pushHistory();
       setWords(res.words);
       setSilences(res.silences);
+      setRetakes(res.retakes || []);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Cut detection failed.');
     } finally {
@@ -343,10 +578,32 @@ export default function App() {
     setSilences((prev) => prev.map((s) => (s.id === silenceId ? { ...s, deleted: !s.deleted } : s)));
   };
 
+  const handleToggleRetakeDelete = (retakeId: string) => {
+    const target = retakes.find((r) => r.id === retakeId);
+    if (!target) return;
+    pushHistory();
+    const nextDeleted = !target.deleted;
+    const idSet = new Set(target.word_ids);
+    const nextWords = words.map((w) => (idSet.has(w.id) ? { ...w, deleted: nextDeleted } : w));
+    setWords(nextWords);
+    setRetakes((prev) => prev.map((r) => (r.id === retakeId ? { ...r, deleted: nextDeleted } : r)));
+    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+  };
+
   const handleAutoCutFillers = () => {
     pushHistory();
     const nextWords = words.map((w) => (w.is_filler ? { ...w, deleted: true } : w));
     setWords(nextWords);
+    setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
+  };
+
+  const handleAutoCutRetakes = () => {
+    if (retakes.length === 0) return;
+    pushHistory();
+    const allRetakeIds = new Set(retakes.flatMap((r) => r.word_ids));
+    const nextWords = words.map((w) => (allRetakeIds.has(w.id) ? { ...w, deleted: true } : w));
+    setWords(nextWords);
+    setRetakes((prev) => prev.map((r) => ({ ...r, deleted: true })));
     setSubtitles(rebuildSubtitleCuesFromWords(nextWords, subtitleStyle.max_words_per_line));
   };
 
@@ -360,6 +617,7 @@ export default function App() {
     const restoredWords = words.map((w) => ({ ...w, deleted: false }));
     setWords(restoredWords);
     setSilences((prev) => prev.map((s) => ({ ...s, deleted: false })));
+    setRetakes((prev) => prev.map((r) => ({ ...r, deleted: false })));
     setManualSegments((prev) => prev.map((m) => ({ ...m, deleted: false })));
     if (restoredWords.length > 0) {
       setSubtitles(rebuildSubtitleCuesFromWords(restoredWords, subtitleStyle.max_words_per_line));
@@ -371,6 +629,42 @@ export default function App() {
     setManualSegments((prev) =>
       prev.map((s) => (s.id === segId ? { ...s, deleted: !s.deleted } : s)),
     );
+  };
+
+  // AI Highlight Finder
+  const handleFindHighlights = async (cfg: { targetDuration: number; maxClips: number }) => {
+    if (!project) return;
+    setErrorBanner(null);
+    setIsFindingHighlights(true);
+    try {
+      const res = await findHighlights(project.project_id, {
+        words,
+        silences,
+        target_duration: cfg.targetDuration,
+        min_duration: Math.max(10, Math.min(20, project.duration * 0.25)),
+        max_duration: Math.max(30, cfg.targetDuration + 25),
+        max_clips: cfg.maxClips,
+      });
+      setHighlights(res.highlights);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Highlight finder failed.');
+    } finally {
+      setIsFindingHighlights(false);
+    }
+  };
+
+  const handleUseHighlightsAsSplits = (clips: HighlightClip[]) => {
+    const mapped: SplitPart[] = clips.map((hl, idx) => ({
+      id: `hl_part_${idx + 1}_${Date.now()}`,
+      index: idx + 1,
+      title: `Highlight_${idx + 1}_${hl.title.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 22)}`,
+      start: hl.start,
+      end: hl.end,
+      duration: hl.duration,
+      effective_duration: hl.duration,
+    }));
+    setSplitParts(mapped);
+    setExportedSplitsResult(null);
   };
 
   const handleGenerateSplitPlan = async (cfg: {
@@ -402,16 +696,19 @@ export default function App() {
     }
   };
 
+  // Parallel Batch Split Export with SSE live progress + Cancel
   const handleExportSplits = async (cfg: {
     applyEdits: boolean;
     burnSubtitles: boolean;
     resolution: ResolutionOption;
+    parallelWorkers: number;
   }) => {
     if (!project || splitParts.length === 0) return;
     setErrorBanner(null);
     setIsExportingSplits(true);
+    setSplitExportProgress(null);
     try {
-      const res = await exportSplits(project.project_id, {
+      const { job_id } = await startExportSplitsJob(project.project_id, {
         parts: splitParts,
         apply_edits: cfg.applyEdits,
         cut_ranges: cutRanges,
@@ -419,17 +716,29 @@ export default function App() {
         subtitle_style: subtitleStyle,
         adjustments,
         audio,
+        removal_regions: removalRegions,
+        reframe_keyframes: reframeKeyframes,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
+        parallel_workers: cfg.parallelWorkers,
       });
+      const sub = subscribeJob<ExportedSplitResult>(job_id, (info) => setSplitExportProgress(info));
+      cancelSplitsRef.current = sub.cancel;
+      const res = await sub.promise;
       setExportedSplitsResult(res);
+      refreshProjects();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Batch split export failed.');
+      if (err instanceof Error && err.message !== 'CANCELLED') {
+        setErrorBanner(err.message);
+      }
     } finally {
+      cancelSplitsRef.current = null;
       setIsExportingSplits(false);
+      setSplitExportProgress(null);
     }
   };
 
+  // SSE Single Video Export + Cancel
   const handleExportVideo = async (cfg: {
     outputName: string;
     resolution: ResolutionOption;
@@ -438,22 +747,113 @@ export default function App() {
     if (!project) return;
     setErrorBanner(null);
     setIsExporting(true);
+    setExportProgress(null);
     try {
-      const res = await exportVideo(project.project_id, {
+      const { job_id } = await startExportJob(project.project_id, {
         cut_ranges: cutRanges,
         subtitles,
         subtitle_style: subtitleStyle,
         adjustments,
         audio,
+        removal_regions: removalRegions,
+        reframe_keyframes: reframeKeyframes,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
       });
+      const sub = subscribeJob<ExportVideoResult>(job_id, (info) => setExportProgress(info));
+      cancelExportRef.current = sub.cancel;
+      const res = await sub.promise;
       setExportResult(res);
+      refreshProjects();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Export failed.');
+      if (err instanceof Error && err.message !== 'CANCELLED') {
+        setErrorBanner(err.message);
+      }
     } finally {
+      cancelExportRef.current = null;
       setIsExporting(false);
+      setExportProgress(null);
+    }
+  };
+
+  // Platform Export Preset Application
+  const handleApplyPreset = (preset: ExportPresetConfig) => {
+    setAdjustments((prev) => ({
+      ...prev,
+      aspect_ratio: preset.aspect_ratio,
+      export_preset: preset.id,
+      reframe_mode: prev.reframe_mode === 'fit' ? 'crop' : prev.reframe_mode,
+    }));
+    setAudio((prev) => ({
+      ...prev,
+      normalize: preset.normalize,
+      target_lufs: preset.target_lufs,
+    }));
+    setSubtitleStyle((prev) => ({
+      ...prev,
+      position_y: preset.subtitle_position_y,
+    }));
+    setShowSafeZone(preset.safe_zone);
+  };
+
+  // Smart Auto-Reframe Tracking
+  const handleRunSmartReframe = async () => {
+    if (!project) return;
+    setErrorBanner(null);
+    setIsTrackingReframe(true);
+    try {
+      const targetRatio =
+        adjustments.aspect_ratio === 'original' ? '9:16' : adjustments.aspect_ratio;
+      const res = await runSmartReframe(project.project_id, {
+        aspect_ratio: targetRatio,
+      });
+      setReframeKeyframes(res.keyframes);
+      setReframeMeta({ detector: res.detector_used, faceHits: res.face_hits });
+      setAdjustments((prev) => ({
+        ...prev,
+        aspect_ratio: targetRatio,
+        reframe_mode: 'smart',
+      }));
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Smart Auto-Reframe failed.');
+    } finally {
+      setIsTrackingReframe(false);
+    }
+  };
+
+  // Object Removal Handlers
+  const handleAddRemovalRegion = (points: NormPoint[]) => {
+    if (!project) return;
+    const nextIdx = removalRegions.length + 1;
+    const reg: RemovalRegion = {
+      id: `obj_${Date.now()}`,
+      label: `Object ${nextIdx}`,
+      tool: eraseTool,
+      points,
+      brush_size: eraseBrushSize,
+      start: 0,
+      end: project.duration,
+      method: eraseDefaultMethod,
+      enabled: true,
+    };
+    setRemovalRegions((prev) => [...prev, reg]);
+  };
+
+  const handlePreviewRemovalFrame = async () => {
+    if (!project || removalRegions.length === 0) return;
+    setErrorBanner(null);
+    setIsPreviewingRemoval(true);
+    try {
+      const res = await previewObjectRemoval(project.project_id, {
+        timestamp: currentTime,
+        regions: removalRegions,
+      });
+      setRemovalPreviewUrl(res.preview_url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Could not preview object removal.');
+    } finally {
+      setIsPreviewingRemoval(false);
     }
   };
 
@@ -479,16 +879,27 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-studio-bg text-zinc-100 overflow-hidden">
       <TopBar
         project={project}
+        health={health}
         effectiveDuration={effectiveDuration}
         aspectRatio={adjustments.aspect_ratio}
+        showSafeZone={showSafeZone}
+        saveStatus={saveStatus}
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
-        onAspectRatioChange={(ratio) => setAdjustments((prev) => ({ ...prev, aspect_ratio: ratio }))}
+        onAspectRatioChange={(ratio) =>
+          setAdjustments((prev) => ({ ...prev, aspect_ratio: ratio, export_preset: 'custom' }))
+        }
+        onToggleSafeZone={() => setShowSafeZone((v) => !v)}
+        onOpenProjects={() => {
+          refreshProjects();
+          setShowProjectsDrawer(true);
+        }}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onNewUpload={() => {
           setProject(null);
           setExportResult(null);
+          setEraseDrawMode(false);
         }}
         onOpenExport={() => {
           setExportResult(null);
@@ -518,11 +929,21 @@ export default function App() {
           currentTime={currentTime}
           isPlaying={isPlaying}
           skipCuts={skipCuts}
+          showSafeZone={showSafeZone}
           cutRanges={cutRanges}
           subtitles={subtitles}
           subtitleStyle={subtitleStyle}
           adjustments={adjustments}
           audio={audio}
+          reframeKeyframes={reframeKeyframes}
+          eraseDrawMode={eraseDrawMode}
+          eraseTool={eraseTool}
+          eraseBrushSize={eraseBrushSize}
+          removalRegions={removalRegions}
+          removalPreviewUrl={removalPreviewUrl}
+          onAddRemovalRegion={handleAddRemovalRegion}
+          onClearRemovalPreview={() => setRemovalPreviewUrl(null)}
+          onExitEraseDrawMode={() => setEraseDrawMode(false)}
           onUploadFile={handleUploadFile}
           onRebuildPreview={handleRebuildPreview}
           onTimeUpdate={setCurrentTime}
@@ -533,12 +954,15 @@ export default function App() {
         />
 
         {/* Right Inspector Panel */}
-        <aside className="w-[360px] xl:w-[400px] shrink-0 border-l border-studio-border bg-studio-panel flex flex-col min-h-0">
-          <div className="grid grid-cols-5 border-b border-studio-border shrink-0">
+        <aside className="w-[375px] xl:w-[410px] shrink-0 border-l border-studio-border bg-studio-panel flex flex-col min-h-0">
+          <div className="grid grid-cols-6 border-b border-studio-border shrink-0">
             {TABS.map((tab) => (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  if (tab.id !== 'erase') setEraseDrawMode(false);
+                }}
                 className={`py-2.5 flex flex-col items-center justify-center gap-1 text-[10px] font-medium border-b-2 transition ${
                   activeTab === tab.id
                     ? 'border-cyan-400 text-cyan-400 bg-studio-elevated/50'
@@ -555,11 +979,15 @@ export default function App() {
             {activeTab === 'smart-cut' && (
               <SmartCutTab
                 hasProject={Boolean(project)}
+                mlxAvailable={Boolean(health?.mlx_whisper)}
                 isTranscribing={isTranscribing}
+                transcribeProgress={transcribeProgress}
                 isRescanning={isRescanning}
                 detectedLanguage={detectedLanguage}
+                engineUsed={engineUsed}
                 words={words}
                 silences={silences}
+                retakes={retakes}
                 fillerWords={fillerWords}
                 silenceThresholdDb={silenceThresholdDb}
                 minSilenceDuration={minSilenceDuration}
@@ -581,11 +1009,14 @@ export default function App() {
                   }))
                 }
                 onTranscribe={handleTranscribe}
+                onCancelTranscribe={() => cancelTranscribeRef.current?.()}
                 onRescanCuts={handleRescanCuts}
                 onToggleWordDelete={handleToggleWordDelete}
                 onToggleSilenceDelete={handleToggleSilenceDelete}
+                onToggleRetakeDelete={handleToggleRetakeDelete}
                 onAutoCutFillers={handleAutoCutFillers}
                 onAutoCutSilences={handleAutoCutSilences}
+                onAutoCutRetakes={handleAutoCutRetakes}
                 onRestoreAll={handleRestoreAllCuts}
                 onSeek={handleSeek}
               />
@@ -644,24 +1075,72 @@ export default function App() {
                 hasProject={Boolean(project)}
                 duration={project?.duration || 0}
                 splitParts={splitParts}
+                highlights={highlights}
+                isFindingHighlights={isFindingHighlights}
                 isGeneratingPlan={isGeneratingPlan}
                 isExportingSplits={isExportingSplits}
+                splitExportProgress={splitExportProgress}
                 exportedResult={exportedSplitsResult}
+                onFindHighlights={handleFindHighlights}
+                onUseHighlightsAsSplits={handleUseHighlightsAsSplits}
                 onGeneratePlan={handleGenerateSplitPlan}
                 onUpdatePart={(id, patch) =>
                   setSplitParts((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)))
                 }
                 onDeletePart={(id) => setSplitParts((prev) => prev.filter((p) => p.id !== id))}
                 onExportSplits={handleExportSplits}
+                onCancelExportSplits={() => cancelSplitsRef.current?.()}
                 onSeek={handleSeek}
+              />
+            )}
+
+            {activeTab === 'erase' && (
+              <ObjectEraseTab
+                hasProject={Boolean(project)}
+                duration={project?.duration || 0}
+                currentTime={currentTime}
+                opencvAvailable={Boolean(health?.opencv)}
+                drawMode={eraseDrawMode}
+                activeTool={eraseTool}
+                brushSize={eraseBrushSize}
+                defaultMethod={eraseDefaultMethod}
+                regions={removalRegions}
+                isPreviewing={isPreviewingRemoval}
+                hasPreviewImage={Boolean(removalPreviewUrl)}
+                onToggleDrawMode={setEraseDrawMode}
+                onChangeTool={setEraseTool}
+                onChangeBrushSize={setEraseBrushSize}
+                onChangeDefaultMethod={setEraseDefaultMethod}
+                onUpdateRegion={(id, patch) => {
+                  setRemovalRegions((prev) =>
+                    prev.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+                  );
+                  setRemovalPreviewUrl(null);
+                }}
+                onDeleteRegion={(id) => {
+                  setRemovalRegions((prev) => prev.filter((r) => r.id !== id));
+                  setRemovalPreviewUrl(null);
+                }}
+                onClearAll={() => {
+                  setRemovalRegions([]);
+                  setRemovalPreviewUrl(null);
+                }}
+                onPreviewFrame={handlePreviewRemovalFrame}
+                onClearPreview={() => setRemovalPreviewUrl(null)}
               />
             )}
 
             {activeTab === 'adjust' && (
               <AdjustTab
                 hasProject={Boolean(project)}
+                hardwareEncoder={health?.hardware_encoder || null}
                 adjustments={adjustments}
+                reframeKeyframes={reframeKeyframes}
+                reframeMeta={reframeMeta}
+                isTrackingReframe={isTrackingReframe}
                 onChange={(patch) => setAdjustments((prev) => ({ ...prev, ...patch }))}
+                onApplyPreset={handleApplyPreset}
+                onRunSmartReframe={handleRunSmartReframe}
               />
             )}
 
@@ -697,19 +1176,40 @@ export default function App() {
         />
       )}
 
+      {/* Recent Projects Drawer */}
+      <RecentProjectsDrawer
+        open={showProjectsDrawer}
+        loading={loadingProjects}
+        projects={recentProjects}
+        activeProjectId={project?.project_id || null}
+        onClose={() => setShowProjectsDrawer(false)}
+        onRefresh={refreshProjects}
+        onOpenProject={handleOpenSavedProject}
+        onDeleteProject={handleDeleteSavedProject}
+        onCleanupExports={handleCleanupProjectExports}
+      />
+
       {/* Export Modal */}
       {showExportModal && project && (
         <ExportModal
           project={project}
+          hardwareEncoder={health?.hardware_encoder || null}
           effectiveDuration={effectiveDuration}
           cutCount={cutRanges.length}
           subtitleCount={subtitles.length}
+          removalCount={removalRegions.filter((r) => r.enabled).length}
           subtitleStyle={subtitleStyle}
           adjustments={adjustments}
           isExporting={isExporting}
+          exportProgress={exportProgress}
           result={exportResult}
           onClose={() => setShowExportModal(false)}
+          onApplyPreset={handleApplyPreset}
+          onToggleHardware={(enabled) =>
+            setAdjustments((prev) => ({ ...prev, use_hardware_encoding: enabled }))
+          }
           onExport={handleExportVideo}
+          onCancelExport={() => cancelExportRef.current?.()}
         />
       )}
     </div>
