@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Literal, Optional
 
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
@@ -47,6 +47,7 @@ from models import (
     TranscribeResponse,
 )
 from services.audio_enhancer import HAS_DEEPFILTER, HAS_NOISEREDUCE
+from services.before_after import capture_video_frame_png, render_before_after_video
 from services.fx_processor import preview_fx_frame
 from services.highlights import find_best_highlights
 from services.job_manager import job_manager
@@ -56,7 +57,7 @@ from services.media import (
     generate_thumbnails,
     probe_video,
 )
-from services.motion_engine import SpeedRampSegment, ZoomCue
+from services.motion_engine import SpeedRampSegment, VoiceoverTrack, ZoomCue
 from services.object_remover import HAS_LAMA, HAS_OPENCV, preview_object_removal_frame
 from services.smart_reframe import HAS_MEDIAPIPE, analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
@@ -82,7 +83,7 @@ STYLE_PRESETS_FILE = STORAGE_DIR / "style_presets.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.4.0")
+app = FastAPI(title="CapCut Studio API", version="4.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -116,6 +117,35 @@ class StylePresetPayload(BaseModel):
 class ExportRequestV2(ExportRequest):
     speed_ramps: list[SpeedRampSegment] = Field(default_factory=list)
     zoom_cues: list[ZoomCue] = Field(default_factory=list)
+    voiceover_tracks: list[VoiceoverTrack] = Field(default_factory=list)
+
+
+class CaptureFrameRequest(BaseModel):
+    timestamp: float = Field(default=0.0, ge=0.0)
+    slot: Literal["before", "after"] = "before"
+
+
+class BeforeAfterRenderRequest(BaseModel):
+    before_filename: str
+    after_filename: str
+    mode: Literal["wipe_lr", "wipe_bounce", "split_lr"] = "wipe_lr"
+    duration: float = Field(default=4.0, ge=1.5, le=12.0)
+    fps: int = Field(default=30, ge=24, le=60)
+    aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] = "9:16"
+    resolution: Literal["720p", "1080p", "4k"] = "1080p"
+    before_label: str = "BEFORE"
+    after_label: str = "AFTER"
+    show_labels: bool = True
+    output_name: str = "before_after_reveal"
+
+
+class VoiceoverTranscribeRequest(BaseModel):
+    filename: str
+    start_time: float = Field(default=0.0, ge=0.0)
+    language: Optional[str] = None
+    model_size: str = "large-v3-turbo"
+    engine: str = "auto"
+    max_words_per_cue: int = 4
 
 
 def _utc_now() -> str:
@@ -211,6 +241,25 @@ def _guess_video_mime(path: Path) -> str:
         return "video/quicktime"
     guessed, _ = mimetypes.guess_type(str(path))
     return guessed or "video/mp4"
+
+
+def _probe_audio_duration(audio_path: Path) -> float:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return max(0.1, float(res.stdout.strip() or 0.0))
+    except Exception:
+        return 0.0
 
 
 def _build_project_meta(project_id: str, proj_dir: Path, video_path: Path, display_name: str) -> dict:
@@ -385,11 +434,230 @@ def save_export_to_movies(project_id: str, filename: str) -> dict[str, str]:
     return {"saved_path": str(dest), "folder": str(MOVIES_EXPORT_DIR)}
 
 
+@app.post("/api/projects/{project_id}/voiceover")
+def upload_voiceover_recording(
+    project_id: str,
+    file: UploadFile = File(...),
+    start_time: float = Form(0.0),
+    label: str = Form("Voiceover"),
+) -> dict[str, Any]:
+    proj_dir = _project_dir(project_id)
+    vo_id = f"vo_{uuid.uuid4().hex[:8]}"
+    ext = Path(file.filename or "recording.webm").suffix.lower() or ".webm"
+    raw_path = proj_dir / f"{vo_id}_raw{ext}"
+    wav_filename = f"{vo_id}.wav"
+    wav_path = proj_dir / wav_filename
+
+    with raw_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    ffmpeg_bin = get_ffmpeg_capabilities()["ffmpeg_bin"]
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v", "error",
+                "-i", str(raw_path),
+                "-vn",
+                "-ac", "2",
+                "-ar", "48000",
+                "-c:a", "pcm_s16le",
+                str(wav_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode != 0 or not wav_path.exists():
+            raise RuntimeError(res.stderr.strip() or "Could not convert voiceover audio.")
+    except Exception as exc:
+        wav_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Voiceover processing failed: {exc}") from exc
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+    dur = round(_probe_audio_duration(wav_path), 2)
+    return {
+        "id": vo_id,
+        "label": label.strip() or "Voiceover",
+        "filename": wav_filename,
+        "url": f"/media/{project_id}/{wav_filename}",
+        "start_time": round(max(0.0, float(start_time)), 2),
+        "duration": dur,
+        "volume": 1.0,
+        "mute_original": False,
+        "enabled": True,
+    }
+
+
+@app.post("/api/projects/{project_id}/voiceover/transcribe")
+def transcribe_voiceover_track(project_id: str, req: VoiceoverTranscribeRequest) -> dict[str, Any]:
+    proj_dir = _project_dir(project_id)
+    wav_path = proj_dir / Path(req.filename).name
+    if not wav_path.exists():
+        raise HTTPException(status_code=404, detail="Voiceover file not found.")
+
+    dur = max(0.5, _probe_audio_duration(wav_path))
+    try:
+        result = transcribe_video(
+            video_path=wav_path,
+            duration=dur,
+            language=req.language,
+            model_size=req.model_size,
+            engine=req.engine,
+            vad_mode="db",
+            tight_timestamps=True,
+            filler_words=[],
+            silence_threshold_db=-40.0,
+            min_silence_duration=0.8,
+            padding_seconds=0.1,
+            max_words_per_cue=req.max_words_per_cue,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Voiceover transcription failed: {exc}") from exc
+
+    offset = max(0.0, float(req.start_time))
+    shifted_cues = []
+    for cue in result.get("subtitles", []):
+        c_dict = cue.model_dump() if hasattr(cue, "model_dump") else dict(cue)
+        c_dict["start"] = round(float(c_dict["start"]) + offset, 3)
+        c_dict["end"] = round(float(c_dict["end"]) + offset, 3)
+        shifted_words = []
+        for w in c_dict.get("words", []):
+            w_dict = w.model_dump() if hasattr(w, "model_dump") else dict(w)
+            w_dict["start"] = round(float(w_dict["start"]) + offset, 3)
+            w_dict["end"] = round(float(w_dict["end"]) + offset, 3)
+            shifted_words.append(w_dict)
+        c_dict["words"] = shifted_words
+        shifted_cues.append(c_dict)
+
+    return {
+        "language": result.get("language", "en"),
+        "engine_used": result.get("engine_used", "whisper"),
+        "subtitles": shifted_cues,
+    }
+
+
+@app.post("/api/projects/{project_id}/capture-frame")
+def capture_project_frame(project_id: str, req: CaptureFrameRequest) -> dict[str, Any]:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    video_path = proj_dir / (meta.get("preview_filename") or meta["video_filename"])
+    if not video_path.exists():
+        video_path = proj_dir / meta["video_filename"]
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Video file not found.")
+
+    filename = f"ba_{req.slot}_{uuid.uuid4().hex[:6]}.png"
+    out_png = proj_dir / filename
+    try:
+        dims = capture_video_frame_png(video_path, req.timestamp, out_png)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {
+        "filename": filename,
+        "url": f"/media/{project_id}/{filename}",
+        "width": dims["width"],
+        "height": dims["height"],
+        "timestamp": round(req.timestamp, 2),
+    }
+
+
+@app.post("/api/before-after/upload")
+def upload_before_after_image(
+    file: UploadFile = File(...),
+    slot: str = Form("before"),
+    project_id: Optional[str] = Form(None),
+) -> dict[str, Any]:
+    safe_slot = "after" if slot == "after" else "before"
+    if project_id:
+        target_dir = _project_dir(project_id)
+        media_prefix = f"/media/{Path(project_id).name}"
+    else:
+        target_dir = STORAGE_DIR / "_before_after"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        media_prefix = "/media/_before_after"
+
+    ext = Path(file.filename or "photo.png").suffix.lower() or ".png"
+    filename = f"ba_{safe_slot}_{uuid.uuid4().hex[:6]}{ext}"
+    out_path = target_dir / filename
+    with out_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    return {
+        "filename": filename,
+        "url": f"{media_prefix}/{filename}",
+    }
+
+
+@app.post("/api/before-after/jobs/render")
+def start_before_after_job(
+    req: BeforeAfterRenderRequest,
+    project_id: Optional[str] = None,
+) -> dict[str, str]:
+    if project_id:
+        base_dir = _project_dir(project_id)
+        pid_key = Path(project_id).name
+    else:
+        base_dir = STORAGE_DIR / "_before_after"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        pid_key = "_before_after"
+
+    before_path = base_dir / Path(req.before_filename).name
+    after_path = base_dir / Path(req.after_filename).name
+    if not before_path.exists():
+        alt = STORAGE_DIR / "_before_after" / Path(req.before_filename).name
+        if alt.exists():
+            before_path = alt
+    if not after_path.exists():
+        alt = STORAGE_DIR / "_before_after" / Path(req.after_filename).name
+        if alt.exists():
+            after_path = alt
+
+    if not before_path.exists() or not after_path.exists():
+        raise HTTPException(status_code=404, detail="Before or After image not found.")
+
+    out_dir = base_dir / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in req.output_name).strip("_")
+    filename = f"{safe_name or 'before_after_reveal'}.mp4"
+    out_path = out_dir / filename
+
+    def _run(job_id: str) -> dict[str, Any]:
+        render_before_after_video(
+            before_path=before_path,
+            after_path=after_path,
+            output_video=out_path,
+            mode=req.mode,
+            duration=req.duration,
+            fps=req.fps,
+            aspect_ratio=req.aspect_ratio,
+            resolution=req.resolution,
+            before_label=req.before_label,
+            after_label=req.after_label,
+            show_labels=req.show_labels,
+            job_id=job_id,
+        )
+        saved_movies_path = _copy_to_movies_folder(out_path, filename)
+        return {
+            "filename": filename,
+            "download_url": f"/media/{pid_key}/exports/{filename}",
+            "preview_url": f"/media/{pid_key}/exports/{filename}?v={uuid.uuid4().hex[:6]}",
+            "size_bytes": out_path.stat().st_size,
+            "saved_path": str(saved_movies_path) if saved_movies_path else None,
+        }
+
+    rec = job_manager.launch("before-after", "Rendering Before & After reveal", _run)
+    return {"job_id": rec.job_id}
+
+
 @app.get("/api/projects", response_model=list[ProjectSummary])
 def list_projects() -> list[ProjectSummary]:
     summaries: list[ProjectSummary] = []
     for child in STORAGE_DIR.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name.startswith("_"):
             continue
         meta_path = child / "meta.json"
         if not meta_path.exists():
@@ -762,6 +1030,8 @@ def start_export_job(project_id: str, req: ExportRequestV2) -> dict:
             video_fx=req.video_fx,
             speed_ramps=req.speed_ramps,
             zoom_cues=req.zoom_cues,
+            voiceover_tracks=req.voiceover_tracks,
+            project_dir=proj_dir,
             job_id=job_id,
         )
         saved_movies_path = _copy_to_movies_folder(out_path, filename)
@@ -1020,6 +1290,8 @@ def api_export_video(project_id: str, req: ExportRequestV2) -> dict:
             video_fx=req.video_fx,
             speed_ramps=req.speed_ramps,
             zoom_cues=req.zoom_cues,
+            voiceover_tracks=req.voiceover_tracks,
+            project_dir=proj_dir,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -29,6 +29,17 @@ class ZoomCue(BaseModel):
     enabled: bool = True
 
 
+class VoiceoverTrack(BaseModel):
+    id: str
+    label: str = "Voiceover"
+    filename: str
+    start_time: float = Field(default=0.0, ge=0.0)
+    duration: float = Field(default=0.0, ge=0.0)
+    volume: float = Field(default=1.0, ge=0.0, le=2.5)
+    mute_original: bool = False
+    enabled: bool = True
+
+
 def split_keep_ranges_with_ramps(
     keep_ranges: list[TimeRange],
     speed_ramps: Optional[list[SpeedRampSegment]],

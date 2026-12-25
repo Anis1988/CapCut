@@ -30,6 +30,7 @@ from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with
 from services.media import probe_video
 from services.motion_engine import (
     SpeedRampSegment,
+    VoiceoverTrack,
     ZoomCue,
     build_zoompan_filter,
     remap_subtitles_with_pieces,
@@ -557,7 +558,6 @@ def _extract_trimmed_intermediate(
     high_prec: bool,
     job_id: Optional[str],
 ) -> Path:
-    """Pre-trims to active keep_ranges so AI FX / object removal skips deleted spans & saves SSD churn."""
     parts: list[str] = []
     inputs: list[str] = []
     for idx, seg in enumerate(keep_ranges):
@@ -618,6 +618,8 @@ def render_video(
     video_fx: Optional[VideoFxSettings] = None,
     speed_ramps: Optional[list[SpeedRampSegment]] = None,
     zoom_cues: Optional[list[ZoomCue]] = None,
+    voiceover_tracks: Optional[list[VoiceoverTrack]] = None,
+    project_dir: Optional[Path] = None,
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
     progress_end: float = 100.0,
@@ -653,6 +655,16 @@ def render_video(
     active_ramps = [r for r in (speed_ramps or []) if r.enabled and r.end > r.start + 0.05]
     active_zooms = [z for z in (zoom_cues or []) if z.enabled and z.end > z.start + 0.08 and z.scale > 1.02]
 
+    vo_base_dir = project_dir if project_dir is not None else input_video.parent
+    resolved_vos: list[tuple[VoiceoverTrack, Path]] = []
+    for vo in (voiceover_tracks or []):
+        if not vo.enabled or not vo.filename:
+            continue
+        vp = vo_base_dir / Path(vo.filename).name
+        if vp.exists():
+            resolved_vos.append((vo, vp))
+    mute_orig_by_vo = any(vo.mute_original for vo, _ in resolved_vos)
+
     effective_input = input_video
     temp_trimmed_path: Optional[Path] = None
     temp_inpaint_path: Optional[Path] = None
@@ -665,7 +677,6 @@ def render_video(
     do_fx = bool(has_active_fx(video_fx) and HAS_OPENCV and not skip_fx_pass)
     active_keep_ranges = keep_ranges
 
-    # For long/cut videos without timeline-bound ramps/zooms, pre-trim to active spans before heavy AI passes
     total_span = max(0.1, w_end - window_start)
     kept_span = sum(r.end - r.start for r in keep_ranges)
     if (
@@ -735,6 +746,7 @@ def render_video(
 
     use_external_denoise = bool(
         has_audio
+        and not mute_orig_by_vo
         and audio.denoise
         and audio.denoise_mode in ("neural", "studio")
         and (HAS_NOISEREDUCE or HAS_DEEPFILTER)
@@ -766,6 +778,11 @@ def render_video(
         music_idx = next_idx
         next_idx += 1
 
+    vo_input_indices: list[tuple[VoiceoverTrack, Path, int]] = []
+    for vo, vp in resolved_vos:
+        vo_input_indices.append((vo, vp, next_idx))
+        next_idx += 1
+
     audio_src_ref = f"{clean_audio_idx}:a" if clean_audio_idx is not None else "0:a"
 
     out_w, out_h = _resolve_target_dimensions(src_width, src_height, adjustments.aspect_ratio, resolution)
@@ -791,6 +808,7 @@ def render_video(
     n_segs = len(active_keep_ranges)
     ramp_pieces = split_keep_ranges_with_ramps(active_keep_ranges, active_ramps, global_speed=speed)
     used_piecewise_ramps = bool(active_ramps and ramp_pieces)
+    include_orig_audio = bool(has_audio and not mute_orig_by_vo)
 
     src_v_label = "0:v"
     v_pre: list[str] = []
@@ -821,7 +839,7 @@ def render_video(
                 f"[{src_v_label}]trim=start={p_start:.4f}:end={p_end:.4f}{punch},setpts={pts_expr}[v{idx}]"
             )
             concat_inputs.append(f"[v{idx}]")
-            if has_audio:
+            if include_orig_audio:
                 if p["mute_audio"]:
                     filter_parts.append(
                         f"anullsrc=r=48000:cl=stereo,atrim=duration={p_out_dur:.4f},asetpts=PTS-STARTPTS[a{idx}]"
@@ -842,7 +860,7 @@ def render_video(
                     filter_parts.append(f"[{audio_src_ref}]{','.join(a_seg_parts)}[a{idx}]")
                 concat_inputs.append(f"[a{idx}]")
 
-        if has_audio:
+        if include_orig_audio:
             filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ramp_pieces)}:v=1:a=1[vcat][acat]")
         else:
             filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(ramp_pieces)}:v=1:a=0[vcat]")
@@ -853,7 +871,7 @@ def render_video(
             filter_parts.append(
                 f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
             )
-            if has_audio:
+            if include_orig_audio:
                 filter_parts.append(
                     f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
                 )
@@ -865,7 +883,7 @@ def render_video(
                     f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
                     f"fps={norm_fps},format={working_pix_fmt},settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
                 )
-                if has_audio:
+                if include_orig_audio:
                     filter_parts.append(
                         f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
                     )
@@ -885,7 +903,7 @@ def render_video(
                     filter_parts.append(
                         f"[{v_prev}][v{idx}]xfade=transition=fade:duration={d:.4f}:offset={offset:.4f}[{v_out}]"
                     )
-                    if has_audio:
+                    if include_orig_audio:
                         filter_parts.append(
                             f"[{a_prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{a_out}]"
                         )
@@ -893,7 +911,7 @@ def render_video(
                     join_overlaps.append(d)
                 else:
                     filter_parts.append(f"[{v_prev}][v{idx}]concat=n=2:v=1:a=0[{v_out}]")
-                    if has_audio:
+                    if include_orig_audio:
                         filter_parts.append(f"[{a_prev}][a{idx}]concat=n=2:v=0:a=1[{a_out}]")
                     running_dur = running_dur + seg_dur
                     join_overlaps.append(0.0)
@@ -902,7 +920,7 @@ def render_video(
                 a_prev = a_out
 
             total_pre_speed = running_dur
-        elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
+        elif cut_style == "seamless" and include_orig_audio and crossfade_sec >= 0.012:
             v_inputs: list[str] = []
             for idx, seg in enumerate(active_keep_ranges):
                 punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
@@ -922,7 +940,7 @@ def render_video(
                     f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
                 )
                 concat_inputs_std.append(f"[v{idx}]")
-                if has_audio:
+                if include_orig_audio:
                     declick = min(0.008, seg_dur / 4.0)
                     if declick >= 0.003:
                         fade_out_st = max(0.0, seg_dur - declick)
@@ -936,7 +954,7 @@ def render_video(
                         )
                     concat_inputs_std.append(f"[a{idx}]")
 
-            if has_audio:
+            if include_orig_audio:
                 filter_parts.append(f"{''.join(concat_inputs_std)}concat=n={n_segs}:v=1:a=1[vcat][acat]")
             else:
                 filter_parts.append(f"{''.join(concat_inputs_std)}concat=n={n_segs}:v=1:a=0[vcat]")
@@ -982,7 +1000,6 @@ def render_video(
         )
         v_label = "vref"
 
-    # Click-to-Zoom Close-Ups (smooth cosine-eased focal zoom applied before subtitles)
     if active_zooms:
         mapped_zooms = remap_zoom_cues_to_output(
             active_zooms, ramp_pieces, join_overlaps=join_overlaps or None
@@ -1044,7 +1061,7 @@ def render_video(
         v_label = "vsub"
 
     a_label: Optional[str] = None
-    if has_audio:
+    if include_orig_audio:
         a_chain: list[str] = []
         if not used_piecewise_ramps and abs(speed - 1.0) > 0.01:
             a_chain.append(_build_atempo_chain(speed))
@@ -1081,6 +1098,50 @@ def render_video(
             a_label = "amain"
         else:
             a_label = "acat"
+
+    # Mix recorded Voiceover Tracks (auto-polished with denoise + vocal EQ + loudness)
+    if vo_input_indices:
+        vo_labels: list[str] = []
+        for idx, (vo, _vp, inp_idx) in enumerate(vo_input_indices):
+            delay_ms = max(0, int(round(vo.start_time * 1000.0)))
+            vo_chain = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+            if audio.denoise:
+                vo_chain.append("afftdn=nf=-25")
+            if audio.vocal_polish:
+                vo_chain.extend(build_vocal_polish_filters())
+            if audio.normalize:
+                target_i = max(-24.0, min(-10.0, float(audio.target_lufs)))
+                vo_chain.append(f"loudnorm=I={target_i:.1f}:TP=-1.5:LRA=11")
+            if abs(vo.volume - 1.0) > 0.01:
+                vo_chain.append(f"volume={vo.volume:.2f}")
+            if delay_ms > 0:
+                vo_chain.append(f"adelay={delay_ms}|{delay_ms}")
+            vo_chain.append(f"apad=whole_dur={effective_duration:.3f}")
+            vo_chain.append(f"atrim=start=0:end={effective_duration:.3f}")
+            vo_chain.append("asetpts=PTS-STARTPTS")
+            lbl = f"avo{idx}"
+            filter_parts.append(f"[{inp_idx}:a]{','.join(vo_chain)}[{lbl}]")
+            vo_labels.append(lbl)
+
+        if len(vo_labels) == 1:
+            vo_combined = vo_labels[0]
+        else:
+            inputs_str = "".join(f"[{l}]" for l in vo_labels)
+            filter_parts.append(
+                f"{inputs_str}amix=inputs={len(vo_labels)}:duration=longest:dropout_transition=1:normalize=0[avomix]"
+            )
+            vo_combined = "avomix"
+
+        if a_label:
+            filter_parts.append(
+                f"[{a_label}]aformat=sample_rates=48000:channel_layouts=stereo[aorig_pad]"
+            )
+            filter_parts.append(
+                f"[aorig_pad][{vo_combined}]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[avoice_all]"
+            )
+            a_label = "avoice_all"
+        else:
+            a_label = vo_combined
 
     if use_music and music_idx is not None:
         filter_parts.append(
@@ -1138,6 +1199,8 @@ def render_video(
             c.extend(["-i", str(temp_denoised_wav)])
         if use_music and music_path is not None:
             c.extend(["-stream_loop", "-1", "-i", str(music_path)])
+        for _vo, vp, _inp_idx in vo_input_indices:
+            c.extend(["-i", str(vp)])
         if png_manifest_path is not None:
             c.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
 
