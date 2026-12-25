@@ -33,6 +33,7 @@ from models import (
     TranscribeRequest,
     TranscribeResponse,
 )
+from services.audio_enhancer import HAS_NOISEREDUCE
 from services.highlights import find_best_highlights
 from services.job_manager import job_manager
 from services.media import (
@@ -41,17 +42,19 @@ from services.media import (
     generate_thumbnails,
     probe_video,
 )
-from services.object_remover import HAS_OPENCV, preview_object_removal_frame
-from services.smart_reframe import analyze_smart_reframe
+from services.object_remover import HAS_LAMA, HAS_OPENCV, preview_object_removal_frame
+from services.smart_reframe import HAS_MEDIAPIPE, analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
 from services.subtitle_engine import compute_keep_ranges, generate_srt, generate_vtt, remap_subtitles
 from services.transcriber import (
     HAS_MLX_WHISPER,
+    HAS_PARAKEET_MLX,
     detect_filler_words,
     detect_retakes,
     detect_silences,
     transcribe_video,
 )
+from services.vad import HAS_SILERO_VAD
 from services.video_processor import get_ffmpeg_capabilities, render_video
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -60,7 +63,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="2.0.0")
+app = FastAPI(title="CapCut Studio API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -136,13 +139,14 @@ def health() -> dict:
         "hardware_encoder": caps["hardware_encoder"],
         "subtitle_backend": caps["subtitle_backend"],
         "mlx_whisper": HAS_MLX_WHISPER,
+        "parakeet_mlx": HAS_PARAKEET_MLX,
+        "silero_vad": HAS_SILERO_VAD,
         "opencv": HAS_OPENCV,
+        "lama_inpainting": HAS_LAMA,
+        "mediapipe": HAS_MEDIAPIPE,
+        "noisereduce": HAS_NOISEREDUCE,
     }
 
-
-# ---------------------------------------------------------------------------
-# Recent Projects & Auto-Save Persistence
-# ---------------------------------------------------------------------------
 
 @app.get("/api/projects", response_model=list[ProjectSummary])
 def list_projects() -> list[ProjectSummary]:
@@ -188,7 +192,6 @@ def list_projects() -> list[ProjectSummary]:
 @app.get("/api/projects/{project_id}")
 def get_project_with_state(project_id: str) -> dict:
     meta = _load_meta(project_id)
-    # Ensure older projects saved before /stream still use the Chrome-safe range streamer
     if not str(meta.get("video_url", "")).startswith("/api/projects/"):
         meta["video_url"] = f"/api/projects/{project_id}/stream"
     state_path = _project_dir(project_id) / "state.json"
@@ -235,10 +238,6 @@ def cleanup_project_exports(project_id: str) -> dict:
         shutil.rmtree(exports_dir, ignore_errors=True)
     return {"freed_bytes": freed}
 
-
-# ---------------------------------------------------------------------------
-# Upload & Byte-Range Video Streaming
-# ---------------------------------------------------------------------------
 
 @app.post("/api/projects/upload", response_model=ProjectMetadata)
 def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
@@ -292,7 +291,6 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
 
 @app.api_route("/api/projects/{project_id}/stream", methods=["GET", "HEAD"])
 def stream_project_video(project_id: str, request: Request) -> Response:
-    """Explicit HTTP 206 byte-range streamer compatible with both Chrome and Safari."""
     meta = _load_meta(project_id)
     proj_dir = _project_dir(project_id)
     preview_name = meta.get("preview_filename") or meta["video_filename"]
@@ -397,10 +395,6 @@ def upload_background_music(project_id: str, file: UploadFile = File(...)) -> di
     }
 
 
-# ---------------------------------------------------------------------------
-# SSE Live Progress Jobs + Instant Cancel
-# ---------------------------------------------------------------------------
-
 @app.get("/api/jobs/{job_id}")
 def get_job_status(job_id: str) -> dict:
     rec = job_manager.get(job_id)
@@ -444,6 +438,7 @@ def start_transcribe_job(project_id: str, req: TranscribeRequest) -> dict:
             language=req.language,
             model_size=req.model_size,
             engine=req.engine,
+            vad_mode=req.vad_mode,
             filler_words=req.filler_words,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_duration=req.min_silence_duration,
@@ -538,10 +533,6 @@ def start_export_splits_job(project_id: str, req: ExportSplitsRequest) -> dict:
     return {"job_id": rec.job_id}
 
 
-# ---------------------------------------------------------------------------
-# AI Highlights, Smart Auto-Reframe & Object Removal Preview
-# ---------------------------------------------------------------------------
-
 @app.post("/api/projects/{project_id}/highlights", response_model=HighlightResponse)
 def api_find_highlights(project_id: str, req: HighlightRequest) -> HighlightResponse:
     meta = _load_meta(project_id)
@@ -590,7 +581,6 @@ def api_preview_removal(project_id: str, req: RemovalPreviewRequest) -> dict:
 
     out_name = f"removal_preview_{uuid.uuid4().hex[:6]}.png"
     out_png = proj_dir / out_name
-    # Remove previous removal preview pngs to keep storage clean
     for old in proj_dir.glob("removal_preview_*.png"):
         old.unlink(missing_ok=True)
 
@@ -601,10 +591,6 @@ def api_preview_removal(project_id: str, req: RemovalPreviewRequest) -> dict:
 
     return {"preview_url": f"/media/{project_id}/{out_name}"}
 
-
-# ---------------------------------------------------------------------------
-# Direct Synchronous Endpoints (retained for convenience & direct calls)
-# ---------------------------------------------------------------------------
 
 @app.post("/api/projects/{project_id}/transcribe", response_model=TranscribeResponse)
 def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeResponse:
@@ -618,6 +604,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeRespons
             language=req.language,
             model_size=req.model_size,
             engine=req.engine,
+            vad_mode=req.vad_mode,
             filler_words=req.filler_words,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_duration=req.min_silence_duration,
@@ -637,9 +624,10 @@ def api_detect_cuts(project_id: str, req: DetectCutsRequest) -> DetectCutsRespon
 
     updated_words = detect_filler_words(req.words, req.filler_words)
     updated_words, retakes = detect_retakes(updated_words)
-    silences = detect_silences(
+    silences, vad_used = detect_silences(
         video_path=video_path,
         duration=meta["duration"],
+        vad_mode=req.vad_mode,
         threshold_db=req.silence_threshold_db,
         min_silence_duration=req.min_silence_duration,
         padding_seconds=req.padding_seconds,
@@ -653,6 +641,7 @@ def api_detect_cuts(project_id: str, req: DetectCutsRequest) -> DetectCutsRespon
         words=updated_words,
         silences=silences,
         retakes=retakes,
+        vad_used=vad_used,
         filler_count=sum(1 for w in updated_words if w.is_filler),
         silence_count=len(silences),
         retake_count=len(retakes),

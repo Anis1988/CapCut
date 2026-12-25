@@ -11,6 +11,22 @@ HAS_OPENCV = (
     importlib.util.find_spec("cv2") is not None
     and importlib.util.find_spec("numpy") is not None
 )
+HAS_MEDIAPIPE = importlib.util.find_spec("mediapipe") is not None
+
+
+def _create_mediapipe_face_detector() -> Any:
+    if not HAS_MEDIAPIPE:
+        return None
+    try:
+        import mediapipe as mp  # type: ignore
+
+        if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection"):
+            return mp.solutions.face_detection.FaceDetection(
+                model_selection=1, min_detection_confidence=0.45
+            )
+    except Exception:
+        pass
+    return None
 
 
 def analyze_smart_reframe(
@@ -21,8 +37,8 @@ def analyze_smart_reframe(
     sample_interval: float = 0.6,
 ) -> tuple[list[ReframeKeyframe], str, int]:
     """
-    Tracks speaker faces (Haar cascade) with motion/edge saliency fallback to keep
-    the main subject centered when reframing 16:9 -> 9:16 / 1:1 / 4:5.
+    Tracks speaker faces (MediaPipe BlazeFace when available, else multi-angle OpenCV
+    frontal + profile cascades) with motion/edge saliency fallback for overhead shots.
     """
     if duration <= 0.2:
         return [ReframeKeyframe(t=0.0, x=0.5, y=0.5, source="center")], "center", 0
@@ -56,50 +72,88 @@ def analyze_smart_reframe(
     if not raw or len(raw) < frame_bytes:
         return [ReframeKeyframe(t=0.0, x=0.5, y=0.5, source="center")], "center", 0
 
-    cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(str(cascade_path)) if cascade_path.exists() else None
+    mp_detector = _create_mediapipe_face_detector()
+    frontal_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    profile_path = Path(cv2.data.haarcascades) / "haarcascade_profileface.xml"
+    frontal_cascade = cv2.CascadeClassifier(str(frontal_path)) if frontal_path.exists() else None
+    profile_cascade = cv2.CascadeClassifier(str(profile_path)) if profile_path.exists() else None
 
     num_frames = len(raw) // frame_bytes
     raw_points: list[tuple[float, float, float, str]] = []
     prev_gray: Optional[Any] = None
     face_hits = 0
 
-    for idx in range(num_frames):
-        chunk = raw[idx * frame_bytes : (idx + 1) * frame_bytes]
-        frame = np.frombuffer(chunk, dtype=np.uint8).reshape((small_h, small_w, 3))
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        t = round(min(duration, idx / sample_fps), 2)
+    try:
+        for idx in range(num_frames):
+            chunk = raw[idx * frame_bytes : (idx + 1) * frame_bytes]
+            frame = np.frombuffer(chunk, dtype=np.uint8).reshape((small_h, small_w, 3))
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            t = round(min(duration, idx / sample_fps), 2)
 
-        cx, cy, src = 0.5, 0.5, "center"
+            cx, cy, src = 0.5, 0.5, "center"
 
-        if face_cascade is not None:
-            faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
-            if len(faces) > 0:
-                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-                cx = (fx + fw * 0.5) / small_w
-                cy = (fy + fh * 0.48) / small_h
-                src = "face"
-                face_hits += 1
+            # 1. MediaPipe BlazeFace (handles angled/tilted/side faces cleanly)
+            if mp_detector is not None:
+                try:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    res = mp_detector.process(rgb)
+                    detections = getattr(res, "detections", None) or []
+                    if detections:
+                        best = max(
+                            detections,
+                            key=lambda d: d.location_data.relative_bounding_box.width
+                            * d.location_data.relative_bounding_box.height,
+                        )
+                        bb = best.location_data.relative_bounding_box
+                        cx = float(bb.xmin + bb.width * 0.5)
+                        cy = float(bb.ymin + bb.height * 0.45)
+                        src = "face"
+                        face_hits += 1
+                except Exception:
+                    pass
 
-        if src == "center":
-            if prev_gray is not None:
-                diff = cv2.absdiff(gray, prev_gray)
-                _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
-                m = cv2.moments(thresh)
-                if m["m00"] > 255 * 35:
-                    cx = float(m["m10"] / m["m00"]) / small_w
-                    cy = float(m["m01"] / m["m00"]) / small_h
-                    src = "motion"
+            # 2. Multi-angle OpenCV Haar fallback (frontal + profile)
+            if src == "center" and frontal_cascade is not None:
+                faces = frontal_cascade.detectMultiScale(
+                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(26, 26)
+                )
+                if len(faces) == 0 and profile_cascade is not None:
+                    faces = profile_cascade.detectMultiScale(
+                        gray, scaleFactor=1.15, minNeighbors=4, minSize=(26, 26)
+                    )
+                if len(faces) > 0:
+                    fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+                    cx = (fx + fw * 0.5) / small_w
+                    cy = (fy + fh * 0.48) / small_h
+                    src = "face"
+                    face_hits += 1
+
+            # 3. Motion / Edge saliency fallback (cooking / hands / product demos)
             if src == "center":
-                edges = cv2.Canny(gray, 60, 150)
-                m = cv2.moments(edges)
-                if m["m00"] > 255 * 80:
-                    cx = float(m["m10"] / m["m00"]) / small_w
-                    cy = float(m["m01"] / m["m00"]) / small_h
-                    src = "motion"
+                if prev_gray is not None:
+                    diff = cv2.absdiff(gray, prev_gray)
+                    _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+                    m = cv2.moments(thresh)
+                    if m["m00"] > 255 * 35:
+                        cx = float(m["m10"] / m["m00"]) / small_w
+                        cy = float(m["m01"] / m["m00"]) / small_h
+                        src = "motion"
+                if src == "center":
+                    edges = cv2.Canny(gray, 60, 150)
+                    m = cv2.moments(edges)
+                    if m["m00"] > 255 * 80:
+                        cx = float(m["m10"] / m["m00"]) / small_w
+                        cy = float(m["m01"] / m["m00"]) / small_h
+                        src = "motion"
 
-        prev_gray = gray
-        raw_points.append((t, max(0.15, min(0.85, cx)), max(0.15, min(0.85, cy)), src))
+            prev_gray = gray
+            raw_points.append((t, max(0.15, min(0.85, cx)), max(0.15, min(0.85, cy)), src))
+    finally:
+        if mp_detector is not None:
+            try:
+                mp_detector.close()
+            except Exception:
+                pass
 
     alpha = 0.22
     xs = [p[1] for p in raw_points]
@@ -138,7 +192,12 @@ def analyze_smart_reframe(
             )
         )
 
-    detector_used = "opencv-face+motion" if face_hits > 0 else "opencv-motion-saliency"
+    if mp_detector is not None and face_hits > 0:
+        detector_used = "mediapipe-blazeface"
+    elif face_hits > 0:
+        detector_used = "opencv-face+motion"
+    else:
+        detector_used = "opencv-motion-saliency"
     return keyframes, detector_used, face_hits
 
 
@@ -147,10 +206,6 @@ def build_smart_crop_expr(
     axis: str,
     max_offset_expr: str,
 ) -> str:
-    """
-    Builds a smooth piecewise-linear FFmpeg crop expression for x or y using
-    normalized subject center keyframes (0.0-1.0) clamped to [0, max_offset].
-    """
     if not keyframes:
         return f"({max_offset_expr})/2"
 

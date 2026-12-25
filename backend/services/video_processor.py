@@ -15,13 +15,15 @@ from models import (
     TimeRange,
     VideoAdjustments,
 )
+from services.audio_enhancer import HAS_NOISEREDUCE, isolate_voice_studio
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
 from services.object_remover import (
+    HAS_LAMA,
     HAS_OPENCV,
     apply_object_removal_pass,
     build_ffmpeg_delogo_filters,
 )
-from services.smart_reframe import build_smart_crop_expr
+from services.smart_reframe import HAS_MEDIAPIPE, build_smart_crop_expr
 from services.subtitle_engine import compute_keep_ranges, remap_subtitles, write_ass_file
 from services.subtitle_renderer import build_png_subtitle_concat
 
@@ -42,7 +44,6 @@ def _binary_has_libass(ffmpeg_bin: str) -> bool:
 
 
 def _probe_hardware_encoder(ffmpeg_bin: str) -> Optional[str]:
-    """Tests candidate GPU H.264 encoders on a 0.1s synthetic frame so we only pick a working GPU encoder."""
     try:
         enc_out = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-encoders"],
@@ -98,11 +99,6 @@ def _detect_filter_flag_for_bin(ffmpeg_bin: str) -> str:
 
 
 def get_ffmpeg_capabilities() -> dict:
-    """
-    Resolves the best available FFmpeg binary, detects GPU hardware encoding
-    (Apple Silicon h264_videotoolbox / NVENC / QSV), checks libass, and selects
-    the right filter_complex file flag.
-    """
     global _FFMPEG_INFO_CACHE
     if _FFMPEG_INFO_CACHE is not None:
         return _FFMPEG_INFO_CACHE
@@ -130,6 +126,9 @@ def get_ffmpeg_capabilities() -> dict:
         "subtitle_backend": "libass" if has_libass else "pillow_overlay",
         "hardware_encoder": hw_encoder,
         "opencv_available": HAS_OPENCV,
+        "lama_available": HAS_LAMA,
+        "mediapipe_available": HAS_MEDIAPIPE,
+        "noisereduce_available": HAS_NOISEREDUCE,
     }
     return _FFMPEG_INFO_CACHE
 
@@ -258,11 +257,14 @@ def _build_seamless_audio_chain(
     duration: float,
     crossfade_sec: float,
     filter_parts: list[str],
+    audio_src_ref: str = "0:a",
 ) -> str:
     n_segs = len(keep_ranges)
     if n_segs == 1:
         seg = keep_ranges[0]
-        filter_parts.append(f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]")
+        filter_parts.append(
+            f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
+        )
         return "acat"
 
     half_overlaps: list[float] = []
@@ -281,7 +283,7 @@ def _build_seamless_audio_chain(
         a_start = max(0.0, seg.start - left_pad)
         a_end = min(duration, seg.end + right_pad)
         filter_parts.append(
-            f"[0:a]atrim=start={a_start:.4f}:end={a_end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+            f"[{audio_src_ref}]atrim=start={a_start:.4f}:end={a_end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
         )
 
     prev = "a0"
@@ -324,11 +326,6 @@ def render_video(
     on_fraction: Optional[Callable[[float, str], None]] = None,
     skip_inpaint_pass: bool = False,
 ) -> Path:
-    """
-    Renders an edited video with GPU hardware encoding (Apple Silicon VideoToolbox),
-    live progress/cancel support, object removal, smart auto-reframe, seamless cuts,
-    color grading, loudness normalization, and synced subtitles.
-    """
     caps = get_ffmpeg_capabilities()
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
@@ -341,7 +338,7 @@ def render_video(
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
 
-    # Optional OpenCV inpainting pre-pass for circled/brushed object removal
+    # Optional Big-LaMa / OpenCV object removal pre-pass
     regions = removal_regions or []
     active_inpaint = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
     active_delogo = [
@@ -350,6 +347,7 @@ def render_video(
 
     effective_input = input_video
     temp_inpaint_path: Optional[Path] = None
+    temp_denoised_wav: Optional[Path] = None
     render_p_start = progress_start
 
     if active_inpaint and HAS_OPENCV and not skip_inpaint_pass:
@@ -366,6 +364,37 @@ def render_video(
         )
         render_p_start = mid_progress
 
+    # Optional Studio Voice Isolation via noisereduce (spectral gating)
+    use_studio_denoise = bool(has_audio and audio.denoise and audio.denoise_mode == "studio" and HAS_NOISEREDUCE)
+    if use_studio_denoise:
+        candidate_wav = output_video.with_suffix(".clean.wav")
+        cleaned_wav = isolate_voice_studio(
+            input_video=effective_input,
+            out_wav=candidate_wav,
+            ffmpeg_bin=ffmpeg_bin,
+            strength=audio.denoise_strength,
+            job_id=job_id,
+        )
+        if cleaned_wav is not None and cleaned_wav.exists():
+            temp_denoised_wav = cleaned_wav
+        else:
+            use_studio_denoise = False
+
+    # Input stream indices (dynamic to support optional cleaned audio, music, PNG subtitles)
+    next_idx = 1
+    clean_audio_idx: Optional[int] = None
+    if temp_denoised_wav is not None:
+        clean_audio_idx = next_idx
+        next_idx += 1
+
+    use_music = music_path is not None and music_path.exists()
+    music_idx: Optional[int] = None
+    if use_music:
+        music_idx = next_idx
+        next_idx += 1
+
+    audio_src_ref = f"{clean_audio_idx}:a" if clean_audio_idx is not None else "0:a"
+
     out_w, out_h = _resolve_target_dimensions(src_width, src_height, adjustments.aspect_ratio, resolution)
     speed = max(0.25, min(4.0, adjustments.speed))
     cut_style = adjustments.cut_style
@@ -375,7 +404,6 @@ def render_video(
     join_overlaps: list[float] = []
     n_segs = len(keep_ranges)
 
-    # Pure-FFmpeg delogo pass on [0:v] when requested or when OpenCV is unavailable
     src_v_label = "0:v"
     if active_delogo:
         delogo_filters = build_ffmpeg_delogo_filters(active_delogo, src_width, src_height)
@@ -390,7 +418,7 @@ def render_video(
         )
         if has_audio:
             filter_parts.append(
-                f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
+                f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[acat]"
             )
         total_pre_speed = seg.end - seg.start
     elif cut_style == "dissolve" and crossfade_sec >= 0.03:
@@ -402,7 +430,7 @@ def render_video(
             )
             if has_audio:
                 filter_parts.append(
-                    f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
                 )
 
         v_prev = "v0"
@@ -445,7 +473,7 @@ def render_video(
             )
             v_inputs.append(f"[v{idx}]")
         filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-        _build_seamless_audio_chain(keep_ranges, duration, crossfade_sec, filter_parts)
+        _build_seamless_audio_chain(keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
         total_pre_speed = sum(r.end - r.start for r in keep_ranges)
     else:
         concat_inputs: list[str] = []
@@ -460,12 +488,12 @@ def render_video(
                 if declick >= 0.003:
                     fade_out_st = max(0.0, seg_dur - declick)
                     filter_parts.append(
-                        f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS,"
+                        f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS,"
                         f"afade=t=in:st=0:d={declick:.4f},afade=t=out:st={fade_out_st:.4f}:d={declick:.4f}[a{idx}]"
                     )
                 else:
                     filter_parts.append(
-                        f"[0:a]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                        f"[{audio_src_ref}]atrim=start={seg.start:.4f}:end={seg.end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
                     )
                 concat_inputs.append(f"[a{idx}]")
 
@@ -478,12 +506,10 @@ def render_video(
     effective_duration = total_pre_speed / speed
     v_label = "vcat"
 
-    # Speed adjustment
     if abs(speed - 1.0) > 0.01:
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
-    # Aspect ratio / Smart Auto-Reframe
     if adjustments.reframe_mode == "blur" and adjustments.aspect_ratio != "original":
         filter_parts.append(f"[{v_label}]split=2[vbg_in][vfg_in]")
         filter_parts.append(
@@ -516,7 +542,6 @@ def render_video(
         )
         v_label = "vref"
 
-    # Color adjustments & fades
     v_post: list[str] = _color_filter_chain(adjustments)
 
     if adjustments.fade_in > 0.05:
@@ -525,8 +550,6 @@ def render_video(
         st_out = max(0.0, effective_duration - adjustments.fade_out)
         v_post.append(f"fade=t=out:st={st_out:.2f}:d={adjustments.fade_out:.2f}")
 
-    # Subtitle burn-in preparation
-    use_music = music_path is not None and music_path.exists()
     ass_path: Optional[Path] = None
     png_sub_dir: Optional[Path] = None
     png_manifest_path: Optional[Path] = None
@@ -554,19 +577,20 @@ def render_video(
         v_label = "vout"
 
     if png_manifest_path is not None:
-        sub_input_idx = 2 if use_music else 1
+        sub_input_idx = next_idx
+        next_idx += 1
         filter_parts.append(
             f"[{v_label}][{sub_input_idx}:v]overlay=x=0:y={png_overlay_y}:eof_action=pass[vsub]"
         )
         v_label = "vsub"
 
-    # Audio pipeline
     a_label: Optional[str] = None
     if has_audio:
         a_chain: list[str] = []
         if abs(speed - 1.0) > 0.01:
             a_chain.append(_build_atempo_chain(speed))
-        if audio.denoise:
+        # Apply FFmpeg afftdn only when denoise is requested and studio noisereduce wasn't already run
+        if audio.denoise and not use_studio_denoise:
             a_chain.append("afftdn=nf=-25")
         if audio.normalize:
             target_i = max(-24.0, min(-10.0, float(audio.target_lufs)))
@@ -585,9 +609,9 @@ def render_video(
         else:
             a_label = "acat"
 
-    if use_music:
+    if use_music and music_idx is not None:
         filter_parts.append(
-            f"[1:a]atrim=start=0:end={effective_duration:.3f},asetpts=PTS-STARTPTS,"
+            f"[{music_idx}:a]atrim=start=0:end={effective_duration:.3f},asetpts=PTS-STARTPTS,"
             f"volume={audio.music_volume:.2f}[abgm]"
         )
         if a_label:
@@ -601,7 +625,9 @@ def render_video(
 
     def _build_cmd(use_hw_flag: bool) -> list[str]:
         c = [ffmpeg_bin, "-y", "-v", "error", "-i", str(effective_input)]
-        if use_music:
+        if temp_denoised_wav is not None:
+            c.extend(["-i", str(temp_denoised_wav)])
+        if use_music and music_path is not None:
             c.extend(["-stream_loop", "-1", "-i", str(music_path)])
         if png_manifest_path is not None:
             c.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
@@ -636,7 +662,6 @@ def render_video(
         except RuntimeError:
             if not use_hw:
                 raise
-            # Graceful fallback to libx264 if hardware encoder hits an unusual frame/dimension edge case
             job_manager.update(
                 job_id,
                 stage="Retrying with CPU (libx264)",
@@ -659,5 +684,7 @@ def render_video(
             shutil.rmtree(png_sub_dir, ignore_errors=True)
         if temp_inpaint_path and temp_inpaint_path.exists():
             temp_inpaint_path.unlink(missing_ok=True)
+        if temp_denoised_wav and temp_denoised_wav.exists():
+            temp_denoised_wav.unlink(missing_ok=True)
 
     return output_video

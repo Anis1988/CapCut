@@ -3,23 +3,30 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
-import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from models import RetakeGroup, SilenceGap, SubtitleCue, WordToken
 from services.job_manager import JobCancelledError, job_manager
+from services.vad import HAS_SILERO_VAD, detect_smart_silences
 
 HAS_MLX_WHISPER = importlib.util.find_spec("mlx_whisper") is not None
+HAS_PARAKEET_MLX = importlib.util.find_spec("parakeet_mlx") is not None
 
 _MODEL_CACHE: dict[str, Any] = {}
+_PARAKEET_MODEL: Any = None
 
 MLX_MODEL_REPOS = {
     "tiny": "mlx-community/whisper-tiny-mlx",
     "base": "mlx-community/whisper-base-mlx",
     "small": "mlx-community/whisper-small-mlx",
     "medium": "mlx-community/whisper-medium-mlx",
+}
+
+PARAKEET_MODEL_REPO = "mlx-community/parakeet-tdt-0.6b-v3"
+PARAKEET_SUPPORTED_LANGS = {
+    None, "", "en", "fr", "es", "de", "it", "pt", "nl", "pl", "ru", "uk", "sv", "da", "fi", "ro",
 }
 
 DEFAULT_FILLER_WORDS = [
@@ -34,9 +41,8 @@ VERBATIM_PROMPT = (
 )
 
 
-def _get_model(model_size: str) -> Any:
+def _get_whisper_model(model_size: str) -> Any:
     if model_size not in _MODEL_CACHE:
-        # Lazy import avoids loading PyAV's libavdevice at startup alongside OpenCV on macOS
         from faster_whisper import WhisperModel
 
         device = os.getenv("WHISPER_DEVICE", "cpu")
@@ -51,12 +57,20 @@ def _get_model(model_size: str) -> Any:
     return _MODEL_CACHE[model_size]
 
 
+def _get_parakeet_model() -> Any:
+    global _PARAKEET_MODEL
+    if _PARAKEET_MODEL is None:
+        from parakeet_mlx import from_pretrained  # type: ignore
+
+        _PARAKEET_MODEL = from_pretrained(PARAKEET_MODEL_REPO)
+    return _PARAKEET_MODEL
+
+
 def _normalize_word(text: str) -> str:
     return re.sub(r"[^\w\s']", "", text.lower(), flags=re.UNICODE).strip()
 
 
 def _collapse_repeats(word: str) -> str:
-    """Collapses elongated filler spellings like 'hmmmm' -> 'hm', 'euuuuh' -> 'euh', 'heinnn' -> 'hein'."""
     return re.sub(r"(.)\1+", r"\1", word)
 
 
@@ -88,10 +102,7 @@ def detect_filler_words(words: list[WordToken], filler_words: list[str]) -> list
 
 
 def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[RetakeGroup]]:
-    """
-    Detects repeated sentences and stumbled false starts (auto-retakes) so earlier
-    failed takes can be removed in one click while keeping the final clean take.
-    """
+    """Detects repeated sentences and stumbled false starts (auto-retakes)."""
     updated = [w.model_copy(update={"is_retake": False}) for w in words]
     if len(updated) < 4:
         return updated, []
@@ -153,9 +164,7 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
                 and (prefix_len / len(toks_a)) >= 0.65
             )
 
-            str_a = " ".join(toks_a)
-            str_b = " ".join(toks_b)
-            sim = SequenceMatcher(None, str_a, str_b).ratio()
+            sim = SequenceMatcher(None, " ".join(toks_a), " ".join(toks_b)).ratio()
 
             if is_false_start:
                 score = max(sim, prefix_len / len(toks_a))
@@ -169,16 +178,14 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
             score, reason, kept_idxs = best_match
             for i in idxs_a:
                 updated[i].is_retake = True
-            take_text = " ".join(updated[i].text for i in idxs_a).strip()
-            kept_text = " ".join(updated[i].text for i in kept_idxs).strip()
             retakes.append(
                 RetakeGroup(
                     id=f"retake_{len(retakes)}",
                     start=start_a,
                     end=end_a,
                     word_ids=[updated[i].id for i in idxs_a],
-                    take_text=take_text,
-                    kept_text=kept_text,
+                    take_text=" ".join(updated[i].text for i in idxs_a).strip(),
+                    kept_text=" ".join(updated[i].text for i in kept_idxs).strip(),
                     similarity=round(float(score), 2),
                     reason=reason,
                     deleted=False,
@@ -191,75 +198,24 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
 def detect_silences(
     video_path: Path,
     duration: float,
+    vad_mode: str = "silero",
     threshold_db: float = -35.0,
     min_silence_duration: float = 0.55,
     padding_seconds: float = 0.14,
     words: Optional[list[WordToken]] = None,
-) -> list[SilenceGap]:
-    """Detects silent gaps using FFmpeg silencedetect (audio-only fast path) + inter-word dead air."""
-    cmd = [
-        "ffmpeg",
-        "-v", "info",
-        "-i", str(video_path),
-        "-vn",
-        "-sn",
-        "-dn",
-        "-af", f"silencedetect=noise={threshold_db}dB:d={min_silence_duration}",
-        "-f", "null",
-        "-",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    stderr = proc.stderr
-
-    starts = [float(m.group(1)) for m in re.finditer(r"silence_start:\s*([0-9.]+)", stderr)]
-    ends = [float(m.group(1)) for m in re.finditer(r"silence_end:\s*([0-9.]+)", stderr)]
-
-    raw_gaps: list[tuple[float, float]] = []
-    for idx, s in enumerate(starts):
-        e = ends[idx] if idx < len(ends) else duration
-        if e - s >= min_silence_duration:
-            raw_gaps.append((max(0.0, s), min(duration, e)))
-
-    if words and len(words) > 1:
-        for i in range(len(words) - 1):
-            gap_start = words[i].end
-            gap_end = words[i + 1].start
-            if gap_end - gap_start >= max(min_silence_duration, 0.7):
-                raw_gaps.append((gap_start, gap_end))
-
-    raw_gaps.sort(key=lambda g: g[0])
-    merged: list[tuple[float, float]] = []
-    for s, e in raw_gaps:
-        if not merged or s > merged[-1][1] + 0.05:
-            merged.append((s, e))
-        else:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-
-    silences: list[SilenceGap] = []
-    for idx, (s, e) in enumerate(merged):
-        dur = round(e - s, 3)
-        pad_left = 0.0 if s <= 0.1 else padding_seconds
-        pad_right = 0.0 if e >= duration - 0.1 else padding_seconds
-        cut_s = round(min(e, s + pad_left), 3)
-        cut_e = round(max(cut_s, e - pad_right), 3)
-        if cut_e - cut_s < 0.15:
-            continue
-        silences.append(
-            SilenceGap(
-                id=f"sil_{idx}",
-                start=round(s, 3),
-                end=round(e, 3),
-                duration=dur,
-                cut_start=cut_s,
-                cut_end=cut_e,
-                deleted=False,
-            )
-        )
-    return silences
+) -> tuple[list[SilenceGap], str]:
+    return detect_smart_silences(
+        video_path=video_path,
+        duration=duration,
+        vad_mode=vad_mode,
+        threshold_db=threshold_db,
+        min_silence_duration=min_silence_duration,
+        padding_seconds=padding_seconds,
+        words=words,
+    )
 
 
 def build_subtitle_cues(words: list[WordToken], max_words_per_cue: int = 4) -> list[SubtitleCue]:
-    """Groups word-level tokens into readable caption cues respecting punctuation & pauses."""
     if not words:
         return []
 
@@ -294,6 +250,106 @@ def build_subtitle_cues(words: list[WordToken], max_words_per_cue: int = 4) -> l
     return cues
 
 
+def _transcribe_with_parakeet(
+    video_path: Path,
+    duration: float,
+    language: Optional[str],
+    job_id: Optional[str] = None,
+) -> tuple[list[WordToken], str, float]:
+    """
+    Ultra-fast NVIDIA Parakeet TDT transcription on Apple Silicon MLX.
+    Merges subword SentencePiece tokens into clean word-level WordTokens.
+    """
+    job_manager.update(
+        job_id,
+        progress=12.0,
+        stage="Transcribing on Apple Silicon GPU (Parakeet MLX)",
+        message="Loading parakeet-tdt-0.6b-v3...",
+    )
+    model = _get_parakeet_model()
+    if job_manager.is_cancelled(job_id):
+        raise JobCancelledError("Transcription cancelled by user.")
+
+    job_manager.update(
+        job_id,
+        progress=30.0,
+        stage="Transcribing on Apple Silicon GPU (Parakeet MLX)",
+        message="Running chunked GPU inference...",
+    )
+    result = model.transcribe(str(video_path), chunk_duration=120.0, overlap_duration=15.0)
+    if job_manager.is_cancelled(job_id):
+        raise JobCancelledError("Transcription cancelled by user.")
+
+    words: list[WordToken] = []
+    cur_text = ""
+    cur_start: Optional[float] = None
+    cur_end = 0.0
+
+    def flush_word() -> None:
+        nonlocal cur_text, cur_start, cur_end
+        cleaned = cur_text.strip()
+        if cleaned and cur_start is not None:
+            words.append(
+                WordToken(
+                    id=f"w_{len(words)}",
+                    text=cleaned,
+                    start=round(max(0.0, cur_start), 3),
+                    end=round(min(duration, max(cur_start + 0.04, cur_end)), 3),
+                    probability=0.98,
+                    is_filler=False,
+                    is_retake=False,
+                    deleted=False,
+                )
+            )
+        cur_text = ""
+        cur_start = None
+        cur_end = 0.0
+
+    for sentence in getattr(result, "sentences", []) or []:
+        tokens = getattr(sentence, "tokens", None) or []
+        if not tokens:
+            # Fallback if a sentence has no subword tokens
+            sent_words = (getattr(sentence, "text", "") or "").split()
+            if sent_words:
+                s_start = float(getattr(sentence, "start", 0.0))
+                s_end = float(getattr(sentence, "end", s_start + 0.5))
+                step = (s_end - s_start) / len(sent_words)
+                for idx, sw in enumerate(sent_words):
+                    words.append(
+                        WordToken(
+                            id=f"w_{len(words)}",
+                            text=sw,
+                            start=round(max(0.0, s_start + idx * step), 3),
+                            end=round(min(duration, s_start + (idx + 1) * step), 3),
+                            probability=0.95,
+                        )
+                    )
+            continue
+
+        for tok in tokens:
+            raw = str(getattr(tok, "text", ""))
+            t_start = float(getattr(tok, "start", 0.0))
+            t_end = float(getattr(tok, "end", t_start))
+            if not raw:
+                continue
+
+            starts_new = raw.startswith((" ", "\u2581"))
+            piece = raw.replace("\u2581", " ").strip()
+            if not piece:
+                continue
+
+            if starts_new and cur_text:
+                flush_word()
+            if cur_start is None:
+                cur_start = t_start
+            cur_text += piece
+            cur_end = max(cur_end, t_end)
+        flush_word()
+
+    job_manager.update(job_id, progress=82.0, stage="Scanning fillers, retakes & Silero VAD")
+    return words, (language or "en"), 0.99
+
+
 def _transcribe_with_mlx(
     video_path: Path,
     duration: float,
@@ -307,7 +363,7 @@ def _transcribe_with_mlx(
     job_manager.update(
         job_id,
         progress=12.0,
-        stage="Transcribing on Apple Silicon GPU (MLX)",
+        stage="Transcribing on Apple Silicon GPU (MLX Whisper)",
         message=f"Running {model_size} model...",
     )
     out = mlx_whisper.transcribe(
@@ -342,7 +398,7 @@ def _transcribe_with_mlx(
             idx += 1
 
     detected_lang = out.get("language") or language or "en"
-    job_manager.update(job_id, progress=82.0, stage="Scanning fillers, retakes & silences")
+    job_manager.update(job_id, progress=82.0, stage="Scanning fillers, retakes & Silero VAD")
     return words, detected_lang, 0.99
 
 
@@ -352,6 +408,7 @@ def transcribe_video(
     language: Optional[str] = None,
     model_size: str = "base",
     engine: str = "auto",
+    vad_mode: str = "silero",
     filler_words: Optional[list[str]] = None,
     silence_threshold_db: float = -35.0,
     min_silence_duration: float = 0.55,
@@ -361,34 +418,53 @@ def transcribe_video(
     on_progress: Optional[Callable[[float, str], None]] = None,
 ) -> dict:
     """
-    Runs local word-level transcription (Apple Silicon MLX GPU if available, else
-    multi-threaded faster-whisper) + filler, retake, and silence detection.
+    Runs local word-level transcription:
+      1. parakeet-mlx (Apple Silicon GPU — fastest for EN/FR/European languages)
+      2. mlx-whisper (Apple Silicon GPU — 99 languages incl. Arabic)
+      3. faster-whisper (Multi-threaded CPU fallback)
+    Followed by filler detection, retake detection, and Silero Neural VAD silence detection.
     """
-    use_mlx = HAS_MLX_WHISPER and engine in ("auto", "mlx")
     words: list[WordToken] = []
     detected_lang = language or "en"
     lang_prob = 0.0
     engine_used = "faster-whisper"
+    completed_asr = False
 
-    if use_mlx:
+    can_parakeet = HAS_PARAKEET_MLX and (
+        engine == "parakeet" or (engine == "auto" and language in PARAKEET_SUPPORTED_LANGS)
+    )
+    if can_parakeet:
+        try:
+            words, detected_lang, lang_prob = _transcribe_with_parakeet(
+                video_path, duration, language, job_id=job_id
+            )
+            engine_used = "parakeet-mlx (GPU)"
+            completed_asr = True
+        except JobCancelledError:
+            raise
+        except Exception:
+            completed_asr = False
+
+    if not completed_asr and HAS_MLX_WHISPER and engine in ("auto", "mlx", "parakeet"):
         try:
             words, detected_lang, lang_prob = _transcribe_with_mlx(
                 video_path, duration, language, model_size, job_id=job_id
             )
             engine_used = "mlx-whisper (GPU)"
+            completed_asr = True
         except JobCancelledError:
             raise
         except Exception:
-            use_mlx = False
+            completed_asr = False
 
-    if not use_mlx:
+    if not completed_asr:
         job_manager.update(
             job_id,
             progress=5.0,
             stage="Loading Whisper model",
             message=f"Preparing faster-whisper ({model_size})...",
         )
-        model = _get_model(model_size)
+        model = _get_whisper_model(model_size)
         segments, info = model.transcribe(
             str(video_path),
             language=language or None,
@@ -434,13 +510,19 @@ def transcribe_video(
     if job_manager.is_cancelled(job_id):
         raise JobCancelledError("Transcription cancelled by user.")
 
-    job_manager.update(job_id, progress=86.0, stage="Detecting fillers, retakes & silences", message="Analyzing...")
+    job_manager.update(
+        job_id,
+        progress=86.0,
+        stage="Detecting fillers, retakes & silences",
+        message="Running Silero Neural VAD..." if (vad_mode == "silero" and HAS_SILERO_VAD) else "Scanning gaps...",
+    )
     active_fillers = filler_words if filler_words is not None else DEFAULT_FILLER_WORDS
     words = detect_filler_words(words, active_fillers)
     words, retakes = detect_retakes(words)
-    silences = detect_silences(
+    silences, vad_used = detect_smart_silences(
         video_path=video_path,
         duration=duration,
+        vad_mode=vad_mode,
         threshold_db=silence_threshold_db,
         min_silence_duration=min_silence_duration,
         padding_seconds=padding_seconds,
@@ -458,6 +540,7 @@ def transcribe_video(
         "language": detected_lang,
         "language_probability": lang_prob,
         "engine_used": engine_used,
+        "vad_used": vad_used,
         "words": words,
         "silences": silences,
         "retakes": retakes,
