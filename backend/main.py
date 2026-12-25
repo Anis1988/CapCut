@@ -63,7 +63,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="3.0.0")
+app = FastAPI(title="CapCut Studio API", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -137,6 +137,9 @@ def health() -> dict:
         "status": "ok",
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "hardware_encoder": caps["hardware_encoder"],
+        "hevc_encoder": caps["hevc_encoder"],
+        "prores_encoder": caps["prores_encoder"],
+        "videotoolbox_qscale": caps["videotoolbox_qscale"],
         "subtitle_backend": caps["subtitle_backend"],
         "mlx_whisper": HAS_MLX_WHISPER,
         "parakeet_mlx": HAS_PARAKEET_MLX,
@@ -460,7 +463,8 @@ def start_export_job(project_id: str, req: ExportRequest) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in req.output_name).strip("_")
-    filename = f"{safe_name or 'edited_video'}.mp4"
+    ext = ".mov" if req.adjustments.video_codec == "prores" else ".mp4"
+    filename = f"{safe_name or 'edited_video'}{ext}"
     out_path = out_dir / filename
     music_path = (proj_dir / req.audio.music_filename) if req.audio.music_filename else None
 
@@ -563,6 +567,7 @@ def api_smart_reframe(project_id: str, req: SmartReframeRequest) -> SmartReframe
         src_width=meta["width"],
         src_height=meta["height"],
         sample_interval=req.sample_interval,
+        high_precision=req.high_precision,
     )
     return SmartReframeResponse(
         keyframes=keyframes,
@@ -688,7 +693,8 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in req.output_name).strip("_")
-    filename = f"{safe_name or 'edited_video'}.mp4"
+    ext = ".mov" if req.adjustments.video_codec == "prores" else ".mp4"
+    filename = f"{safe_name or 'edited_video'}{ext}"
     out_path = out_dir / filename
     music_path = (proj_dir / req.audio.music_filename) if req.audio.music_filename else None
 

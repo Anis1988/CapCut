@@ -109,6 +109,10 @@ class VideoAdjustments(BaseModel):
     cut_crossfade_ms: int = 50
     min_keep_duration: float = 0.25
     use_hardware_encoding: bool = True
+    quality_tier: Literal["balanced", "high", "master"] = "high"
+    video_codec: Literal["h264", "hevc_10bit", "prores"] = "h264"
+    audio_bitrate: Literal["192k", "256k", "320k"] = "256k"
+    high_precision_ai: bool = False
     export_preset: Literal["custom", "tiktok", "reels", "shorts", "youtube_hd", "youtube_4k", "square"] = "custom"
 
 
@@ -168,7 +172,7 @@ class ProjectStatePayload(BaseModel):
 
 class TranscribeRequest(BaseModel):
     language: Optional[str] = None
-    model_size: Literal["tiny", "base", "small", "medium"] = "base"
+    model_size: Literal["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"] = "large-v3-turbo"
     engine: Literal["auto", "parakeet", "mlx", "faster-whisper"] = "auto"
     vad_mode: Literal["silero", "db"] = "silero"
     filler_words: list[str] = Field(
@@ -234,6 +238,7 @@ class HighlightResponse(BaseModel):
 class SmartReframeRequest(BaseModel):
     aspect_ratio: Literal["16:9", "9:16", "1:1", "4:5"] = "9:16"
     sample_interval: float = 0.6
+    high_precision: bool = False
 
 
 class SmartReframeResponse(BaseModel):
@@ -298,7 +303,7 @@ class ExportSplitsRequest(BaseModel):
     reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
-    parallel_workers: int = Field(default=3, ge=1, le=4)
+    parallel_workers: int = Field(default=3, ge=1, le=6)
 
 
 class SubtitleExportRequest(BaseModel):

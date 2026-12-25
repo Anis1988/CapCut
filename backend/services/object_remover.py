@@ -57,7 +57,6 @@ def _get_lama_model() -> Any:
 
         try:
             model = SimpleLama(device=device)
-            # Quick 64x64 warmup check to verify MPS supports LaMa's FFT ops on this PyTorch build
             test_img = Image.new("RGB", (64, 64), (128, 128, 128))
             test_mask = Image.new("L", (64, 64), 0)
             _ = model(test_img, test_mask)
@@ -74,7 +73,6 @@ def _get_lama_model() -> Any:
 
 
 def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> Any:
-    """Converts normalized lasso/brush/box coordinates into a uint8 binary mask."""
     cv2, np = _load_cv2()
     mask = np.zeros((height, width), dtype=np.uint8)
     pts = region.points
@@ -114,7 +112,6 @@ def _shift_mask(mask: Any, dx: int, dy: int) -> Any:
 
 
 def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -> Any:
-    """Inpaints a cropped BGR ROI using Big-LaMa AI, OpenCV Telea, or feathered Blur."""
     cv2, np = _load_cv2()
 
     if method == "blur":
@@ -128,7 +125,6 @@ def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -
         if lama is not None:
             try:
                 rh, rw = roi_bgr.shape[:2]
-                # Dilate mask slightly for cleaner edge blending
                 dilated = cv2.dilate(roi_mask, np.ones((7, 7), np.uint8), iterations=1)
                 roi_rgb = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2RGB)
                 pil_img = Image.fromarray(roi_rgb)
@@ -141,9 +137,8 @@ def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -
                 feather = cv2.GaussianBlur(dilated.astype(np.float32) / 255.0, (9, 9), 0)[..., None]
                 return (inpainted_bgr * feather + roi_bgr * (1.0 - feather)).astype(np.uint8)
             except Exception:
-                pass  # Fall through smoothly to OpenCV Telea
+                pass
 
-    # Fast OpenCV Telea content-aware inpainting
     radius = max(3, min(12, int(round(frame_min_dim * 0.008))))
     inpainted = cv2.inpaint(roi_bgr, roi_mask, radius, cv2.INPAINT_TELEA)
     dilated = cv2.dilate(roi_mask, np.ones((5, 5), np.uint8), iterations=1)
@@ -152,11 +147,13 @@ def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -
 
 
 def _compile_regions(
-    regions: list[RemovalRegion], width: int, height: int
+    regions: list[RemovalRegion], width: int, height: int, high_precision: bool = False
 ) -> list[dict[str, Any]]:
     _, np = _load_cv2()
     compiled: list[dict[str, Any]] = []
-    pad = max(48, int(round(min(width, height) * 0.08)))
+    # Wider context padding in high_precision mode gives LaMa richer background texture
+    pad_ratio = 0.14 if high_precision else 0.08
+    pad = max(64 if high_precision else 48, int(round(min(width, height) * pad_ratio)))
 
     for reg in regions:
         if not reg.enabled or not reg.points:
@@ -227,21 +224,18 @@ def _compute_motion_offsets(
     height: int,
     fps: float,
     total_frames: int,
+    high_precision: bool = False,
 ) -> dict[str, dict[int, tuple[int, int]]]:
-    """
-    Free OpenCV motion tracker (multi-scale template matching on downscaled frames)
-    that tracks a circled/boxed object forward & backward from its anchor_time.
-    """
     if not tracked_entries:
         return {}
 
     cv2, np = _load_cv2()
-    scale = min(1.0, 480.0 / max(1, width))
+    target_w = 720.0 if high_precision else 480.0
+    scale = min(1.0, target_w / max(1, width))
     sw = max(64, int(round(width * scale)))
     sh = max(64, int(round(height * scale)))
 
-    # Sample every ~3 frames for fast tracking and interpolate smoothly
-    sample_step = max(1, int(round(fps / 10.0)))
+    sample_step = max(1, int(round(fps / (15.0 if high_precision else 10.0))))
     sampled_grays: list[tuple[int, Any]] = []
 
     cap = cv2.VideoCapture(str(video_path))
@@ -270,7 +264,6 @@ def _compute_motion_offsets(
         bx1, by1, bx2, by2 = entry["bbox"]
         anchor_frame = int(round(max(0.0, reg.anchor_time) * fps))
 
-        # Find nearest sampled frame to anchor_frame
         anchor_pos = min(
             range(len(sampled_grays)),
             key=lambda i: abs(sampled_grays[i][0] - anchor_frame),
@@ -308,7 +301,6 @@ def _compute_motion_offsets(
                 if max_val >= 0.45:
                     new_x = float(sx1 + max_loc[0])
                     new_y = float(sy1 + max_loc[1])
-                    # Smooth update to avoid jitter
                     cur_x = 0.72 * new_x + 0.28 * cur_x
                     cur_y = 0.72 * new_y + 0.28 * cur_y
                     if max_val >= 0.72:
@@ -322,7 +314,6 @@ def _compute_motion_offsets(
         _track_direction(list(range(anchor_pos + 1, len(sampled_grays))))
         _track_direction(list(range(anchor_pos - 1, -1, -1)))
 
-        # Interpolate sampled offsets to every frame index
         frame_map: dict[int, tuple[int, int]] = {}
         sorted_s = sorted(sample_offsets.keys())
         for k in range(len(sorted_s) - 1):
@@ -354,7 +345,6 @@ def preview_object_removal_frame(
     regions: list[RemovalRegion],
     out_png: Path,
 ) -> Path:
-    """Extracts a single frame at timestamp, applies Big-LaMa / OpenCV removal, and saves PNG."""
     if not HAS_OPENCV:
         raise RuntimeError("OpenCV is not installed. Run: pip install opencv-python-headless")
 
@@ -372,7 +362,7 @@ def preview_object_removal_frame(
             raise RuntimeError("Could not decode frame at requested timestamp.")
 
         h, w = frame.shape[:2]
-        compiled = _compile_regions(regions, w, h)
+        compiled = _compile_regions(regions, w, h, high_precision=True)
         cleaned = _apply_compiled_on_frame(frame, compiled, timestamp)
         cv2.imwrite(str(out_png), cleaned)
         return out_png
@@ -417,11 +407,8 @@ def apply_object_removal_pass(
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
     progress_end: float = 45.0,
+    high_precision: bool = False,
 ) -> Path:
-    """
-    Runs ROI-accelerated Big-LaMa / OpenCV inpainting over highlighted regions
-    (with optional moving-object tracking) and muxes clean intermediate video.
-    """
     active = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
     if not active or not HAS_OPENCV:
         return input_video
@@ -439,11 +426,10 @@ def apply_object_removal_pass(
     total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
     cap.release()
 
-    compiled = _compile_regions(active, width, height)
+    compiled = _compile_regions(active, width, height, high_precision=high_precision)
     if not compiled:
         return input_video
 
-    # Track moving objects first if any region has track_motion=True
     tracked_entries = [e for e in compiled if e["region"].track_motion]
     motion_tracks: dict[str, dict[int, tuple[int, int]]] = {}
     if tracked_entries:
@@ -454,11 +440,22 @@ def apply_object_removal_pass(
             message=f"Tracking {len(tracked_entries)} object(s) across frames...",
         )
         motion_tracks = _compute_motion_offsets(
-            input_video, tracked_entries, width, height, fps, total_frames
+            input_video,
+            tracked_entries,
+            width,
+            height,
+            fps,
+            total_frames,
+            high_precision=high_precision,
         )
 
     using_lama = any(r.method == "lama" for r in active) and _get_lama_model() is not None
-    stage_label = "AI LaMa Object Eraser" if using_lama else "Removing highlighted objects"
+    stage_label = "AI LaMa Object Eraser (Master)" if (using_lama and high_precision) else (
+        "AI LaMa Object Eraser" if using_lama else "Removing highlighted objects"
+    )
+
+    # Near-lossless intermediate CRF (10 in master mode) prevents generation loss before final encode
+    inter_crf = "10" if high_precision else "15"
 
     cap = cv2.VideoCapture(str(input_video))
     cmd = [
@@ -475,7 +472,7 @@ def apply_object_removal_pass(
         "-map", "1:a?",
         "-c:v", "libx264",
         "-preset", "ultrafast",
-        "-crf", "16",
+        "-crf", inter_crf,
         "-pix_fmt", "yuv420p",
         "-c:a", "copy",
         str(output_video),

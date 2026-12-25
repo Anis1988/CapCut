@@ -84,7 +84,6 @@ def compute_split_plan(
     words: list[WordToken],
     silences: list[SilenceGap],
 ) -> tuple[list[SplitPart], float]:
-    """Splits a long video (e.g. 8 minutes) into clean shorter clips."""
     if duration <= 1.0:
         return [], 0.0
 
@@ -159,7 +158,7 @@ def export_split_parts(
     parallel_workers: int = 3,
     job_id: Optional[str] = None,
 ) -> dict:
-    """Renders split parts in parallel across worker threads with live SSE progress and ZIP packaging."""
+    """Renders split parts in parallel (up to 6x workers on M-series) with live SSE progress and ZIP."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if not parts:
         raise ValueError("No split parts provided.")
@@ -170,8 +169,8 @@ def export_split_parts(
     effective_burn = burn_subtitles if apply_edits else False
     effective_regions = (removal_regions or []) if apply_edits else []
     effective_reframe = (reframe_keyframes or []) if apply_edits else []
+    high_prec = bool(effective_adj.high_precision_ai or effective_adj.quality_tier == "master")
 
-    # Run OpenCV object-removal pass ONCE before parallel splitting so we never duplicate work
     shared_input = input_video
     shared_inpaint_tmp: Optional[Path] = None
     render_base_pct = 2.0
@@ -188,14 +187,15 @@ def export_split_parts(
             job_id=job_id,
             progress_start=2.0,
             progress_end=30.0,
+            high_precision=high_prec,
         )
         render_base_pct = 30.0
 
     progress_lock = threading.Lock()
     part_fracs: dict[str, float] = {p.id: 0.0 for p in parts}
-    completed_count = 0
     total_parts = len(parts)
-    workers = max(1, min(4, parallel_workers, total_parts))
+    workers = max(1, min(6, parallel_workers, total_parts))
+    file_ext = ".mov" if effective_adj.video_codec == "prores" else ".mp4"
 
     def _update_aggregate(part_id: str, frac: float) -> None:
         with progress_lock:
@@ -215,7 +215,7 @@ def export_split_parts(
             raise JobCancelledError("Batch export cancelled.")
 
         safe_title = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in part.title).strip("_")
-        filename = f"{part.index:02d}_{safe_title or f'part_{part.index}'}.mp4"
+        filename = f"{part.index:02d}_{safe_title or f'part_{part.index}'}{file_ext}"
         out_path = out_dir / filename
 
         render_video(
@@ -257,7 +257,6 @@ def export_split_parts(
             futures = [pool.submit(_render_one, part) for part in parts]
             for fut in as_completed(futures):
                 rendered_indexed.append(fut.result())
-                completed_count += 1
     finally:
         if shared_inpaint_tmp and shared_inpaint_tmp.exists():
             shared_inpaint_tmp.unlink(missing_ok=True)

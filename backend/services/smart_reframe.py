@@ -35,10 +35,13 @@ def analyze_smart_reframe(
     src_width: int,
     src_height: int,
     sample_interval: float = 0.6,
+    high_precision: bool = False,
 ) -> tuple[list[ReframeKeyframe], str, int]:
     """
     Tracks speaker faces (MediaPipe BlazeFace when available, else multi-angle OpenCV
-    frontal + profile cascades) with motion/edge saliency fallback for overhead shots.
+    frontal + profile cascades) with motion/edge saliency fallback.
+    In high_precision mode (ideal for Apple Silicon M-series), runs at 4 FPS / 640px
+    with up to 48 smooth keyframes.
     """
     if duration <= 0.2:
         return [ReframeKeyframe(t=0.0, x=0.5, y=0.5, source="center")], "center", 0
@@ -52,8 +55,9 @@ def analyze_smart_reframe(
     import cv2  # type: ignore
     import numpy as np  # type: ignore
 
-    sample_fps = max(0.5, min(2.5, 1.0 / max(0.3, sample_interval)))
-    small_w = 320
+    eff_interval = min(sample_interval, 0.25) if high_precision else sample_interval
+    sample_fps = max(0.5, min(4.0, 1.0 / max(0.25, eff_interval)))
+    small_w = 640 if high_precision else 320
     small_h = max(64, int(round(src_height * (small_w / max(1, src_width)))))
     small_h -= small_h % 2
 
@@ -92,7 +96,6 @@ def analyze_smart_reframe(
 
             cx, cy, src = 0.5, 0.5, "center"
 
-            # 1. MediaPipe BlazeFace (handles angled/tilted/side faces cleanly)
             if mp_detector is not None:
                 try:
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -112,14 +115,14 @@ def analyze_smart_reframe(
                 except Exception:
                     pass
 
-            # 2. Multi-angle OpenCV Haar fallback (frontal + profile)
             if src == "center" and frontal_cascade is not None:
+                min_face = (40, 40) if high_precision else (26, 26)
                 faces = frontal_cascade.detectMultiScale(
-                    gray, scaleFactor=1.15, minNeighbors=4, minSize=(26, 26)
+                    gray, scaleFactor=1.12, minNeighbors=4, minSize=min_face
                 )
                 if len(faces) == 0 and profile_cascade is not None:
                     faces = profile_cascade.detectMultiScale(
-                        gray, scaleFactor=1.15, minNeighbors=4, minSize=(26, 26)
+                        gray, scaleFactor=1.12, minNeighbors=4, minSize=min_face
                     )
                 if len(faces) > 0:
                     fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
@@ -128,20 +131,19 @@ def analyze_smart_reframe(
                     src = "face"
                     face_hits += 1
 
-            # 3. Motion / Edge saliency fallback (cooking / hands / product demos)
             if src == "center":
                 if prev_gray is not None:
                     diff = cv2.absdiff(gray, prev_gray)
                     _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
                     m = cv2.moments(thresh)
-                    if m["m00"] > 255 * 35:
+                    if m["m00"] > 255 * (80 if high_precision else 35):
                         cx = float(m["m10"] / m["m00"]) / small_w
                         cy = float(m["m01"] / m["m00"]) / small_h
                         src = "motion"
                 if src == "center":
                     edges = cv2.Canny(gray, 60, 150)
                     m = cv2.moments(edges)
-                    if m["m00"] > 255 * 80:
+                    if m["m00"] > 255 * (160 if high_precision else 80):
                         cx = float(m["m10"] / m["m00"]) / small_w
                         cy = float(m["m01"] / m["m00"]) / small_h
                         src = "motion"
@@ -155,7 +157,7 @@ def analyze_smart_reframe(
             except Exception:
                 pass
 
-    alpha = 0.22
+    alpha = 0.18 if high_precision else 0.22
     xs = [p[1] for p in raw_points]
     ys = [p[2] for p in raw_points]
 
@@ -171,7 +173,8 @@ def analyze_smart_reframe(
         smooth_x[i] = alpha * fwd_x[i] + (1 - alpha) * smooth_x[i + 1]
         smooth_y[i] = alpha * fwd_y[i] + (1 - alpha) * smooth_y[i + 1]
 
-    step = max(1, len(raw_points) // 20)
+    max_kfs = 48 if high_precision else 20
+    step = max(1, len(raw_points) // max_kfs)
     keyframes: list[ReframeKeyframe] = []
     for i in range(0, len(raw_points), step):
         keyframes.append(
@@ -192,12 +195,13 @@ def analyze_smart_reframe(
             )
         )
 
+    suffix = "-hq" if high_precision else ""
     if mp_detector is not None and face_hits > 0:
-        detector_used = "mediapipe-blazeface"
+        detector_used = f"mediapipe-blazeface{suffix}"
     elif face_hits > 0:
-        detector_used = "opencv-face+motion"
+        detector_used = f"opencv-face+motion{suffix}"
     else:
-        detector_used = "opencv-motion-saliency"
+        detector_used = f"opencv-motion-saliency{suffix}"
     return keyframes, detector_used, face_hits
 
 
@@ -210,7 +214,7 @@ def build_smart_crop_expr(
         return f"({max_offset_expr})/2"
 
     pts: list[tuple[float, float]] = []
-    for kf in keyframes[:24]:
+    for kf in keyframes[:48]:
         val = kf.x if axis == "x" else kf.y
         pan = max(0.0, min(1.0, (val - 0.15) / 0.70))
         pts.append((kf.t, round(pan, 4)))

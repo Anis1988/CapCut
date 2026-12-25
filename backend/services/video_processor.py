@@ -43,7 +43,24 @@ def _binary_has_libass(ffmpeg_bin: str) -> bool:
         return False
 
 
-def _probe_hardware_encoder(ffmpeg_bin: str) -> Optional[str]:
+def _test_encoder_cmd(ffmpeg_bin: str, enc_args: list[str]) -> bool:
+    cmd = [
+        ffmpeg_bin,
+        "-v", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1:r=24",
+        *enc_args,
+        "-f", "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=8)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _probe_hardware_capabilities(ffmpeg_bin: str) -> dict:
+    """Probes H.264, HEVC 10-bit, ProRes hardware encoders and Apple Silicon -q:v support."""
     try:
         enc_out = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-encoders"],
@@ -52,27 +69,47 @@ def _probe_hardware_encoder(ffmpeg_bin: str) -> Optional[str]:
             timeout=10,
         ).stdout
     except Exception:
-        return None
+        enc_out = ""
 
-    for candidate in ("h264_videotoolbox", "h264_nvenc", "h264_qsv"):
-        if candidate not in enc_out:
-            continue
-        test_cmd = [
-            ffmpeg_bin,
-            "-v", "error",
-            "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1:r=24",
-            "-c:v", candidate,
-            "-pix_fmt", "yuv420p",
-            "-f", "null",
-            "-",
-        ]
-        try:
-            res = subprocess.run(test_cmd, capture_output=True, timeout=8)
-            if res.returncode == 0:
-                return candidate
-        except Exception:
-            continue
-    return None
+    hw_h264: Optional[str] = None
+    hw_hevc: Optional[str] = None
+    hw_prores: Optional[str] = None
+    vt_qscale = False
+
+    for cand in ("h264_videotoolbox", "h264_nvenc", "h264_qsv"):
+        if cand in enc_out and _test_encoder_cmd(ffmpeg_bin, ["-c:v", cand, "-pix_fmt", "yuv420p"]):
+            hw_h264 = cand
+            break
+
+    if hw_h264 == "h264_videotoolbox":
+        vt_qscale = _test_encoder_cmd(
+            ffmpeg_bin, ["-c:v", "h264_videotoolbox", "-q:v", "72", "-pix_fmt", "yuv420p"]
+        )
+
+    for cand in ("hevc_videotoolbox", "hevc_nvenc", "hevc_qsv"):
+        if cand in enc_out:
+            args = (
+                ["-c:v", cand, "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]
+                if cand == "hevc_videotoolbox"
+                else ["-c:v", cand, "-pix_fmt", "yuv420p"]
+            )
+            if _test_encoder_cmd(ffmpeg_bin, args):
+                hw_hevc = cand
+                break
+
+    if "prores_videotoolbox" in enc_out and _test_encoder_cmd(
+        ffmpeg_bin, ["-c:v", "prores_videotoolbox", "-profile:v", "3"]
+    ):
+        hw_prores = "prores_videotoolbox"
+    elif "prores_ks" in enc_out:
+        hw_prores = "prores_ks"
+
+    return {
+        "hardware_encoder": hw_h264,
+        "hevc_encoder": hw_hevc,
+        "prores_encoder": hw_prores,
+        "videotoolbox_qscale": vt_qscale,
+    }
 
 
 def _detect_filter_flag_for_bin(ffmpeg_bin: str) -> str:
@@ -118,13 +155,16 @@ def get_ffmpeg_capabilities() -> dict:
                 break
 
     flag = _detect_filter_flag_for_bin(chosen_bin)
-    hw_encoder = _probe_hardware_encoder(chosen_bin)
+    hw = _probe_hardware_capabilities(chosen_bin)
     _FFMPEG_INFO_CACHE = {
         "ffmpeg_bin": chosen_bin,
         "has_libass": has_libass,
         "filter_flag": flag,
         "subtitle_backend": "libass" if has_libass else "pillow_overlay",
-        "hardware_encoder": hw_encoder,
+        "hardware_encoder": hw["hardware_encoder"],
+        "hevc_encoder": hw["hevc_encoder"],
+        "prores_encoder": hw["prores_encoder"],
+        "videotoolbox_qscale": hw["videotoolbox_qscale"],
         "opencv_available": HAS_OPENCV,
         "lama_available": HAS_LAMA,
         "mediapipe_available": HAS_MEDIAPIPE,
@@ -174,36 +214,117 @@ def _resolve_target_dimensions(
 
 def _video_encoder_args(
     use_hw: bool,
-    hw_encoder: Optional[str],
+    caps: dict,
     resolution: str,
-) -> list[str]:
-    if use_hw and hw_encoder == "h264_videotoolbox":
-        bitrate = {"720p": "6M", "1080p": "12M", "4k": "26M"}.get(resolution, "12M")
-        return [
-            "-c:v", "h264_videotoolbox",
-            "-b:v", bitrate,
-            "-allow_sw", "1",
-            "-pix_fmt", "yuv420p",
-        ]
-    if use_hw and hw_encoder == "h264_nvenc":
-        return [
-            "-c:v", "h264_nvenc",
-            "-preset", "p4",
-            "-cq", "21",
-            "-pix_fmt", "yuv420p",
-        ]
-    if use_hw and hw_encoder == "h264_qsv":
-        return [
-            "-c:v", "h264_qsv",
-            "-global_quality", "21",
-            "-pix_fmt", "yuv420p",
-        ]
-    return [
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-    ]
+    quality_tier: str,
+    video_codec: str,
+) -> tuple[list[str], str]:
+    """Returns (ffmpeg_video_args, human_label) tuned for Apple Silicon M-series & CPU fallback."""
+    vt_qscale = bool(caps.get("videotoolbox_qscale"))
+    hw_h264 = caps.get("hardware_encoder")
+    hw_hevc = caps.get("hevc_encoder")
+    hw_prores = caps.get("prores_encoder")
+
+    # 1. Apple ProRes 422 HQ (Zero-compromise studio master .mov)
+    if video_codec == "prores":
+        if use_hw and hw_prores == "prores_videotoolbox":
+            return (
+                ["-c:v", "prores_videotoolbox", "-profile:v", "3", "-pix_fmt", "p210le"],
+                "GPU ProRes 422 HQ",
+            )
+        return (
+            ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"],
+            "CPU ProRes 422 HQ",
+        )
+
+    # 2. HEVC / H.265 10-bit (Crisp gradients, zero banding, Apple/QuickTime hvc1 tag)
+    if video_codec == "hevc_10bit":
+        if use_hw and hw_hevc == "hevc_videotoolbox":
+            if vt_qscale:
+                q_val = {"balanced": "64", "high": "75", "master": "85"}.get(quality_tier, "75")
+                return (
+                    [
+                        "-c:v", "hevc_videotoolbox",
+                        "-profile:v", "main10",
+                        "-pix_fmt", "p010le",
+                        "-q:v", q_val,
+                        "-tag:v", "hvc1",
+                        "-allow_sw", "1",
+                    ],
+                    f"GPU HEVC 10-bit (Q{q_val})",
+                )
+            b_map = {
+                "balanced": {"720p": "6M", "1080p": "12M", "4k": "28M"},
+                "high": {"720p": "10M", "1080p": "20M", "4k": "45M"},
+                "master": {"720p": "16M", "1080p": "32M", "4k": "70M"},
+            }
+            br = b_map.get(quality_tier, b_map["high"]).get(resolution, "20M")
+            return (
+                [
+                    "-c:v", "hevc_videotoolbox",
+                    "-profile:v", "main10",
+                    "-pix_fmt", "p010le",
+                    "-b:v", br,
+                    "-tag:v", "hvc1",
+                    "-allow_sw", "1",
+                ],
+                f"GPU HEVC 10-bit ({br})",
+            )
+        if use_hw and hw_hevc == "hevc_nvenc":
+            cq = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
+            return (["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", cq, "-tag:v", "hvc1"], "GPU HEVC NVENC")
+        crf = {"balanced": "22", "high": "18", "master": "15"}.get(quality_tier, "18")
+        preset = {"balanced": "fast", "high": "medium", "master": "slow"}.get(quality_tier, "medium")
+        return (
+            ["-c:v", "libx265", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"],
+            f"CPU libx265 10-bit (CRF {crf})",
+        )
+
+    # 3. H.264 High Profile (Universal maximum compatibility)
+    if use_hw and hw_h264 == "h264_videotoolbox":
+        if vt_qscale:
+            q_val = {"balanced": "64", "high": "75", "master": "86"}.get(quality_tier, "75")
+            return (
+                [
+                    "-c:v", "h264_videotoolbox",
+                    "-profile:v", "high",
+                    "-q:v", q_val,
+                    "-allow_sw", "1",
+                    "-pix_fmt", "yuv420p",
+                ],
+                f"GPU H.264 VideoToolbox (Q{q_val})",
+            )
+        b_map = {
+            "balanced": {"720p": "6M", "1080p": "12M", "4k": "26M"},
+            "high": {"720p": "10M", "1080p": "20M", "4k": "45M"},
+            "master": {"720p": "18M", "1080p": "35M", "4k": "75M"},
+        }
+        br = b_map.get(quality_tier, b_map["high"]).get(resolution, "20M")
+        return (
+            [
+                "-c:v", "h264_videotoolbox",
+                "-profile:v", "high",
+                "-b:v", br,
+                "-allow_sw", "1",
+                "-pix_fmt", "yuv420p",
+            ],
+            f"GPU H.264 VideoToolbox ({br})",
+        )
+
+    if use_hw and hw_h264 == "h264_nvenc":
+        cq = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
+        return (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", cq, "-pix_fmt", "yuv420p"], "GPU H.264 NVENC")
+
+    if use_hw and hw_h264 == "h264_qsv":
+        gq = {"balanced": "22", "high": "18", "master": "15"}.get(quality_tier, "18")
+        return (["-c:v", "h264_qsv", "-global_quality", gq, "-pix_fmt", "yuv420p"], "GPU H.264 QSV")
+
+    crf = {"balanced": "21", "high": "18", "master": "14"}.get(quality_tier, "18")
+    preset = {"balanced": "fast", "high": "medium", "master": "slow"}.get(quality_tier, "medium")
+    return (
+        ["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"],
+        f"CPU libx264 (CRF {crf})",
+    )
 
 
 def _build_atempo_chain(speed: float) -> str:
@@ -330,7 +451,6 @@ def render_video(
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
     script_flag = caps["filter_flag"]
-    hw_encoder = caps["hardware_encoder"]
 
     w_end = duration if window_end is None else min(duration, window_end)
     min_keep = max(0.0, min(1.0, adjustments.min_keep_duration))
@@ -338,7 +458,6 @@ def render_video(
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
 
-    # Optional Big-LaMa / OpenCV object removal pre-pass
     regions = removal_regions or []
     active_inpaint = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
     active_delogo = [
@@ -349,6 +468,7 @@ def render_video(
     temp_inpaint_path: Optional[Path] = None
     temp_denoised_wav: Optional[Path] = None
     render_p_start = progress_start
+    high_prec = bool(adjustments.high_precision_ai or adjustments.quality_tier == "master")
 
     if active_inpaint and HAS_OPENCV and not skip_inpaint_pass:
         mid_progress = progress_start + (progress_end - progress_start) * 0.45
@@ -361,10 +481,10 @@ def render_video(
             job_id=job_id,
             progress_start=progress_start,
             progress_end=mid_progress,
+            high_precision=high_prec,
         )
         render_p_start = mid_progress
 
-    # Optional Studio Voice Isolation via noisereduce (spectral gating)
     use_studio_denoise = bool(has_audio and audio.denoise and audio.denoise_mode == "studio" and HAS_NOISEREDUCE)
     if use_studio_denoise:
         candidate_wav = output_video.with_suffix(".clean.wav")
@@ -380,7 +500,6 @@ def render_video(
         else:
             use_studio_denoise = False
 
-    # Input stream indices (dynamic to support optional cleaned audio, music, PNG subtitles)
     next_idx = 1
     clean_audio_idx: Optional[int] = None
     if temp_denoised_wav is not None:
@@ -510,20 +629,21 @@ def render_video(
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
+    # High-precision Lanczos scaling preserves razor-sharp 4K/1080p edges during reframing
     if adjustments.reframe_mode == "blur" and adjustments.aspect_ratio != "original":
         filter_parts.append(f"[{v_label}]split=2[vbg_in][vfg_in]")
         filter_parts.append(
-            f"[vbg_in]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+            f"[vbg_in]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={out_w}:{out_h},boxblur=24:4[vbg]"
         )
         filter_parts.append(
-            f"[vfg_in]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[vfg]"
+            f"[vfg_in]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos[vfg]"
         )
         filter_parts.append("[vbg][vfg]overlay=(W-w)/2:(H-h)/2[vref]")
         v_label = "vref"
     elif adjustments.reframe_mode == "fit":
         filter_parts.append(
-            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black[vref]"
         )
         v_label = "vref"
@@ -531,13 +651,13 @@ def render_video(
         x_expr = build_smart_crop_expr(reframe_keyframes, axis="x", max_offset_expr="iw-ow")
         y_expr = build_smart_crop_expr(reframe_keyframes, axis="y", max_offset_expr="ih-oh")
         filter_parts.append(
-            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={out_w}:{out_h}:'{x_expr}':'{y_expr}'[vref]"
         )
         v_label = "vref"
     else:
         filter_parts.append(
-            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={out_w}:{out_h}[vref]"
         )
         v_label = "vref"
@@ -589,7 +709,6 @@ def render_video(
         a_chain: list[str] = []
         if abs(speed - 1.0) > 0.01:
             a_chain.append(_build_atempo_chain(speed))
-        # Apply FFmpeg afftdn only when denoise is requested and studio noisereduce wasn't already run
         if audio.denoise and not use_studio_denoise:
             a_chain.append("afftdn=nf=-25")
         if audio.normalize:
@@ -623,7 +742,15 @@ def render_video(
     filter_script = output_video.with_suffix(".filter.txt")
     filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
 
-    def _build_cmd(use_hw_flag: bool) -> list[str]:
+    is_prores = adjustments.video_codec == "prores"
+    a_bitrate = adjustments.audio_bitrate or "256k"
+
+    def _build_cmd(use_hw_flag: bool, codec_override: Optional[str] = None) -> tuple[list[str], str]:
+        codec = codec_override or adjustments.video_codec
+        v_args, enc_label = _video_encoder_args(
+            use_hw_flag, caps, resolution, adjustments.quality_tier, codec
+        )
+
         c = [ffmpeg_bin, "-y", "-v", "error", "-i", str(effective_input)]
         if temp_denoised_wav is not None:
             c.extend(["-i", str(temp_denoised_wav)])
@@ -634,26 +761,31 @@ def render_video(
 
         c.extend([script_flag, str(filter_script), "-map", f"[{v_label}]"])
         if a_label:
-            c.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", "192k"])
+            if is_prores and codec == "prores":
+                c.extend(["-map", f"[{a_label}]", "-c:a", "pcm_s16le", "-ar", "48000"])
+            else:
+                c.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", a_bitrate, "-ar", "48000"])
         else:
             c.append("-an")
 
-        c.extend(_video_encoder_args(use_hw_flag, hw_encoder, resolution))
-        c.extend(["-movflags", "+faststart", str(output_video)])
-        return c
+        c.extend(v_args)
+        if not is_prores:
+            c.extend(["-movflags", "+faststart"])
+        c.append(str(output_video))
+        return c, enc_label
 
-    use_hw = bool(adjustments.use_hardware_encoding and hw_encoder)
-    enc_label = f"GPU ({hw_encoder})" if use_hw else "CPU (libx264)"
+    use_hw = bool(adjustments.use_hardware_encoding)
+    primary_cmd, primary_label = _build_cmd(use_hw)
 
     try:
         try:
             run_ffmpeg_with_progress(
-                cmd=_build_cmd(use_hw),
+                cmd=primary_cmd,
                 total_duration=effective_duration,
                 job_id=job_id,
                 progress_start=render_p_start,
                 progress_end=progress_end,
-                stage=f"Encoding MP4 · {enc_label}",
+                stage=f"Encoding · {primary_label}",
                 on_fraction=on_fraction,
             )
         except JobCancelledError:
@@ -662,18 +794,20 @@ def render_video(
         except RuntimeError:
             if not use_hw:
                 raise
+            # Graceful CPU fallback (also handles macOS VideoToolbox parallel session limits)
+            fallback_cmd, fallback_label = _build_cmd(False)
             job_manager.update(
                 job_id,
-                stage="Retrying with CPU (libx264)",
+                stage=f"Retrying with {fallback_label}",
                 message="Hardware encoder fallback",
             )
             run_ffmpeg_with_progress(
-                cmd=_build_cmd(False),
+                cmd=fallback_cmd,
                 total_duration=effective_duration,
                 job_id=job_id,
                 progress_start=render_p_start,
                 progress_end=progress_end,
-                stage="Encoding MP4 · CPU (libx264)",
+                stage=f"Encoding · {fallback_label}",
                 on_fraction=on_fraction,
             )
     finally:

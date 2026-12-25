@@ -22,6 +22,8 @@ MLX_MODEL_REPOS = {
     "base": "mlx-community/whisper-base-mlx",
     "small": "mlx-community/whisper-small-mlx",
     "medium": "mlx-community/whisper-medium-mlx",
+    "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
 }
 
 PARAKEET_MODEL_REPO = "mlx-community/parakeet-tdt-0.6b-v3"
@@ -47,7 +49,7 @@ def _get_whisper_model(model_size: str) -> Any:
 
         device = os.getenv("WHISPER_DEVICE", "cpu")
         compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8" if device == "cpu" else "float16")
-        cpu_threads = max(2, min(8, os.cpu_count() or 4))
+        cpu_threads = max(2, min(12, os.cpu_count() or 6))
         _MODEL_CACHE[model_size] = WhisperModel(
             model_size,
             device=device,
@@ -256,10 +258,6 @@ def _transcribe_with_parakeet(
     language: Optional[str],
     job_id: Optional[str] = None,
 ) -> tuple[list[WordToken], str, float]:
-    """
-    Ultra-fast NVIDIA Parakeet TDT transcription on Apple Silicon MLX.
-    Merges subword SentencePiece tokens into clean word-level WordTokens.
-    """
     job_manager.update(
         job_id,
         progress=12.0,
@@ -308,7 +306,6 @@ def _transcribe_with_parakeet(
     for sentence in getattr(result, "sentences", []) or []:
         tokens = getattr(sentence, "tokens", None) or []
         if not tokens:
-            # Fallback if a sentence has no subword tokens
             sent_words = (getattr(sentence, "text", "") or "").split()
             if sent_words:
                 s_start = float(getattr(sentence, "start", 0.0))
@@ -359,12 +356,12 @@ def _transcribe_with_mlx(
 ) -> tuple[list[WordToken], str, float]:
     import mlx_whisper  # type: ignore
 
-    repo = MLX_MODEL_REPOS.get(model_size, MLX_MODEL_REPOS["base"])
+    repo = MLX_MODEL_REPOS.get(model_size, MLX_MODEL_REPOS["large-v3-turbo"])
     job_manager.update(
         job_id,
         progress=12.0,
-        stage="Transcribing on Apple Silicon GPU (MLX Whisper)",
-        message=f"Running {model_size} model...",
+        stage=f"Transcribing on Apple Silicon GPU (MLX {model_size})",
+        message=f"Running {repo}...",
     )
     out = mlx_whisper.transcribe(
         str(video_path),
@@ -406,7 +403,7 @@ def transcribe_video(
     video_path: Path,
     duration: float,
     language: Optional[str] = None,
-    model_size: str = "base",
+    model_size: str = "large-v3-turbo",
     engine: str = "auto",
     vad_mode: str = "silero",
     filler_words: Optional[list[str]] = None,
@@ -419,19 +416,22 @@ def transcribe_video(
 ) -> dict:
     """
     Runs local word-level transcription:
-      1. parakeet-mlx (Apple Silicon GPU — fastest for EN/FR/European languages)
-      2. mlx-whisper (Apple Silicon GPU — 99 languages incl. Arabic)
+      1. parakeet-mlx (Apple Silicon GPU — ultra-fast for EN/FR/EU)
+      2. mlx-whisper (Apple Silicon GPU — supports up to large-v3-turbo & large-v3, 99 languages incl. Arabic)
       3. faster-whisper (Multi-threaded CPU fallback)
-    Followed by filler detection, retake detection, and Silero Neural VAD silence detection.
     """
     words: list[WordToken] = []
     detected_lang = language or "en"
     lang_prob = 0.0
-    engine_used = "faster-whisper"
+    engine_used = f"faster-whisper ({model_size})"
     completed_asr = False
 
+    # If user explicitly picked large-v3 or large-v3-turbo with auto engine, prefer MLX Whisper when available
+    # unless they explicitly requested parakeet.
+    explicit_max_whisper = model_size in ("large-v3-turbo", "large-v3")
     can_parakeet = HAS_PARAKEET_MLX and (
-        engine == "parakeet" or (engine == "auto" and language in PARAKEET_SUPPORTED_LANGS)
+        engine == "parakeet"
+        or (engine == "auto" and not explicit_max_whisper and language in PARAKEET_SUPPORTED_LANGS)
     )
     if can_parakeet:
         try:
@@ -450,7 +450,7 @@ def transcribe_video(
             words, detected_lang, lang_prob = _transcribe_with_mlx(
                 video_path, duration, language, model_size, job_id=job_id
             )
-            engine_used = "mlx-whisper (GPU)"
+            engine_used = f"mlx-whisper ({model_size})"
             completed_asr = True
         except JobCancelledError:
             raise
