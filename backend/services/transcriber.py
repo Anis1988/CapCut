@@ -1,26 +1,19 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Callable, Optional
-
-from faster_whisper import WhisperModel
+from typing import Any, Callable, Optional
 
 from models import RetakeGroup, SilenceGap, SubtitleCue, WordToken
 from services.job_manager import JobCancelledError, job_manager
 
-try:
-    import mlx_whisper  # type: ignore
+HAS_MLX_WHISPER = importlib.util.find_spec("mlx_whisper") is not None
 
-    HAS_MLX_WHISPER = True
-except Exception:
-    mlx_whisper = None
-    HAS_MLX_WHISPER = False
-
-_MODEL_CACHE: dict[str, WhisperModel] = {}
+_MODEL_CACHE: dict[str, Any] = {}
 
 MLX_MODEL_REPOS = {
     "tiny": "mlx-community/whisper-tiny-mlx",
@@ -41,8 +34,11 @@ VERBATIM_PROMPT = (
 )
 
 
-def _get_model(model_size: str) -> WhisperModel:
+def _get_model(model_size: str) -> Any:
     if model_size not in _MODEL_CACHE:
+        # Lazy import avoids loading PyAV's libavdevice at startup alongside OpenCV on macOS
+        from faster_whisper import WhisperModel
+
         device = os.getenv("WHISPER_DEVICE", "cpu")
         compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8" if device == "cpu" else "float16")
         cpu_threads = max(2, min(8, os.cpu_count() or 4))
@@ -100,7 +96,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
     if len(updated) < 4:
         return updated, []
 
-    # Group into spoken utterances separated by sentence punctuation or pauses > 0.42s
     utterances: list[list[int]] = []
     current: list[int] = []
 
@@ -124,7 +119,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
         ]
 
     retakes: list[RetakeGroup] = []
-    marked_indices: set[int] = set()
 
     for u_idx in range(len(utterances) - 1):
         idxs_a = utterances[u_idx]
@@ -137,7 +131,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
 
         best_match: Optional[tuple[float, str, list[int]]] = None
 
-        # Compare against up to the next 3 utterances within 25 seconds
         for v_idx in range(u_idx + 1, min(len(utterances), u_idx + 4)):
             idxs_b = utterances[v_idx]
             start_b = updated[idxs_b[0]].start
@@ -147,7 +140,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
             if len(toks_b) < 2:
                 continue
 
-            # 1. False start / restarted prefix match (e.g. "Today we're going" -> "Today we're going to cook")
             prefix_len = 0
             for ta, tb in zip(toks_a, toks_b):
                 if ta == tb:
@@ -161,7 +153,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
                 and (prefix_len / len(toks_a)) >= 0.65
             )
 
-            # 2. Full repeated sentence similarity
             str_a = " ".join(toks_a)
             str_b = " ".join(toks_b)
             sim = SequenceMatcher(None, str_a, str_b).ratio()
@@ -178,7 +169,6 @@ def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[Retake
             score, reason, kept_idxs = best_match
             for i in idxs_a:
                 updated[i].is_retake = True
-                marked_indices.add(i)
             take_text = " ".join(updated[i].text for i in idxs_a).strip()
             kept_text = " ".join(updated[i].text for i in kept_idxs).strip()
             retakes.append(
@@ -311,6 +301,8 @@ def _transcribe_with_mlx(
     model_size: str,
     job_id: Optional[str] = None,
 ) -> tuple[list[WordToken], str, float]:
+    import mlx_whisper  # type: ignore
+
     repo = MLX_MODEL_REPOS.get(model_size, MLX_MODEL_REPOS["base"])
     job_manager.update(
         job_id,
@@ -401,7 +393,7 @@ def transcribe_video(
             str(video_path),
             language=language or None,
             word_timestamps=True,
-            vad_filter=False,  # Keep raw audio so short fillers like "hmm" / "hein" aren't dropped
+            vad_filter=False,
             initial_prompt=VERBATIM_PROMPT,
         )
         detected_lang = info.language or (language or "en")

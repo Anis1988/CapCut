@@ -1,25 +1,36 @@
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from models import NormPoint, RemovalRegion
+from models import RemovalRegion
 from services.job_manager import JobCancelledError, job_manager
 
-try:
-    import cv2  # type: ignore
-    import numpy as np  # type: ignore
+HAS_OPENCV = (
+    importlib.util.find_spec("cv2") is not None
+    and importlib.util.find_spec("numpy") is not None
+)
 
-    HAS_OPENCV = True
-except Exception:
-    cv2 = None
-    np = None
-    HAS_OPENCV = False
+_CV2_MOD: Any = None
+_NP_MOD: Any = None
 
 
-def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> "np.ndarray":
+def _load_cv2() -> tuple[Any, Any]:
+    global _CV2_MOD, _NP_MOD
+    if _CV2_MOD is None or _NP_MOD is None:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+
+        _CV2_MOD = cv2
+        _NP_MOD = np
+    return _CV2_MOD, _NP_MOD
+
+
+def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> Any:
     """Converts normalized lasso/brush/box coordinates into a uint8 binary mask."""
+    cv2, np = _load_cv2()
     mask = np.zeros((height, width), dtype=np.uint8)
     pts = region.points
     if not pts:
@@ -36,11 +47,9 @@ def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> "n
         cv2.rectangle(mask, (x1, y1), (x2, y2), 255, thickness=-1)
     elif region.tool == "lasso" and len(pixel_pts) >= 3:
         cv2.fillPoly(mask, [pixel_pts], 255)
-        # Slightly expand outline to cover object edge halo
         border_px = max(3, int(round(width * 0.006)))
         cv2.polylines(mask, [pixel_pts], isClosed=True, color=255, thickness=border_px)
     else:
-        # Brush strokes (or short 1–2 point lasso fallback)
         thickness = max(6, int(round(max(0.01, region.brush_size) * width)))
         if len(pixel_pts) == 1:
             cv2.circle(mask, tuple(pixel_pts[0]), thickness // 2, 255, thickness=-1)
@@ -51,11 +60,12 @@ def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> "n
 
 
 def _inpaint_frame_with_regions(
-    frame: "np.ndarray",
-    compiled_regions: list[tuple[RemovalRegion, "np.ndarray", tuple[int, int, int, int]]],
+    frame: Any,
+    compiled_regions: list[tuple[RemovalRegion, Any, tuple[int, int, int, int]]],
     timestamp: float,
-) -> "np.ndarray":
+) -> Any:
     """Applies active removal regions on a single BGR frame using ROI-accelerated inpainting."""
+    cv2, np = _load_cv2()
     out = frame
     h, w = frame.shape[:2]
 
@@ -80,10 +90,8 @@ def _inpaint_frame_with_regions(
             feather = cv2.GaussianBlur(roi_mask.astype(np.float32) / 255.0, (11, 11), 0)[..., None]
             out[ry1:ry2, rx1:rx2] = (blurred * feather + roi * (1.0 - feather)).astype(np.uint8)
         else:
-            # Smart content-aware Telea inpainting on ROI + gentle edge feathering
             radius = max(3, min(12, int(round(min(w, h) * 0.008))))
             inpainted = cv2.inpaint(roi, roi_mask, radius, cv2.INPAINT_TELEA)
-            # Soft feather on the border so the removed patch blends naturally into background grain
             dilated = cv2.dilate(roi_mask, np.ones((5, 5), np.uint8), iterations=1)
             feather = cv2.GaussianBlur(dilated.astype(np.float32) / 255.0, (9, 9), 0)[..., None]
             out[ry1:ry2, rx1:rx2] = (inpainted * feather + roi * (1.0 - feather)).astype(np.uint8)
@@ -93,8 +101,9 @@ def _inpaint_frame_with_regions(
 
 def _compile_regions(
     regions: list[RemovalRegion], width: int, height: int
-) -> list[tuple[RemovalRegion, "np.ndarray", tuple[int, int, int, int]]]:
-    compiled: list[tuple[RemovalRegion, "np.ndarray", tuple[int, int, int, int]]] = []
+) -> list[tuple[RemovalRegion, Any, tuple[int, int, int, int]]]:
+    _, np = _load_cv2()
+    compiled: list[tuple[RemovalRegion, Any, tuple[int, int, int, int]]] = []
     pad = max(36, int(round(min(width, height) * 0.05)))
 
     for reg in regions:
@@ -122,6 +131,7 @@ def preview_object_removal_frame(
     if not HAS_OPENCV:
         raise RuntimeError("OpenCV is not installed. Run: pip install opencv-python-headless")
 
+    cv2, _ = _load_cv2()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError("Could not open video for removal preview.")
@@ -187,11 +197,10 @@ def apply_object_removal_pass(
     clean intermediate video with original audio for downstream FFmpeg rendering.
     """
     active = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
-    if not active:
-        return input_video
-    if not HAS_OPENCV:
+    if not active or not HAS_OPENCV:
         return input_video
 
+    cv2, _ = _load_cv2()
     cap = cv2.VideoCapture(str(input_video))
     if not cap.isOpened():
         raise RuntimeError("Failed to open video for object removal.")

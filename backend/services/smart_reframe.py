@@ -1,20 +1,16 @@
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from models import ReframeKeyframe
 
-try:
-    import cv2  # type: ignore
-    import numpy as np  # type: ignore
-
-    HAS_OPENCV = True
-except Exception:
-    cv2 = None
-    np = None
-    HAS_OPENCV = False
+HAS_OPENCV = (
+    importlib.util.find_spec("cv2") is not None
+    and importlib.util.find_spec("numpy") is not None
+)
 
 
 def analyze_smart_reframe(
@@ -37,12 +33,14 @@ def analyze_smart_reframe(
             ReframeKeyframe(t=round(duration, 2), x=0.5, y=0.5, source="center"),
         ], "fallback-center", 0
 
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
     sample_fps = max(0.5, min(2.5, 1.0 / max(0.3, sample_interval)))
     small_w = 320
     small_h = max(64, int(round(src_height * (small_w / max(1, src_width)))))
     small_h -= small_h % 2
 
-    # Fast single-pass low-res decode via FFmpeg (tracks an 8-min video in ~2 seconds)
     cmd = [
         "ffmpeg",
         "-v", "error",
@@ -63,7 +61,7 @@ def analyze_smart_reframe(
 
     num_frames = len(raw) // frame_bytes
     raw_points: list[tuple[float, float, float, str]] = []
-    prev_gray: Optional["np.ndarray"] = None
+    prev_gray: Optional[Any] = None
     face_hits = 0
 
     for idx in range(num_frames):
@@ -77,7 +75,6 @@ def analyze_smart_reframe(
         if face_cascade is not None:
             faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(28, 28))
             if len(faces) > 0:
-                # Track largest detected face
                 fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
                 cx = (fx + fw * 0.5) / small_w
                 cy = (fy + fh * 0.48) / small_h
@@ -85,7 +82,6 @@ def analyze_smart_reframe(
                 face_hits += 1
 
         if src == "center":
-            # Saliency / motion energy fallback (works great for overhead hands / cooking / demos)
             if prev_gray is not None:
                 diff = cv2.absdiff(gray, prev_gray)
                 _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
@@ -105,7 +101,6 @@ def analyze_smart_reframe(
         prev_gray = gray
         raw_points.append((t, max(0.15, min(0.85, cx)), max(0.15, min(0.85, cy)), src))
 
-    # Bidirectional EMA smoothing + deadband to prevent camera jitter
     alpha = 0.22
     xs = [p[1] for p in raw_points]
     ys = [p[2] for p in raw_points]
@@ -122,7 +117,6 @@ def analyze_smart_reframe(
         smooth_x[i] = alpha * fwd_x[i] + (1 - alpha) * smooth_x[i + 1]
         smooth_y[i] = alpha * fwd_y[i] + (1 - alpha) * smooth_y[i + 1]
 
-    # Downsample to <= 20 clean keyframes for fast FFmpeg expression evaluation
     step = max(1, len(raw_points) // 20)
     keyframes: list[ReframeKeyframe] = []
     for i in range(0, len(raw_points), step):
@@ -160,18 +154,15 @@ def build_smart_crop_expr(
     if not keyframes:
         return f"({max_offset_expr})/2"
 
-    # Convert subject center c (0..1) into normalized crop pan p in [0..1]
     pts: list[tuple[float, float]] = []
     for kf in keyframes[:24]:
         val = kf.x if axis == "x" else kf.y
-        # Center around 0.5 with safe clamping
         pan = max(0.0, min(1.0, (val - 0.15) / 0.70))
         pts.append((kf.t, round(pan, 4)))
 
     if len(pts) == 1:
         return f"({max_offset_expr})*{pts[0][1]:.4f}"
 
-    # Build nested if(lt(t, t_next), lerp, ...)
     expr = f"{pts[-1][1]:.4f}"
     for i in range(len(pts) - 2, -1, -1):
         t0, p0 = pts[i]
