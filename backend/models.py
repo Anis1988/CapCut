@@ -19,10 +19,12 @@ class RemovalRegion(BaseModel):
     label: str = "Object"
     tool: Literal["lasso", "brush", "box"] = "lasso"
     points: list[NormPoint] = Field(default_factory=list)
-    brush_size: float = 0.04  # normalized to video width
+    brush_size: float = 0.04
     start: float = 0.0
     end: float = 0.0
-    method: Literal["inpaint", "blur", "delogo"] = "inpaint"
+    method: Literal["lama", "inpaint", "blur", "delogo"] = "lama"
+    track_motion: bool = False
+    anchor_time: float = 0.0
     enabled: bool = True
 
 
@@ -66,7 +68,7 @@ class HighlightClip(BaseModel):
     start: float
     end: float
     duration: float
-    score: int  # 0-100
+    score: int
     reasons: list[str] = Field(default_factory=list)
     preview_text: str = ""
 
@@ -88,21 +90,21 @@ class SubtitleStyle(BaseModel):
     highlight_color: str = "#FACC15"
     outline_color: str = "#000000"
     outline_width: int = 4
-    position_y: int = 78  # percentage from top (10-95)
+    position_y: int = 78
     uppercase: bool = True
     max_words_per_line: int = 4
 
 
 class VideoAdjustments(BaseModel):
-    brightness: float = 0.0  # -0.5 to 0.5
-    contrast: float = 1.0    # 0.5 to 2.0
-    saturation: float = 1.0  # 0.0 to 2.5
+    brightness: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
     preset: Literal["none", "cinematic", "vibrant", "bw", "warm", "cool"] = "none"
-    speed: float = 1.0       # 0.25 to 4.0
+    speed: float = 1.0
     aspect_ratio: Literal["original", "16:9", "9:16", "1:1", "4:5"] = "original"
     reframe_mode: Literal["crop", "blur", "fit", "smart"] = "crop"
-    fade_in: float = 0.0     # seconds
-    fade_out: float = 0.0    # seconds
+    fade_in: float = 0.0
+    fade_out: float = 0.0
     cut_style: Literal["seamless", "dissolve", "hard"] = "seamless"
     cut_crossfade_ms: int = 50
     min_keep_duration: float = 0.25
@@ -111,8 +113,10 @@ class VideoAdjustments(BaseModel):
 
 
 class AudioSettings(BaseModel):
-    volume: float = 1.0      # 0.0 to 2.0
+    volume: float = 1.0
     denoise: bool = False
+    denoise_mode: Literal["studio", "ffmpeg"] = "studio"
+    denoise_strength: float = 0.75
     normalize: bool = False
     target_lufs: float = -16.0
     music_filename: Optional[str] = None
@@ -121,8 +125,8 @@ class AudioSettings(BaseModel):
 
 class ReframeKeyframe(BaseModel):
     t: float
-    x: float  # normalized 0.0-1.0 subject center X
-    y: float  # normalized 0.0-1.0 subject center Y
+    x: float
+    y: float
     source: Literal["face", "motion", "center"] = "center"
 
 
@@ -165,7 +169,8 @@ class ProjectStatePayload(BaseModel):
 class TranscribeRequest(BaseModel):
     language: Optional[str] = None
     model_size: Literal["tiny", "base", "small", "medium"] = "base"
-    engine: Literal["auto", "mlx", "faster-whisper"] = "auto"
+    engine: Literal["auto", "parakeet", "mlx", "faster-whisper"] = "auto"
+    vad_mode: Literal["silero", "db"] = "silero"
     filler_words: list[str] = Field(
         default_factory=lambda: [
             "hmm", "hm", "hein", "euh", "uh", "um", "ah", "er", "erm",
@@ -181,6 +186,7 @@ class TranscribeRequest(BaseModel):
 class DetectCutsRequest(BaseModel):
     words: list[WordToken] = Field(default_factory=list)
     filler_words: list[str] = Field(default_factory=list)
+    vad_mode: Literal["silero", "db"] = "silero"
     silence_threshold_db: float = -35.0
     min_silence_duration: float = 0.55
     padding_seconds: float = 0.14
@@ -190,6 +196,7 @@ class TranscribeResponse(BaseModel):
     language: str
     language_probability: float
     engine_used: str = "faster-whisper"
+    vad_used: str = "silero"
     words: list[WordToken]
     silences: list[SilenceGap]
     retakes: list[RetakeGroup] = Field(default_factory=list)
@@ -204,6 +211,7 @@ class DetectCutsResponse(BaseModel):
     words: list[WordToken]
     silences: list[SilenceGap]
     retakes: list[RetakeGroup] = Field(default_factory=list)
+    vad_used: str = "silero"
     filler_count: int
     silence_count: int
     retake_count: int = 0
