@@ -74,6 +74,7 @@ import {
   RetakeGroup,
   SilenceGap,
   SplitPart,
+  StudioEffectItem,
   SubtitleCue,
   SubtitleStyle,
   TimeRange,
@@ -151,6 +152,7 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
+  const [rippleView, setRippleView] = useState(false);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null);
   const [naturalSnap, setNaturalSnap] = useState(true);
@@ -334,10 +336,7 @@ export default function App() {
     setTightTimestamps(true);
     setNaturalSnap(true);
     setEraseDefaultMethod(health?.lama_inpainting ? 'lama' : 'inpaint');
-    setSubtitleStyle((prev) => ({
-      ...prev,
-      animate_pop: true,
-    }));
+    setSubtitleStyle((prev) => ({ ...prev, animate_pop: true }));
     setAdjustments((prev) => ({
       ...prev,
       cut_style: 'seamless',
@@ -354,11 +353,7 @@ export default function App() {
     setAudio((prev) => ({
       ...prev,
       denoise: true,
-      denoise_mode: health?.deepfilternet
-        ? 'neural'
-        : health?.noisereduce
-        ? 'studio'
-        : 'ffmpeg',
+      denoise_mode: health?.deepfilternet ? 'neural' : health?.noisereduce ? 'studio' : 'ffmpeg',
       denoise_strength: 0.75,
       vocal_polish: true,
       normalize: true,
@@ -370,9 +365,7 @@ export default function App() {
 
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
-    if (vid) {
-      vid.currentTime = time;
-    }
+    if (vid) vid.currentTime = time;
     setCurrentTime(time);
     setRemovalPreviewUrl(null);
     setFxPreviewUrl(null);
@@ -383,10 +376,8 @@ export default function App() {
       if (!project) return;
       const t = Number(rawTime.toFixed(3));
       if (t <= 0.1 || t >= project.duration - 0.1) return;
-
       const targetIdx = manualSegments.findIndex((s) => t > s.start + 0.1 && t < s.end - 0.1);
       if (targetIdx === -1) return;
-
       const seg = manualSegments[targetIdx];
       const left: ManualSegment = { id: `seg_${Date.now()}_a`, start: seg.start, end: t, deleted: seg.deleted };
       const right: ManualSegment = { id: `seg_${Date.now()}_b`, start: t, end: seg.end, deleted: seg.deleted };
@@ -412,15 +403,7 @@ export default function App() {
         ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
         : range.end;
       if (end - start < 0.05) return;
-
-      const updatedSegments = applyRangeCutToSegments(
-        manualSegments,
-        start,
-        end,
-        'delete',
-        project.duration,
-      );
-      setManualSegments(updatedSegments);
+      setManualSegments(applyRangeCutToSegments(manualSegments, start, end, 'delete', project.duration));
       setSelectedRange(null);
       setSelectedSegmentId(null);
       setTempSkipRange(null);
@@ -438,15 +421,7 @@ export default function App() {
         ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
         : range.end;
       if (end - start < 0.05) return;
-
-      const updatedSegments = applyRangeCutToSegments(
-        manualSegments,
-        start,
-        end,
-        'keep-only',
-        project.duration,
-      );
-      setManualSegments(updatedSegments);
+      setManualSegments(applyRangeCutToSegments(manualSegments, start, end, 'keep-only', project.duration));
       setSelectedRange(null);
       setSelectedSegmentId(null);
       setTempSkipRange(null);
@@ -480,6 +455,15 @@ export default function App() {
     [setManualSegments],
   );
 
+  const handleUpdateStudioEffect = useCallback((id: string, patch: Partial<StudioEffectItem>) => {
+    setVideoFx((prev) => ({
+      ...prev,
+      studio_effects: (prev.studio_effects || []).map((item) =>
+        item.id === id ? { ...item, ...patch } : item,
+      ),
+    }));
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
@@ -493,29 +477,38 @@ export default function App() {
       }
 
       if (!project) return;
+      const frameStep = 1 / Math.max(24, Math.min(60, project.fps || 30));
       if (e.code === 'Space') {
         e.preventDefault();
         const vid = videoRef.current;
         if (!vid) return;
         if (vid.paused) vid.play().catch(() => {});
         else vid.pause();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleSeek(Math.max(0, currentTime - (e.shiftKey ? 1 : frameStep)));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleSeek(Math.min(project.duration, currentTime + (e.shiftKey ? 1 : frameStep)));
       } else if (e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleSplitAtPlayhead();
       } else if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
         const t = Number(currentTime.toFixed(3));
-        setSelectedRange((prev) => {
-          if (prev && t < prev.end - 0.1) return { start: t, end: prev.end };
-          return { start: t, end: Math.min(project.duration, Number((t + 2).toFixed(3))) };
-        });
+        setSelectedRange((prev) =>
+          prev && t < prev.end - 0.1
+            ? { start: t, end: prev.end }
+            : { start: t, end: Math.min(project.duration, Number((t + 2).toFixed(3))) },
+        );
       } else if (e.key.toLowerCase() === 'o') {
         e.preventDefault();
         const t = Number(currentTime.toFixed(3));
-        setSelectedRange((prev) => {
-          if (prev && t > prev.start + 0.1) return { start: prev.start, end: t };
-          return { start: Math.max(0, Number((t - 2).toFixed(3))), end: t };
-        });
+        setSelectedRange((prev) =>
+          prev && t > prev.start + 0.1
+            ? { start: prev.start, end: t }
+            : { start: Math.max(0, Number((t - 2).toFixed(3))), end: t },
+        );
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedRange) {
           e.preventDefault();
@@ -572,6 +565,7 @@ export default function App() {
     setVideoFx(DEFAULT_VIDEO_FX);
     setSubtitleStyle(DEFAULT_SUBTITLE_STYLE);
     setShowSafeZone(false);
+    setRippleView(false);
     setSelectedSegmentId(null);
     setSelectedRange(null);
     setTempSkipRange(null);
@@ -598,7 +592,6 @@ export default function App() {
       const { meta, state } = await loadProject(projectId);
       skipNextAutoSaveRef.current = true;
       resetWorkspaceForMeta(meta);
-
       if (state && typeof state === 'object') {
         const s = state as Record<string, unknown>;
         applyBatch({
@@ -620,7 +613,6 @@ export default function App() {
             : [],
         });
         useEditorStore.temporal.getState().clear();
-
         if (s.subtitleStyle && typeof s.subtitleStyle === 'object') {
           setSubtitleStyle({ ...DEFAULT_SUBTITLE_STYLE, ...(s.subtitleStyle as Partial<SubtitleStyle>) });
         }
@@ -733,9 +725,7 @@ export default function App() {
         subtitles: res.subtitles,
       });
     } catch (err) {
-      if (err instanceof Error && err.message !== 'CANCELLED') {
-        setErrorBanner(err.message);
-      }
+      if (err instanceof Error && err.message !== 'CANCELLED') setErrorBanner(err.message);
     } finally {
       cancelTranscribeRef.current = null;
       setIsTranscribing(false);
@@ -757,11 +747,7 @@ export default function App() {
         padding_seconds: paddingSeconds,
       });
       setVadUsed(res.vad_used);
-      applyBatch({
-        words: res.words,
-        silences: res.silences,
-        retakes: res.retakes || [],
-      });
+      applyBatch({ words: res.words, silences: res.silences, retakes: res.retakes || [] });
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Cut detection failed.');
     } finally {
@@ -783,9 +769,7 @@ export default function App() {
 
   const handleUpdateSilenceRange = (silenceId: string, cutStart: number, cutEnd: number) => {
     setSilences((prev) =>
-      prev.map((s) =>
-        s.id === silenceId ? { ...s, cut_start: cutStart, cut_end: cutEnd } : s,
-      ),
+      prev.map((s) => (s.id === silenceId ? { ...s, cut_start: cutStart, cut_end: cutEnd } : s)),
     );
   };
 
@@ -935,9 +919,7 @@ export default function App() {
       setExportedSplitsResult(res);
       refreshProjects();
     } catch (err) {
-      if (err instanceof Error && err.message !== 'CANCELLED') {
-        setErrorBanner(err.message);
-      }
+      if (err instanceof Error && err.message !== 'CANCELLED') setErrorBanner(err.message);
     } finally {
       cancelSplitsRef.current = null;
       setIsExportingSplits(false);
@@ -974,9 +956,7 @@ export default function App() {
       setExportResult(res);
       refreshProjects();
     } catch (err) {
-      if (err instanceof Error && err.message !== 'CANCELLED') {
-        setErrorBanner(err.message);
-      }
+      if (err instanceof Error && err.message !== 'CANCELLED') setErrorBanner(err.message);
     } finally {
       cancelExportRef.current = null;
       setIsExporting(false);
@@ -991,15 +971,8 @@ export default function App() {
       export_preset: preset.id,
       reframe_mode: prev.reframe_mode === 'fit' ? 'crop' : prev.reframe_mode,
     }));
-    setAudio((prev) => ({
-      ...prev,
-      normalize: preset.normalize,
-      target_lufs: preset.target_lufs,
-    }));
-    setSubtitleStyle((prev) => ({
-      ...prev,
-      position_y: preset.subtitle_position_y,
-    }));
+    setAudio((prev) => ({ ...prev, normalize: preset.normalize, target_lufs: preset.target_lufs }));
+    setSubtitleStyle((prev) => ({ ...prev, position_y: preset.subtitle_position_y }));
     setShowSafeZone(preset.safe_zone);
   };
 
@@ -1008,19 +981,14 @@ export default function App() {
     setErrorBanner(null);
     setIsTrackingReframe(true);
     try {
-      const targetRatio =
-        adjustments.aspect_ratio === 'original' ? '9:16' : adjustments.aspect_ratio;
+      const targetRatio = adjustments.aspect_ratio === 'original' ? '9:16' : adjustments.aspect_ratio;
       const res = await runSmartReframe(project.project_id, {
         aspect_ratio: targetRatio,
         high_precision: adjustments.high_precision_ai || adjustments.quality_tier === 'master',
       });
       setReframeKeyframes(res.keyframes);
       setReframeMeta({ detector: res.detector_used, faceHits: res.face_hits });
-      setAdjustments((prev) => ({
-        ...prev,
-        aspect_ratio: targetRatio,
-        reframe_mode: 'smart',
-      }));
+      setAdjustments((prev) => ({ ...prev, aspect_ratio: targetRatio, reframe_mode: 'smart' }));
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Smart Auto-Reframe failed.');
     } finally {
@@ -1030,10 +998,9 @@ export default function App() {
 
   const handleAddRemovalRegion = (points: NormPoint[]) => {
     if (!project) return;
-    const nextIdx = removalRegions.length + 1;
     const reg: RemovalRegion = {
       id: `obj_${Date.now()}`,
-      label: `Object ${nextIdx}`,
+      label: `Object ${removalRegions.length + 1}`,
       tool: eraseTool,
       points,
       brush_size: eraseBrushSize,
@@ -1251,12 +1218,7 @@ export default function App() {
                   if (cfg.minDuration !== undefined) setMinSilenceDuration(cfg.minDuration);
                   if (cfg.padding !== undefined) setPaddingSeconds(cfg.padding);
                 }}
-                onChangeCutFlow={(cfg) =>
-                  setAdjustments((prev) => ({
-                    ...prev,
-                    ...cfg,
-                  }))
-                }
+                onChangeCutFlow={(cfg) => setAdjustments((prev) => ({ ...prev, ...cfg }))}
                 onTranscribe={handleTranscribe}
                 onCancelTranscribe={() => cancelTranscribeRef.current?.()}
                 onRescanCuts={handleRescanCuts}
@@ -1279,30 +1241,23 @@ export default function App() {
                 currentTime={currentTime}
                 onChangeStyle={(patch) => setSubtitleStyle((prev) => ({ ...prev, ...patch }))}
                 onRechunkWords={(maxWords) => {
-                  if (words.length > 0) {
-                    setSubtitles(rebuildSubtitleCuesFromWords(words, maxWords));
-                  }
+                  if (words.length > 0) setSubtitles(rebuildSubtitleCuesFromWords(words, maxWords));
                 }}
                 onUpdateCueText={(cueId, text) => {
                   setSubtitles((prev) =>
                     prev.map((c) => (c.id === cueId ? { ...c, text, words: [] } : c)),
                   );
                 }}
-                onDeleteCue={(cueId) => {
-                  setSubtitles((prev) => prev.filter((c) => c.id !== cueId));
-                }}
+                onDeleteCue={(cueId) => setSubtitles((prev) => prev.filter((c) => c.id !== cueId))}
                 onAddManualCue={() => {
                   if (!project) return;
                   const start = Number(currentTime.toFixed(2));
                   const end = Math.min(project.duration, Number((start + 2.5).toFixed(2)));
-                  const newCue: SubtitleCue = {
-                    id: `cue_${Date.now()}`,
-                    start,
-                    end,
-                    text: 'New caption text',
-                    words: [],
-                  };
-                  setSubtitles((prev) => [...prev, newCue].sort((a, b) => a.start - b.start));
+                  setSubtitles((prev) =>
+                    [...prev, { id: `cue_${Date.now()}`, start, end, text: 'New caption text', words: [] }].sort(
+                      (a, b) => a.start - b.start,
+                    ),
+                  );
                 }}
                 onDownloadSubtitle={(fmt) => {
                   if (!project) return;
@@ -1379,9 +1334,7 @@ export default function App() {
                 onChangeBrushSize={setEraseBrushSize}
                 onChangeDefaultMethod={setEraseDefaultMethod}
                 onUpdateRegion={(id, patch) => {
-                  setRemovalRegions((prev) =>
-                    prev.map((r) => (r.id === id ? { ...r, ...patch } : r)),
-                  );
+                  setRemovalRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
                   setRemovalPreviewUrl(null);
                 }}
                 onDeleteRegion={(id) => {
@@ -1435,14 +1388,18 @@ export default function App() {
           selectedSegmentId={selectedSegmentId}
           selectedRange={selectedRange}
           naturalSnap={naturalSnap}
+          rippleView={rippleView}
           cutRanges={cutRanges}
           silences={silences}
           subtitles={subtitles}
+          studioEffects={videoFx.studio_effects || []}
+          removalRegions={removalRegions}
           splitParts={splitParts}
           onSeek={handleSeek}
           onSelectSegment={setSelectedSegmentId}
           onChangeSelectedRange={setSelectedRange}
           onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
+          onToggleRippleView={() => setRippleView((v) => !v)}
           onSplitAtPlayhead={handleSplitAtPlayhead}
           onSplitAtTime={handleSplitAtTime}
           onDeleteRange={handleDeleteRange}
@@ -1451,6 +1408,10 @@ export default function App() {
           onToggleDeleteSegment={handleToggleDeleteSegment}
           onUpdateSilenceRange={handleUpdateSilenceRange}
           onToggleSilenceDelete={handleToggleSilenceDelete}
+          onUpdateStudioEffect={handleUpdateStudioEffect}
+          onUpdateRemovalRegion={(id, patch) =>
+            setRemovalRegions((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
+          }
           onRestoreAllCuts={handleRestoreAllCuts}
         />
       )}

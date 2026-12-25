@@ -17,6 +17,25 @@ function isEffectActive(fx: StudioEffectItem, t: number): boolean {
   return t >= start && t <= end;
 }
 
+function createGrainTile(size = 128): HTMLCanvasElement {
+  const tile = document.createElement('canvas');
+  tile.width = size;
+  tile.height = size;
+  const tctx = tile.getContext('2d');
+  if (!tctx) return tile;
+  const img = tctx.createImageData(size, size);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = Math.random() > 0.5 ? 255 : 0;
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  tctx.putImageData(img, 0, 0);
+  return tile;
+}
+
 export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
   videoRef,
   width,
@@ -27,6 +46,8 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const scratchRef = useRef<HTMLCanvasElement | null>(null);
+  const grainTileRef = useRef<HTMLCanvasElement | null>(null);
+  const ringFramesRef = useRef<HTMLCanvasElement[]>([]);
   const effectsRef = useRef(effects);
   effectsRef.current = effects;
 
@@ -40,7 +61,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
     const ctx = canvas.getContext('2d', { willReadFrequently: false });
     if (!ctx) return;
 
-    // Render at a crisp 720p-capped preview resolution for 60 FPS scrubbing on M5 Pro
     const maxDim = 960;
     const scale = Math.min(1, maxDim / Math.max(width, height));
     const cw = Math.max(2, Math.round(width * scale));
@@ -61,6 +81,10 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
     const sctx = scratch.getContext('2d');
     if (!sctx) return;
 
+    if (!grainTileRef.current) {
+      grainTileRef.current = createGrainTile(128);
+    }
+
     let rafId = 0;
 
     const drawFrame = () => {
@@ -75,7 +99,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
       ctx.save();
       ctx.clearRect(0, 0, cw, ch);
 
-      // Compute camera shake & zoom pulse transforms
       let tx = 0;
       let ty = 0;
       let zoomScale = 1.0;
@@ -99,7 +122,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         }
       }
 
-      // Base draw with optional gaussian/motion blur
       const blurFx = active.find((e) => e.type === 'gaussian_blur' || e.type === 'motion_blur');
       ctx.save();
       ctx.translate(cw / 2 + tx, ch / 2 + ty);
@@ -115,7 +137,29 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
       ctx.drawImage(video, 0, 0, cw, ch);
       ctx.restore();
 
-      // RGB Split / Chromatic Aberration
+      // Small ring buffer for smoother directional motion blur during playback
+      const motionBlurFx = active.find((e) => e.type === 'motion_blur');
+      if (motionBlurFx && isPlaying) {
+        const snap = document.createElement('canvas');
+        snap.width = cw;
+        snap.height = ch;
+        const snapCtx = snap.getContext('2d');
+        if (snapCtx) {
+          snapCtx.drawImage(video, 0, 0, cw, ch);
+          const ring = ringFramesRef.current;
+          ring.push(snap);
+          const maxBuf = Math.max(2, Math.min(5, Math.round(2 + motionBlurFx.intensity * 3)));
+          while (ring.length > maxBuf) ring.shift();
+          ctx.save();
+          ctx.globalAlpha = 0.18 * motionBlurFx.intensity;
+          for (let i = 0; i < ring.length - 1; i++) {
+            const drift = (ring.length - 1 - i) * 3;
+            ctx.drawImage(ring[i], -drift, 0, cw, ch);
+          }
+          ctx.restore();
+        }
+      }
+
       const rgbFx = active.find((e) => e.type === 'rgb_split' || e.type === 'chromatic_aberration');
       if (rgbFx) {
         const k = rgbFx.intensity;
@@ -130,7 +174,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         ctx.restore();
       }
 
-      // Glitch horizontal slice displacement
       const glitchFx = active.find((e) => e.type === 'glitch');
       if (glitchFx) {
         const k = glitchFx.intensity;
@@ -148,7 +191,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         ctx.restore();
       }
 
-      // Glow / Bloom
       const glowFx = active.find((e) => e.type === 'glow');
       if (glowFx) {
         ctx.save();
@@ -159,7 +201,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         ctx.restore();
       }
 
-      // Light Leak
       const leakFx = active.find((e) => e.type === 'light_leak');
       if (leakFx) {
         const phase = (t * 0.25 * (leakFx.speed || 1)) % 1;
@@ -175,7 +216,6 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         ctx.restore();
       }
 
-      // VHS Distortion (scanlines + subtle magenta/cyan edge tint)
       const vhsFx = active.find((e) => e.type === 'vhs');
       if (vhsFx) {
         ctx.save();
@@ -191,18 +231,20 @@ export const LiveFxCanvas: React.FC<LiveFxCanvasProps> = ({
         ctx.restore();
       }
 
-      // Film Grain
+      // Fast tiled grain overlay (zero per-frame fillRect loops)
       const grainFx = active.find((e) => e.type === 'film_grain');
-      if (grainFx) {
+      if (grainFx && grainTileRef.current) {
         const g = grainFx.intensity;
+        const tile = grainTileRef.current;
+        const ox = -Math.floor((t * 97) % tile.width);
+        const oy = -Math.floor((t * 61) % tile.height);
         ctx.save();
+        ctx.globalCompositeOperation = 'overlay';
         ctx.globalAlpha = 0.14 * g;
-        const step = 4;
-        for (let i = 0; i < 420 * g; i++) {
-          const gx = ((Math.sin(t * 997 + i * 31.7) * 0.5 + 0.5) * cw) | 0;
-          const gy = ((Math.cos(t * 733 + i * 19.3) * 0.5 + 0.5) * ch) | 0;
-          ctx.fillStyle = i % 2 === 0 ? '#ffffff' : '#000000';
-          ctx.fillRect(gx, gy, step, step);
+        for (let x = ox; x < cw; x += tile.width) {
+          for (let y = oy; y < ch; y += tile.height) {
+            ctx.drawImage(tile, x, y);
+          }
         }
         ctx.restore();
       }

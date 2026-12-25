@@ -2,12 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Crop,
+  Eraser,
+  FoldVertical,
   Magnet,
   MousePointerClick,
   Play,
   RotateCcw,
   Scissors,
   Trash2,
+  Wand2,
   X,
   ZoomIn,
   ZoomOut,
@@ -15,8 +18,10 @@ import {
 import {
   ManualSegment,
   ProjectMetadata,
+  RemovalRegion,
   SilenceGap,
   SplitPart,
+  StudioEffectItem,
   SubtitleCue,
   TimeRange,
 } from '../types/editor';
@@ -30,14 +35,18 @@ interface TimelineProps {
   selectedSegmentId: string | null;
   selectedRange: TimeRange | null;
   naturalSnap: boolean;
+  rippleView: boolean;
   cutRanges: TimeRange[];
   silences: SilenceGap[];
   subtitles: SubtitleCue[];
+  studioEffects: StudioEffectItem[];
+  removalRegions: RemovalRegion[];
   splitParts: SplitPart[];
   onSeek: (time: number) => void;
   onSelectSegment: (id: string | null) => void;
   onChangeSelectedRange: (range: TimeRange | null) => void;
   onToggleNaturalSnap: () => void;
+  onToggleRippleView: () => void;
   onSplitAtPlayhead: () => void;
   onSplitAtTime: (time: number) => void;
   onDeleteRange: (range: TimeRange) => void;
@@ -46,6 +55,8 @@ interface TimelineProps {
   onToggleDeleteSegment: (id: string) => void;
   onUpdateSilenceRange: (id: string, cutStart: number, cutEnd: number) => void;
   onToggleSilenceDelete: (id: string) => void;
+  onUpdateStudioEffect: (id: string, patch: Partial<StudioEffectItem>) => void;
+  onUpdateRemovalRegion: (id: string, patch: Partial<RemovalRegion>) => void;
   onRestoreAllCuts: () => void;
 }
 
@@ -53,7 +64,11 @@ type DragAction =
   | { kind: 'scrub' }
   | { kind: 'select'; anchor: number; moved: boolean }
   | { kind: 'resize-left'; fixedEnd: number }
-  | { kind: 'resize-right'; fixedStart: number };
+  | { kind: 'resize-right'; fixedStart: number }
+  | { kind: 'fx-start'; fxId: string; fixedEnd: number }
+  | { kind: 'fx-end'; fxId: string; fixedStart: number }
+  | { kind: 'erase-start'; regId: string; fixedEnd: number }
+  | { kind: 'erase-end'; regId: string; fixedStart: number };
 
 interface ContextMenuState {
   x: number;
@@ -70,14 +85,18 @@ export const Timeline: React.FC<TimelineProps> = ({
   selectedSegmentId,
   selectedRange,
   naturalSnap,
+  rippleView,
   cutRanges,
   silences,
   subtitles,
+  studioEffects,
+  removalRegions,
   splitParts,
   onSeek,
   onSelectSegment,
   onChangeSelectedRange,
   onToggleNaturalSnap,
+  onToggleRippleView,
   onSplitAtPlayhead,
   onSplitAtTime,
   onDeleteRange,
@@ -86,6 +105,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   onToggleDeleteSegment,
   onUpdateSilenceRange,
   onToggleSilenceDelete,
+  onUpdateStudioEffect,
+  onUpdateRemovalRegion,
   onRestoreAllCuts,
 }) => {
   const [zoom, setZoom] = useState(1);
@@ -99,7 +120,39 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const duration = Math.max(0.1, project.duration);
 
-  // Close right-click context menu on outside click or Escape
+  const toDisplayTime = useMemo(() => {
+    if (!rippleView || cutRanges.length === 0) {
+      return (t: number) => t;
+    }
+    const sorted = [...cutRanges].sort((a, b) => a.start - b.start);
+    return (t: number) => {
+      let removed = 0;
+      for (const r of sorted) {
+        if (t >= r.end) removed += r.end - r.start;
+        else if (t > r.start) removed += t - r.start;
+        else break;
+      }
+      return Math.max(0, t - removed);
+    };
+  }, [rippleView, cutRanges]);
+
+  const displayDuration = useMemo(() => {
+    if (!rippleView || cutRanges.length === 0) return duration;
+    return Math.max(0.1, toDisplayTime(duration));
+  }, [rippleView, cutRanges, duration, toDisplayTime]);
+
+  const fromDisplayTime = (dt: number): number => {
+    if (!rippleView || cutRanges.length === 0) return dt;
+    const sorted = [...cutRanges].sort((a, b) => a.start - b.start);
+    let orig = dt;
+    for (const r of sorted) {
+      const len = r.end - r.start;
+      if (orig >= r.start) orig += len;
+      else break;
+    }
+    return Math.max(0, Math.min(duration, orig));
+  };
+
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
@@ -114,7 +167,6 @@ export const Timeline: React.FC<TimelineProps> = ({
     };
   }, [contextMenu]);
 
-  // Clear shiftAnchor if a full selectedRange is cleared externally
   useEffect(() => {
     if (selectedRange) setShiftAnchor(null);
   }, [selectedRange]);
@@ -124,10 +176,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Number((ratio * duration).toFixed(3));
+    const dt = ratio * displayDuration;
+    return Number(fromDisplayTime(dt).toFixed(3));
   };
 
-  // Global mousemove / mouseup listeners so dragging handles or Shift+drag stays smooth outside the track
   useEffect(() => {
     const handleWindowMove = (e: MouseEvent) => {
       const drag = dragRef.current;
@@ -139,9 +191,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       } else if (drag.kind === 'select') {
         if (Math.abs(t - drag.anchor) >= 0.08) {
           drag.moved = true;
-          const start = Math.min(drag.anchor, t);
-          const end = Math.max(drag.anchor, t);
-          onChangeSelectedRange({ start, end });
+          onChangeSelectedRange({ start: Math.min(drag.anchor, t), end: Math.max(drag.anchor, t) });
           onSeek(t);
         }
       } else if (drag.kind === 'resize-left') {
@@ -152,6 +202,18 @@ export const Timeline: React.FC<TimelineProps> = ({
         const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.1, t));
         onChangeSelectedRange({ start: drag.fixedStart, end: nextEnd });
         onSeek(nextEnd);
+      } else if (drag.kind === 'fx-start') {
+        const nextStart = Math.max(0, Math.min(drag.fixedEnd - 0.2, t));
+        onUpdateStudioEffect(drag.fxId, { start: nextStart });
+      } else if (drag.kind === 'fx-end') {
+        const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.2, t));
+        onUpdateStudioEffect(drag.fxId, { end: nextEnd });
+      } else if (drag.kind === 'erase-start') {
+        const nextStart = Math.max(0, Math.min(drag.fixedEnd - 0.2, t));
+        onUpdateRemovalRegion(drag.regId, { start: nextStart });
+      } else if (drag.kind === 'erase-end') {
+        const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.2, t));
+        onUpdateRemovalRegion(drag.regId, { end: nextEnd });
       }
     };
 
@@ -160,7 +222,6 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (!drag) return;
 
       if (drag.kind === 'select' && !drag.moved) {
-        // User did a Shift+Click (without dragging): support natural 2-click range selection!
         const t = timeFromClientX(e.clientX);
         if (shiftAnchor === null) {
           setShiftAnchor(t);
@@ -170,9 +231,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           const start = Math.min(shiftAnchor, t);
           const end = Math.max(shiftAnchor, t);
           setShiftAnchor(null);
-          if (end - start >= 0.08) {
-            onChangeSelectedRange({ start, end });
-          }
+          if (end - start >= 0.08) onChangeSelectedRange({ start, end });
           onSeek(t);
         }
       }
@@ -186,10 +245,18 @@ export const Timeline: React.FC<TimelineProps> = ({
       window.removeEventListener('mousemove', handleWindowMove);
       window.removeEventListener('mouseup', handleWindowUp);
     };
-  }, [duration, onSeek, onChangeSelectedRange, shiftAnchor]);
+  }, [
+    duration,
+    displayDuration,
+    onSeek,
+    onChangeSelectedRange,
+    onUpdateStudioEffect,
+    onUpdateRemovalRegion,
+    shiftAnchor,
+  ]);
 
   const handleTrackMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return; // Ignore right-click
+    if (e.button !== 0) return;
     setContextMenu(null);
     const t = timeFromClientX(e.clientX);
 
@@ -200,7 +267,6 @@ export const Timeline: React.FC<TimelineProps> = ({
       return;
     }
 
-    // Regular click: scrub playhead
     setShiftAnchor(null);
     dragRef.current = { kind: 'scrub' };
     onSeek(t);
@@ -214,15 +280,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     const inSelectedRange = Boolean(
       selectedRange && t >= selectedRange.start - 0.05 && t <= selectedRange.end + 0.05,
     );
-    if (seg && !inSelectedRange) {
-      onSelectSegment(seg.id);
-    }
+    if (seg && !inSelectedRange) onSelectSegment(seg.id);
 
-    // Clamp menu position inside viewport
-    const menuW = 210;
-    const menuH = 220;
-    const x = Math.min(e.clientX, window.innerWidth - menuW - 12);
-    const y = Math.min(e.clientY, window.innerHeight - menuH - 12);
+    const x = Math.min(e.clientX, window.innerWidth - 222);
+    const y = Math.min(e.clientY, window.innerHeight - 232);
     setContextMenu({ x, y, time: t, segment: seg, inSelectedRange });
   };
 
@@ -253,33 +314,42 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const ticks = useMemo(() => {
     const approxCount = Math.max(6, Math.round(10 * zoom));
-    const step = Math.max(1, Math.round(duration / approxCount));
+    const step = Math.max(1, Math.round(displayDuration / approxCount));
     const list: number[] = [];
-    for (let t = 0; t <= duration; t += step) {
-      list.push(t);
-    }
+    for (let t = 0; t <= displayDuration; t += step) list.push(t);
     return list;
-  }, [duration, zoom]);
+  }, [displayDuration, zoom]);
 
-  const playheadPct = Math.min(100, Math.max(0, (currentTime / duration) * 100));
+  const playheadPct = Math.min(100, Math.max(0, (toDisplayTime(currentTime) / displayDuration) * 100));
   const selectedSeg = manualSegments.find((s) => s.id === selectedSegmentId);
+  const hasOverlayTracks = studioEffects.length > 0 || removalRegions.length > 0;
 
   const selectionCenterPct = selectedRange
-    ? Math.max(12, Math.min(88, (((selectedRange.start + selectedRange.end) / 2) / duration) * 100))
+    ? Math.max(
+        12,
+        Math.min(
+          88,
+          (((toDisplayTime(selectedRange.start) + toDisplayTime(selectedRange.end)) / 2) /
+            displayDuration) *
+            100,
+        ),
+      )
     : 50;
 
   return (
-    <section className="h-64 shrink-0 border-t border-studio-border bg-studio-panel flex flex-col select-none relative">
+    <section
+      className={`${
+        hasOverlayTracks ? 'h-76' : 'h-64'
+      } shrink-0 border-t border-studio-border bg-studio-panel flex flex-col select-none relative`}
+    >
       {/* Timeline Toolbar */}
       <div className="h-10 shrink-0 border-b border-studio-border px-3 flex items-center justify-between gap-2 overflow-x-auto">
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Range Select Mode Toggle */}
           <button
             onClick={() => {
               setRangeToolActive((v) => !v);
               setShiftAnchor(null);
             }}
-            title="Select a scene to delete (or hold Shift + Click/Drag anytime)"
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition ${
               rangeToolActive
                 ? 'bg-amber-400 text-zinc-950 border-amber-300 shadow-sm'
@@ -290,11 +360,9 @@ export const Timeline: React.FC<TimelineProps> = ({
             {rangeToolActive ? 'Select Range: ON' : 'Select Cut'}
           </button>
 
-          {/* Mark In (I) & Mark Out (O) */}
           <div className="flex items-center bg-studio-bg rounded-md border border-studio-border p-0.5">
             <button
               onClick={handleMarkIn}
-              title="Mark scene start at playhead (I)"
               className="px-2 py-0.5 rounded text-[11px] font-medium text-zinc-300 hover:bg-studio-elevated hover:text-white transition"
             >
               In (I)
@@ -302,7 +370,6 @@ export const Timeline: React.FC<TimelineProps> = ({
             <div className="w-px h-3.5 bg-studio-border" />
             <button
               onClick={handleMarkOut}
-              title="Mark scene end at playhead (O)"
               className="px-2 py-0.5 rounded text-[11px] font-medium text-zinc-300 hover:bg-studio-elevated hover:text-white transition"
             >
               Out (O)
@@ -311,17 +378,14 @@ export const Timeline: React.FC<TimelineProps> = ({
 
           <button
             onClick={onSplitAtPlayhead}
-            title="Split clip at playhead (S)"
             className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition"
           >
             <Scissors className="w-3.5 h-3.5 text-cyan-400" />
             Split
           </button>
 
-          {/* Natural Snap Toggle */}
           <button
             onClick={onToggleNaturalSnap}
-            title="Auto-snap manual cut edges to nearby silence or word boundaries so words never get chopped mid-syllable"
             className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
               naturalSnap
                 ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
@@ -332,24 +396,33 @@ export const Timeline: React.FC<TimelineProps> = ({
             Natural Snap
           </button>
 
-          {/* Quick Selection Actions right in Toolbar */}
+          <button
+            onClick={onToggleRippleView}
+            title="Collapse deleted cuts visually so scrubbing matches exported pacing"
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
+              rippleView
+                ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50'
+                : 'bg-studio-elevated text-zinc-400 border-studio-border'
+            }`}
+          >
+            <FoldVertical className="w-3 h-3" />
+            Ripple View
+          </button>
+
           {selectedRange && (
             <div className="flex items-center gap-1 ml-1 pl-2 border-l border-studio-border">
               <span className="text-[11px] font-mono text-amber-300">
-                {formatTime(selectedRange.start, true)}–{formatTime(selectedRange.end, true)} (
-                {(selectedRange.end - selectedRange.start).toFixed(1)}s)
+                {formatTime(selectedRange.start, true)}–{formatTime(selectedRange.end, true)}
               </span>
               <button
                 onClick={() => onDeleteRange(selectedRange)}
-                title="Delete selected scene (Delete / Backspace)"
-                className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-white transition shadow-sm"
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-white transition"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Delete Scene
               </button>
               <button
                 onClick={() => onTestCutRange(selectedRange)}
-                title="Preview how natural the video looks & sounds without this scene"
                 className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-700 text-cyan-300 border border-cyan-500/35 transition"
               >
                 <Play className="w-3 h-3 fill-current" />
@@ -357,24 +430,9 @@ export const Timeline: React.FC<TimelineProps> = ({
               </button>
               <button
                 onClick={() => onChangeSelectedRange(null)}
-                title="Clear selection (Esc)"
                 className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-studio-elevated"
               >
                 <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          {!selectedRange && shiftAnchor !== null && (
-            <div className="flex items-center gap-1.5 ml-1 pl-2 border-l border-studio-border text-[11px] text-amber-300">
-              <span>
-                Start marked at <strong className="font-mono">{formatTime(shiftAnchor, true)}</strong> — Shift+Click 2nd point (or press O)
-              </span>
-              <button
-                onClick={() => setShiftAnchor(null)}
-                className="p-0.5 rounded hover:bg-studio-elevated text-zinc-400 hover:text-white"
-              >
-                <X className="w-3 h-3" />
               </button>
             </div>
           )}
@@ -388,19 +446,12 @@ export const Timeline: React.FC<TimelineProps> = ({
                   : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
               }`}
             >
-              {selectedSeg.deleted ? (
-                <>
-                  <RotateCcw className="w-3.5 h-3.5" /> Restore Segment
-                </>
-              ) : (
-                <>
-                  <Trash2 className="w-3.5 h-3.5" /> Delete Segment
-                </>
-              )}
+              {selectedSeg.deleted ? <RotateCcw className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
+              {selectedSeg.deleted ? 'Restore Segment' : 'Delete Segment'}
             </button>
           )}
 
-          {cutRanges.length > 0 && !selectedRange && shiftAnchor === null && (
+          {cutRanges.length > 0 && !selectedRange && shiftAnchor === null && !selectedSeg && (
             <button
               onClick={onRestoreAllCuts}
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-zinc-400 hover:text-zinc-200 hover:bg-studio-elevated transition"
@@ -408,12 +459,6 @@ export const Timeline: React.FC<TimelineProps> = ({
               <RotateCcw className="w-3 h-3" />
               Restore All ({cutRanges.length})
             </button>
-          )}
-
-          {!selectedRange && shiftAnchor === null && !selectedSeg && (
-            <span className="hidden 2xl:inline text-[10px] text-zinc-500 ml-1">
-              Hold <strong className="text-zinc-300">Shift + Click/Drag</strong> between 2 points to select a scene · Right-click for options
-            </span>
           )}
         </div>
 
@@ -435,19 +480,16 @@ export const Timeline: React.FC<TimelineProps> = ({
 
       {/* Tracks Area */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Track Labels */}
         <div className="w-24 shrink-0 border-r border-studio-border bg-studio-panel flex flex-col text-[11px] font-medium text-zinc-400">
-          <div className="h-7 border-b border-studio-border px-3 flex items-center text-zinc-500">
-            Time
-          </div>
+          <div className="h-7 border-b border-studio-border px-3 flex items-center text-zinc-500">Time</div>
           <div className="h-16 border-b border-studio-border px-3 flex items-center">Video</div>
-          <div className="h-14 border-b border-studio-border px-3 flex items-center">
-            Waveform
-          </div>
-          <div className="flex-1 px-3 flex items-center">Subtitles</div>
+          <div className="h-14 border-b border-studio-border px-3 flex items-center">Waveform</div>
+          <div className="h-10 border-b border-studio-border px-3 flex items-center">Subtitles</div>
+          {hasOverlayTracks && (
+            <div className="flex-1 px-3 flex items-center text-fuchsia-300">FX / Erase</div>
+          )}
         </div>
 
-        {/* Scrollable Tracks */}
         <div ref={trackScrollRef} className="flex-1 overflow-x-auto overflow-y-hidden relative bg-studio-bg">
           <div
             ref={trackInnerRef}
@@ -460,17 +502,14 @@ export const Timeline: React.FC<TimelineProps> = ({
               {ticks.map((t) => (
                 <div
                   key={t}
-                  style={{ left: `${(t / duration) * 100}%` }}
+                  style={{ left: `${(t / displayDuration) * 100}%` }}
                   className="absolute top-0 bottom-0 flex flex-col justify-between pointer-events-none"
                 >
-                  <span className="text-[10px] font-mono text-zinc-500 pl-1 pt-0.5">
-                    {formatTime(t)}
-                  </span>
+                  <span className="text-[10px] font-mono text-zinc-500 pl-1 pt-0.5">{formatTime(t)}</span>
                   <div className="w-px h-2 bg-zinc-700" />
                 </div>
               ))}
 
-              {/* Floating Quick-Delete Pill right above Selected Range */}
               {selectedRange && (
                 <div
                   style={{ left: `${selectionCenterPct}%` }}
@@ -479,21 +518,19 @@ export const Timeline: React.FC<TimelineProps> = ({
                 >
                   <button
                     onClick={() => onDeleteRange(selectedRange)}
-                    className="px-2 py-0.5 rounded-full bg-rose-500 hover:bg-rose-400 text-white font-semibold flex items-center gap-1 transition"
+                    className="px-2 py-0.5 rounded-full bg-rose-500 hover:bg-rose-400 text-white font-semibold flex items-center gap-1"
                   >
                     <Trash2 className="w-2.5 h-2.5" /> Delete
                   </button>
                   <button
                     onClick={() => onTestCutRange(selectedRange)}
-                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-cyan-300 flex items-center gap-0.5 transition"
-                    title="Preview across this cut before deleting"
+                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-cyan-300 flex items-center gap-0.5"
                   >
                     <Play className="w-2.5 h-2.5 fill-current" /> Test
                   </button>
                   <button
                     onClick={() => onKeepOnlyRange(selectedRange)}
-                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5 transition"
-                    title="Keep only this selected scene and delete everything else"
+                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5"
                   >
                     <Crop className="w-2.5 h-2.5" /> Keep Only
                   </button>
@@ -507,7 +544,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               )}
             </div>
 
-            {/* Video Filmstrip, Segments, Cuts & Interactive Range Selection */}
+            {/* Video Filmstrip Track */}
             <div
               className="h-16 border-b border-studio-border relative p-1.5"
               onContextMenu={handleVideoTrackContextMenu}
@@ -525,10 +562,12 @@ export const Timeline: React.FC<TimelineProps> = ({
                   ))}
                 </div>
 
-                {/* Clickable Manual Segments */}
                 {manualSegments.map((seg) => {
-                  const left = (seg.start / duration) * 100;
-                  const width = ((seg.end - seg.start) / duration) * 100;
+                  const sDisp = toDisplayTime(seg.start);
+                  const eDisp = toDisplayTime(seg.end);
+                  if (rippleView && seg.deleted) return null;
+                  const left = (sDisp / displayDuration) * 100;
+                  const width = Math.max(0.2, ((eDisp - sDisp) / displayDuration) * 100);
                   const isSelected = seg.id === selectedSegmentId;
                   return (
                     <div
@@ -539,11 +578,6 @@ export const Timeline: React.FC<TimelineProps> = ({
                         onSelectSegment(seg.id);
                       }}
                       style={{ left: `${left}%`, width: `${width}%` }}
-                      title={
-                        seg.deleted
-                          ? `Deleted scene (${formatTime(seg.start, true)}–${formatTime(seg.end, true)}) — Right-click to restore`
-                          : `Scene (${formatTime(seg.start, true)}–${formatTime(seg.end, true)}) — Shift+Click/Drag to cut, Right-click for menu`
-                      }
                       className={`absolute top-0 bottom-0 border-r border-cyan-400/50 transition cursor-pointer ${
                         seg.deleted ? 'cut-stripes' : ''
                       } ${isSelected ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-400/10' : ''}`}
@@ -551,25 +585,23 @@ export const Timeline: React.FC<TimelineProps> = ({
                   );
                 })}
 
-                {/* Highlighted Cut Ranges (Fillers, Silences & Deleted Manual Scenes) */}
-                {cutRanges.map((cut, idx) => {
-                  const left = (cut.start / duration) * 100;
-                  const width = Math.max(0.25, ((cut.end - cut.start) / duration) * 100);
-                  return (
-                    <div
-                      key={idx}
-                      style={{ left: `${left}%`, width: `${width}%` }}
-                      title={`Cut: ${formatTime(cut.start, true)} – ${formatTime(cut.end, true)}`}
-                      className="absolute top-0 bottom-0 cut-stripes border-x border-rose-500/80 pointer-events-none"
-                    />
-                  );
-                })}
+                {!rippleView &&
+                  cutRanges.map((cut, idx) => {
+                    const left = (cut.start / duration) * 100;
+                    const width = Math.max(0.25, ((cut.end - cut.start) / duration) * 100);
+                    return (
+                      <div
+                        key={idx}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        className="absolute top-0 bottom-0 cut-stripes border-x border-rose-500/80 pointer-events-none"
+                      />
+                    );
+                  })}
 
-                {/* First Shift+Click Anchor Marker */}
                 {shiftAnchor !== null && !selectedRange && (
                   <div
-                    style={{ left: `${(shiftAnchor / duration) * 100}%` }}
-                    className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-20 pointer-events-none shadow-[0_0_8px_rgba(251,191,36,0.9)]"
+                    style={{ left: `${(toDisplayTime(shiftAnchor) / displayDuration) * 100}%` }}
+                    className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-20 pointer-events-none"
                   >
                     <span className="absolute top-0.5 left-1 px-1 rounded bg-amber-400 text-zinc-950 text-[9px] font-bold whitespace-nowrap">
                       IN {formatTime(shiftAnchor, true)}
@@ -577,50 +609,44 @@ export const Timeline: React.FC<TimelineProps> = ({
                   </div>
                 )}
 
-                {/* Active Manual Range Selection with Draggable In / Out Handles */}
                 {selectedRange && (
                   <div
                     style={{
-                      left: `${(selectedRange.start / duration) * 100}%`,
-                      width: `${Math.max(0.4, ((selectedRange.end - selectedRange.start) / duration) * 100)}%`,
+                      left: `${(toDisplayTime(selectedRange.start) / displayDuration) * 100}%`,
+                      width: `${Math.max(
+                        0.4,
+                        ((toDisplayTime(selectedRange.end) - toDisplayTime(selectedRange.start)) /
+                          displayDuration) *
+                          100,
+                      )}%`,
                     }}
                     onContextMenu={handleVideoTrackContextMenu}
                     className="absolute top-0 bottom-0 bg-amber-400/25 border-y-2 border-amber-400 z-20"
                   >
-                    {/* Left Drag Handle */}
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         e.preventDefault();
                         dragRef.current = { kind: 'resize-left', fixedEnd: selectedRange.end };
                       }}
-                      title="Drag to fine-tune cut start"
-                      className="absolute left-0 top-0 bottom-0 w-2.5 -ml-1 bg-amber-400 hover:bg-amber-300 cursor-ew-resize flex items-center justify-center shadow"
-                    >
-                      <div className="w-0.5 h-5 bg-zinc-950/70 rounded-full" />
-                    </div>
-
-                    {/* Right Drag Handle */}
+                      className="absolute left-0 top-0 bottom-0 w-2.5 -ml-1 bg-amber-400 hover:bg-amber-300 cursor-ew-resize"
+                    />
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation();
                         e.preventDefault();
                         dragRef.current = { kind: 'resize-right', fixedStart: selectedRange.start };
                       }}
-                      title="Drag to fine-tune cut end"
-                      className="absolute right-0 top-0 bottom-0 w-2.5 -mr-1 bg-amber-400 hover:bg-amber-300 cursor-ew-resize flex items-center justify-center shadow"
-                    >
-                      <div className="w-0.5 h-5 bg-zinc-950/70 rounded-full" />
-                    </div>
+                      className="absolute right-0 top-0 bottom-0 w-2.5 -mr-1 bg-amber-400 hover:bg-amber-300 cursor-ew-resize"
+                    />
                   </div>
                 )}
 
-                {/* Split Plan Boundary Markers */}
                 {splitParts.map((part, idx) =>
                   idx > 0 ? (
                     <div
                       key={part.id}
-                      style={{ left: `${(part.start / duration) * 100}%` }}
+                      style={{ left: `${(toDisplayTime(part.start) / displayDuration) * 100}%` }}
                       className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10 pointer-events-none"
                     >
                       <span className="absolute top-0.5 left-1 px-1 rounded bg-amber-400 text-zinc-950 text-[9px] font-bold whitespace-nowrap">
@@ -632,7 +658,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               </div>
             </div>
 
-            {/* Interactive WaveSurfer.js Waveform + Draggable Silence Regions Track */}
+            {/* Waveform Track */}
             <div className="h-14 border-b border-studio-border relative px-1.5 py-1">
               <WaveformTrack
                 peaks={project.waveform}
@@ -646,34 +672,113 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
 
             {/* Subtitles Track */}
-            <div className="flex-1 relative px-1.5 py-1.5">
+            <div className="h-10 border-b border-studio-border relative px-1.5 py-1">
               <div className="relative w-full h-full rounded-md bg-zinc-950/60 border border-zinc-800/70 overflow-hidden">
-                {subtitles.length === 0 ? (
-                  <div className="h-full flex items-center justify-center text-[11px] text-zinc-600">
-                    Run Auto-Transcribe in Smart Cut, or hold Shift + Click/Drag on Video track to cut scenes manually
-                  </div>
-                ) : (
-                  subtitles.map((cue) => {
-                    const left = (cue.start / duration) * 100;
-                    const width = Math.max(0.6, ((cue.end - cue.start) / duration) * 100);
-                    return (
-                      <div
-                        key={cue.id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSeek(cue.start);
-                        }}
-                        style={{ left: `${left}%`, width: `${width}%` }}
-                        title={cue.text}
-                        className="absolute top-1 bottom-1 rounded bg-indigo-500/30 border border-indigo-400/60 px-1.5 flex items-center overflow-hidden hover:bg-indigo-500/45 cursor-pointer"
-                      >
-                        <span className="text-[10px] text-indigo-100 truncate">{cue.text}</span>
-                      </div>
-                    );
-                  })
-                )}
+                {subtitles.map((cue) => {
+                  const sDisp = toDisplayTime(cue.start);
+                  const eDisp = toDisplayTime(cue.end);
+                  const left = (sDisp / displayDuration) * 100;
+                  const width = Math.max(0.6, ((eDisp - sDisp) / displayDuration) * 100);
+                  return (
+                    <div
+                      key={cue.id}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeek(cue.start);
+                      }}
+                      style={{ left: `${left}%`, width: `${width}%` }}
+                      title={cue.text}
+                      className="absolute top-0.5 bottom-0.5 rounded bg-indigo-500/30 border border-indigo-400/60 px-1 flex items-center overflow-hidden hover:bg-indigo-500/45 cursor-pointer"
+                    >
+                      <span className="text-[9px] text-indigo-100 truncate">{cue.text}</span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
+
+            {/* FX & Object Erase Range Bars Track */}
+            {hasOverlayTracks && (
+              <div className="flex-1 relative px-1.5 py-1">
+                <div className="relative w-full h-full rounded-md bg-zinc-950/70 border border-zinc-800/80 overflow-hidden">
+                  {studioEffects.map((fx) => {
+                    const endT = fx.end > fx.start ? fx.end : duration;
+                    const left = (toDisplayTime(fx.start) / displayDuration) * 100;
+                    const width = Math.max(
+                      1.2,
+                      ((toDisplayTime(endT) - toDisplayTime(fx.start)) / displayDuration) * 100,
+                    );
+                    return (
+                      <div
+                        key={fx.id}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        className={`absolute top-0.5 h-[44%] rounded bg-fuchsia-500/30 border border-fuchsia-400/70 px-1 flex items-center gap-1 ${
+                          fx.enabled ? 'opacity-100' : 'opacity-40'
+                        }`}
+                      >
+                        <div
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            dragRef.current = { kind: 'fx-start', fxId: fx.id, fixedEnd: endT };
+                          }}
+                          className="w-1.5 h-full -ml-1 bg-fuchsia-300 cursor-ew-resize rounded-l"
+                        />
+                        <Wand2 className="w-2.5 h-2.5 text-fuchsia-200 shrink-0" />
+                        <span className="text-[9px] text-fuchsia-100 truncate">{fx.label}</span>
+                        <div
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            dragRef.current = { kind: 'fx-end', fxId: fx.id, fixedStart: fx.start };
+                          }}
+                          className="w-1.5 h-full -mr-1 ml-auto bg-fuchsia-300 cursor-ew-resize rounded-r"
+                        />
+                      </div>
+                    );
+                  })}
+
+                  {removalRegions.map((reg) => {
+                    const endT = reg.end > reg.start ? reg.end : duration;
+                    const left = (toDisplayTime(reg.start) / displayDuration) * 100;
+                    const width = Math.max(
+                      1.2,
+                      ((toDisplayTime(endT) - toDisplayTime(reg.start)) / displayDuration) * 100,
+                    );
+                    return (
+                      <div
+                        key={reg.id}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        className={`absolute bottom-0.5 h-[44%] rounded bg-rose-500/30 border border-rose-400/70 px-1 flex items-center gap-1 ${
+                          reg.enabled ? 'opacity-100' : 'opacity-40'
+                        }`}
+                      >
+                        <div
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            dragRef.current = { kind: 'erase-start', regId: reg.id, fixedEnd: endT };
+                          }}
+                          className="w-1.5 h-full -ml-1 bg-rose-300 cursor-ew-resize rounded-l"
+                        />
+                        <Eraser className="w-2.5 h-2.5 text-rose-200 shrink-0" />
+                        <span className="text-[9px] text-rose-100 truncate">{reg.label}</span>
+                        <div
+                          onMouseDown={(e) => {
+                            e.stopPropagation();
+                            dragRef.current = {
+                              kind: 'erase-end',
+                              regId: reg.id,
+                              fixedStart: reg.start,
+                            };
+                          }}
+                          className="w-1.5 h-full -mr-1 ml-auto bg-rose-300 cursor-ew-resize rounded-r"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Playhead Needle */}
             <div
@@ -696,124 +801,41 @@ export const Timeline: React.FC<TimelineProps> = ({
           <div className="px-3 py-1 text-[10px] font-mono text-zinc-500 border-b border-studio-border mb-1">
             At {formatTime(contextMenu.time, true)}
           </div>
-
-          {selectedRange && contextMenu.inSelectedRange ? (
-            <>
-              <button
-                onClick={() => {
-                  onDeleteRange(selectedRange);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-rose-500/20 text-rose-300 flex items-center gap-2 font-medium"
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Delete Selected Scene
-              </button>
-              <button
-                onClick={() => {
-                  onTestCutRange(selectedRange);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" /> Test Cut Transition
-              </button>
-              <button
-                onClick={() => {
-                  onKeepOnlyRange(selectedRange);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-200 flex items-center gap-2"
-              >
-                <Crop className="w-3.5 h-3.5" /> Keep Only This Scene
-              </button>
-              <button
-                onClick={() => {
-                  onChangeSelectedRange(null);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-400 flex items-center gap-2"
-              >
-                <X className="w-3.5 h-3.5" /> Clear Selection
-              </button>
-            </>
-          ) : (
-            <>
-              {contextMenu.segment && (
-                <button
-                  onClick={() => {
-                    onToggleDeleteSegment(contextMenu.segment!.id);
-                    setContextMenu(null);
-                  }}
-                  className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
-                    contextMenu.segment.deleted
-                      ? 'hover:bg-emerald-500/20 text-emerald-300'
-                      : 'hover:bg-rose-500/20 text-rose-300'
-                  }`}
-                >
-                  {contextMenu.segment.deleted ? (
-                    <>
-                      <RotateCcw className="w-3.5 h-3.5" /> Restore This Scene
-                    </>
-                  ) : (
-                    <>
-                      <Trash2 className="w-3.5 h-3.5" /> Delete This Segment
-                    </>
-                  )}
-                </button>
-              )}
-
-              {contextMenu.segment && contextMenu.segment.deleted && (
-                <button
-                  onClick={() => {
-                    onTestCutRange({
-                      start: contextMenu.segment!.start,
-                      end: contextMenu.segment!.end,
-                    });
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" /> Preview Cut Join
-                </button>
-              )}
-
-              <button
-                onClick={() => {
-                  onSplitAtTime(contextMenu.time);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
-              >
-                <Scissors className="w-3.5 h-3.5 text-cyan-400" /> Split Clip Here
-              </button>
-
-              <button
-                onClick={() => {
-                  setShiftAnchor(contextMenu.time);
-                  onChangeSelectedRange(null);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
-              >
-                <Check className="w-3.5 h-3.5 text-amber-400" /> Mark Cut Start Here
-              </button>
-
-              {shiftAnchor !== null && Math.abs(contextMenu.time - shiftAnchor) >= 0.1 && (
-                <button
-                  onClick={() => {
-                    const start = Math.min(shiftAnchor, contextMenu.time);
-                    const end = Math.max(shiftAnchor, contextMenu.time);
-                    setShiftAnchor(null);
-                    onChangeSelectedRange({ start, end });
-                    setContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 text-left hover:bg-amber-500/20 text-amber-300 flex items-center gap-2"
-                >
-                  <Check className="w-3.5 h-3.5" /> Mark Cut End Here
-                </button>
-              )}
-            </>
+          {contextMenu.segment && (
+            <button
+              onClick={() => {
+                onToggleDeleteSegment(contextMenu.segment!.id);
+                setContextMenu(null);
+              }}
+              className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
+                contextMenu.segment.deleted
+                  ? 'hover:bg-emerald-500/20 text-emerald-300'
+                  : 'hover:bg-rose-500/20 text-rose-300'
+              }`}
+            >
+              {contextMenu.segment.deleted ? <RotateCcw className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
+              {contextMenu.segment.deleted ? 'Restore This Scene' : 'Delete This Segment'}
+            </button>
           )}
+          <button
+            onClick={() => {
+              onSplitAtTime(contextMenu.time);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+          >
+            <Scissors className="w-3.5 h-3.5 text-cyan-400" /> Split Clip Here
+          </button>
+          <button
+            onClick={() => {
+              setShiftAnchor(contextMenu.time);
+              onChangeSelectedRange(null);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+          >
+            <Check className="w-3.5 h-3.5 text-amber-400" /> Mark Cut Start Here
+          </button>
         </div>
       )}
     </section>
