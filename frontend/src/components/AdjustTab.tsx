@@ -16,7 +16,13 @@ import {
   Zap,
   ZoomIn,
 } from 'lucide-react';
-import { SpeedRampSegment, ZoomCue } from '../api/studioExtras';
+import {
+  PipOverlayItem,
+  ProductTagOverlay,
+  SpeedRampSegment,
+  WhiteBalanceSettings,
+  ZoomCue,
+} from '../api/studioExtras';
 import {
   AspectRatio,
   ColorPreset,
@@ -30,6 +36,7 @@ import {
   VideoAdjustments,
 } from '../types/editor';
 import { formatTime } from '../utils/time';
+import { CreatorOverlaysPanel } from './CreatorOverlaysPanel';
 
 interface AdjustTabProps {
   hasProject: boolean;
@@ -46,6 +53,11 @@ interface AdjustTabProps {
   zoomCues: ZoomCue[];
   zoomPickMode: boolean;
   repickingZoomId: string | null;
+  whiteBalance: WhiteBalanceSettings;
+  wbPickMode: boolean;
+  productTags: ProductTagOverlay[];
+  pipOverlays: PipOverlayItem[];
+  uploadingPip: boolean;
   onChange: (patch: Partial<VideoAdjustments>) => void;
   onApplyPreset: (preset: ExportPresetConfig) => void;
   onRunSmartReframe: () => void;
@@ -55,6 +67,14 @@ interface AdjustTabProps {
   onToggleZoomPickMode: (enabled: boolean, repickId?: string | null) => void;
   onUpdateZoomCue: (id: string, patch: Partial<ZoomCue>) => void;
   onDeleteZoomCue: (id: string) => void;
+  onChangeWhiteBalance: (wb: WhiteBalanceSettings) => void;
+  onToggleWbPickMode: (enabled: boolean) => void;
+  onAddProductTag: (tag: Omit<ProductTagOverlay, 'id'>) => void;
+  onUpdateProductTag: (id: string, patch: Partial<ProductTagOverlay>) => void;
+  onDeleteProductTag: (id: string) => void;
+  onUploadPipImage: (file: File) => Promise<void>;
+  onUpdatePipOverlay: (id: string, patch: Partial<PipOverlayItem>) => void;
+  onDeletePipOverlay: (id: string) => void;
   onSeek: (time: number) => void;
 }
 
@@ -101,6 +121,11 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
   zoomCues,
   zoomPickMode,
   repickingZoomId,
+  whiteBalance,
+  wbPickMode,
+  productTags,
+  pipOverlays,
+  uploadingPip,
   onChange,
   onApplyPreset,
   onRunSmartReframe,
@@ -110,12 +135,20 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
   onToggleZoomPickMode,
   onUpdateZoomCue,
   onDeleteZoomCue,
+  onChangeWhiteBalance,
+  onToggleWbPickMode,
+  onAddProductTag,
+  onUpdateProductTag,
+  onDeleteProductTag,
+  onUploadPipImage,
+  onUpdatePipOverlay,
+  onDeletePipOverlay,
   onSeek,
 }) => {
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video to apply platform presets, Speed Ramps, Click-to-Zoom close-ups, Smart Auto-Reframe tracking, HDR mastering, and color grading.
+        Upload a video to apply White Balance, Product Tags, PiP Study Screenshots, Speed Ramps, Click-to-Zoom close-ups, Smart Reframe, and color grading.
       </div>
     );
   }
@@ -125,7 +158,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
       <div className="flex items-center justify-between">
         <div className="text-xs font-semibold text-white flex items-center gap-1.5">
           <Sliders className="w-3.5 h-3.5 text-cyan-400" />
-          Motion, Zoom, Reframe &amp; Color
+          Overlays, Motion, Zoom &amp; Color
         </div>
         <button
           onClick={() => onChange(DEFAULT_ADJUSTMENTS)}
@@ -134,6 +167,27 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
           <RotateCcw className="w-3 h-3" /> Reset
         </button>
       </div>
+
+      {/* White Balance, Product Tags & PiP Study Screenshots */}
+      <CreatorOverlaysPanel
+        duration={duration}
+        currentTime={currentTime}
+        selectedRange={selectedRange}
+        whiteBalance={whiteBalance}
+        wbPickMode={wbPickMode}
+        productTags={productTags}
+        pipOverlays={pipOverlays}
+        uploadingPip={uploadingPip}
+        onChangeWhiteBalance={onChangeWhiteBalance}
+        onToggleWbPickMode={onToggleWbPickMode}
+        onAddProductTag={onAddProductTag}
+        onUpdateProductTag={onUpdateProductTag}
+        onDeleteProductTag={onDeleteProductTag}
+        onUploadPipImage={onUploadPipImage}
+        onUpdatePipOverlay={onUpdatePipOverlay}
+        onDeletePipOverlay={onDeletePipOverlay}
+        onSeek={onSeek}
+      />
 
       {/* Per-Segment Speed Ramps (Timelapse for Makeup Blending / Study Notes) */}
       <div className="p-3 rounded-xl bg-studio-bg border border-amber-500/30 space-y-2.5">
@@ -263,7 +317,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
         )}
       </div>
 
-      {/* Click-to-Zoom Close-Ups (Eyes, Lips, Blending, Notes) */}
+      {/* Click-to-Zoom Close-Ups */}
       <div className="p-3 rounded-xl bg-studio-bg border border-cyan-500/30 space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="text-xs font-semibold text-cyan-200 flex items-center gap-1.5">
@@ -419,7 +473,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
         </div>
       </div>
 
-      {/* Pro Video Mastering: HDR, Detail Restore, Jump-Cut Punch-In */}
+      {/* Pro Video Mastering */}
       <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-3">
         <div className="flex items-center justify-between">
           <div className="text-xs font-semibold text-white flex items-center gap-1.5">

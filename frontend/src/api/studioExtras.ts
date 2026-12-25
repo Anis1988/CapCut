@@ -1,4 +1,5 @@
 import {
+  AsrEngine,
   AudioSettings,
   ProjectMetadata,
   ReframeKeyframe,
@@ -10,7 +11,6 @@ import {
   VideoAdjustments,
   VideoFxSettings,
   WhisperModelSize,
-  AsrEngine,
 } from '../types/editor';
 
 export type StylePresetCategory = 'makeup' | 'nursing' | 'custom';
@@ -67,6 +67,46 @@ export interface VoiceoverTrack {
   duration: number;
   volume: number;
   mute_original: boolean;
+  enabled: boolean;
+}
+
+export interface WhiteBalanceSettings {
+  temperature: number; // -1 (cool) .. +1 (warm)
+  tint: number; // -1 (green) .. +1 (magenta)
+}
+
+export const DEFAULT_WHITE_BALANCE: WhiteBalanceSettings = {
+  temperature: 0,
+  tint: 0,
+};
+
+export type ProductTagPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+export type ProductTagTheme = 'glass' | 'rose' | 'cream' | 'dark';
+
+export interface ProductTagOverlay {
+  id: string;
+  brand: string;
+  product: string;
+  shade: string;
+  start: number;
+  end: number;
+  position: ProductTagPosition;
+  theme: ProductTagTheme;
+  enabled: boolean;
+}
+
+export type PipLayout = 'card-tr' | 'card-tl' | 'card-br' | 'card-bl' | 'split-top' | 'split-bottom';
+
+export interface PipOverlayItem {
+  id: string;
+  label: string;
+  filename: string;
+  url: string;
+  start: number;
+  end: number;
+  layout: PipLayout;
+  scale: number;
+  rounded: boolean;
   enabled: boolean;
 }
 
@@ -463,6 +503,19 @@ export async function revealInFinder(payload: {
   return handleJson(res);
 }
 
+export async function uploadPipImage(
+  projectId: string,
+  file: File,
+): Promise<{ id: string; filename: string; original_name: string; url: string; width: number; height: number }> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/pip-image`, {
+    method: 'POST',
+    body: form,
+  });
+  return handleJson(res);
+}
+
 export async function uploadVoiceover(
   projectId: string,
   blob: Blob,
@@ -623,6 +676,9 @@ export async function startExportJobWithMotion(
     speed_ramps: SpeedRampSegment[];
     zoom_cues: ZoomCue[];
     voiceover_tracks: VoiceoverTrack[];
+    white_balance: WhiteBalanceSettings;
+    product_tags: ProductTagOverlay[];
+    pip_overlays: PipOverlayItem[];
     resolution: ResolutionOption;
     burn_subtitles: boolean;
     output_name: string;

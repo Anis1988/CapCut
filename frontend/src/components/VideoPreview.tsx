@@ -8,6 +8,7 @@ import {
   Layers,
   Loader2,
   Pause,
+  Pipette,
   Play,
   RefreshCw,
   Repeat,
@@ -22,7 +23,10 @@ import {
 } from 'lucide-react';
 import {
   evaluateZoomAtTime,
+  PipOverlayItem,
+  ProductTagOverlay,
   SpeedRampSegment,
+  WhiteBalanceSettings,
   ZoomCue,
 } from '../api/studioExtras';
 import {
@@ -62,6 +66,10 @@ interface VideoPreviewProps {
   speedRamps: SpeedRampSegment[];
   zoomCues: ZoomCue[];
   zoomPickMode: boolean;
+  whiteBalance: WhiteBalanceSettings;
+  wbPickMode: boolean;
+  productTags: ProductTagOverlay[];
+  pipOverlays: PipOverlayItem[];
   reframeKeyframes: ReframeKeyframe[];
   eraseDrawMode: boolean;
   eraseTool: RemovalTool;
@@ -74,6 +82,8 @@ interface VideoPreviewProps {
   onExitEraseDrawMode: () => void;
   onPickZoomPoint: (pt: NormPoint) => void;
   onExitZoomPickMode: () => void;
+  onPickWhiteBalance: (wb: WhiteBalanceSettings) => void;
+  onExitWbPickMode: () => void;
   onUploadFile: (file: File) => void;
   onStitchFiles: (files: File[]) => void;
   onOpenStitchModal: () => void;
@@ -106,6 +116,39 @@ function interpolateReframe(keyframes: ReframeKeyframe[], t: number): { x: numbe
   return { x: last.x, y: last.y };
 }
 
+function tagThemeClasses(theme: ProductTagOverlay['theme']): { box: string; accent: string; title: string; sub: string } {
+  if (theme === 'rose') {
+    return {
+      box: 'bg-[#2d101e]/85 border-pink-400/80',
+      accent: 'bg-pink-400',
+      title: 'text-white',
+      sub: 'text-pink-200',
+    };
+  }
+  if (theme === 'cream') {
+    return {
+      box: 'bg-[#faf6f0]/92 border-[#d6c4ae]',
+      accent: 'bg-[#b47856]',
+      title: 'text-stone-900',
+      sub: 'text-stone-600',
+    };
+  }
+  if (theme === 'dark') {
+    return {
+      box: 'bg-zinc-950/92 border-zinc-700',
+      accent: 'bg-cyan-400',
+      title: 'text-white',
+      sub: 'text-zinc-300',
+    };
+  }
+  return {
+    box: 'bg-zinc-900/80 border-white/50 backdrop-blur-md',
+    accent: 'bg-fuchsia-400',
+    title: 'text-white',
+    sub: 'text-zinc-200',
+  };
+}
+
 export const VideoPreview: React.FC<VideoPreviewProps> = ({
   project,
   uploading,
@@ -127,6 +170,10 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   speedRamps,
   zoomCues,
   zoomPickMode,
+  whiteBalance,
+  wbPickMode,
+  productTags,
+  pipOverlays,
   reframeKeyframes,
   eraseDrawMode,
   eraseTool,
@@ -139,6 +186,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onExitEraseDrawMode,
   onPickZoomPoint,
   onExitZoomPickMode,
+  onPickWhiteBalance,
+  onExitWbPickMode,
   onUploadFile,
   onStitchFiles,
   onOpenStitchModal,
@@ -175,6 +224,33 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   }, [speedRamps, currentTime]);
 
   const activeZoom = useMemo(() => evaluateZoomAtTime(zoomCues, currentTime), [zoomCues, currentTime]);
+
+  const activeProductTags = useMemo(() => {
+    return productTags.filter(
+      (t) =>
+        t.enabled &&
+        t.end > t.start + 0.05 &&
+        currentTime >= t.start &&
+        currentTime <= t.end &&
+        (t.brand.trim() || t.product.trim() || t.shade.trim()),
+    );
+  }, [productTags, currentTime]);
+
+  const activePipOverlays = useMemo(() => {
+    return pipOverlays.filter(
+      (p) => p.enabled && p.end > p.start + 0.05 && currentTime >= p.start && currentTime <= p.end,
+    );
+  }, [pipOverlays, currentTime]);
+
+  const wbActive = Math.abs(whiteBalance.temperature) > 0.005 || Math.abs(whiteBalance.tint) > 0.005;
+  const wbMatrix = useMemo(() => {
+    const t = Math.max(-1, Math.min(1, whiteBalance.temperature));
+    const ti = Math.max(-1, Math.min(1, whiteBalance.tint));
+    const rGain = 1 + Math.max(-0.35, Math.min(0.35, t * 0.22 + ti * 0.08));
+    const gGain = 1 + Math.max(-0.35, Math.min(0.35, -ti * 0.18));
+    const bGain = 1 + Math.max(-0.35, Math.min(0.35, -t * 0.22 + ti * 0.08));
+    return `${rGain.toFixed(3)} 0 0 0 0 0 ${gGain.toFixed(3)} 0 0 0 0 0 ${bGain.toFixed(3)} 0 0 0 0 0 1 0`;
+  }, [whiteBalance]);
 
   useEffect(() => {
     setVideoError(null);
@@ -215,7 +291,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     return { width: Math.max(120, width), height: Math.max(120, height) };
   }, [project, stageSize, adjustments.aspect_ratio]);
 
-  // Sync global + per-segment speed ramp playbackRate, mute, and native loop
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
@@ -385,8 +460,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     } else if (adjustments.preset === 'cool') {
       extra = ' hue-rotate(12deg)';
     }
-    return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${extra}`;
-  }, [adjustments]);
+    const wbPart = wbActive ? ' url(#capcut-wb-filter)' : '';
+    return `brightness(${b.toFixed(2)}) contrast(${c.toFixed(2)}) saturate(${s.toFixed(2)})${extra}${wbPart}`;
+  }, [adjustments, wbActive]);
 
   const smartObjectPosition = useMemo(() => {
     if (
@@ -464,6 +540,45 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     if (pt) onPickZoomPoint(pt);
   };
 
+  const handleWbPickClick = (e: React.MouseEvent) => {
+    if (!wbPickMode) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const vid = videoRef.current;
+    const pt = getNormPoint(e.clientX, e.clientY);
+    if (!vid || !pt || vid.videoWidth <= 0 || vid.videoHeight <= 0) return;
+
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(vid, 0, 0, 64, 64);
+      const sx = Math.max(0, Math.min(63, Math.round(pt.x * 63)));
+      const sy = Math.max(0, Math.min(63, Math.round(pt.y * 63)));
+      const data = ctx.getImageData(Math.max(0, sx - 1), Math.max(0, sy - 1), 3, 3).data;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      const count = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        rSum += data[i];
+        gSum += data[i + 1];
+        bSum += data[i + 2];
+      }
+      const r = rSum / count;
+      const g = gSum / count;
+      const b = bSum / count;
+      const avg = Math.max(30, (r + g + b) / 3);
+      const temp = Math.max(-1, Math.min(1, Number((((b - r) / avg) * 1.45).toFixed(2))));
+      const tint = Math.max(-1, Math.min(1, Number((((g - (r + b) / 2) / avg) * 1.85).toFixed(2))));
+      onPickWhiteBalance({ temperature: temp, tint });
+    } catch {
+      onExitWbPickMode();
+    }
+  };
+
   const activeRegionsAtTime = useMemo(() => {
     return removalRegions.filter(
       (r) =>
@@ -483,6 +598,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       onUploadFile(files[0]);
     }
   };
+
+  const isVerticalFrame = frameDimensions.height > frameDimensions.width;
 
   if (!project) {
     return (
@@ -563,8 +680,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Speed &amp; Zoom</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Timelapse &amp; close-up cues</div>
+                  <div className="text-xs font-medium text-zinc-200">Speed, Zoom &amp; PiP</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Timelapse, tags &amp; notes</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Eraser className="w-4 h-4 text-rose-400 mb-1" />
@@ -581,11 +698,33 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-studio-bg">
+      {/* Hidden SVG White Balance Color Matrix matching FFmpeg colorbalance */}
+      <svg className="hidden" aria-hidden="true">
+        <defs>
+          <filter id="capcut-wb-filter" colorInterpolationFilters="sRGB">
+            <feColorMatrix type="matrix" values={wbMatrix} />
+          </filter>
+        </defs>
+      </svg>
+
       <div
         ref={stageRef}
         className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden relative"
       >
-        {zoomPickMode && (
+        {wbPickMode && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-amber-400 text-zinc-950 text-xs font-semibold shadow-lg flex items-center gap-2">
+            <Pipette className="w-3.5 h-3.5" />
+            <span>Click any white or neutral area (wall, paper, shirt) to neutralize lighting</span>
+            <button
+              onClick={onExitWbPickMode}
+              className="ml-1 px-1.5 py-0.5 rounded bg-black/20 hover:bg-black/35 text-[10px] flex items-center gap-0.5"
+            >
+              <X className="w-3 h-3" /> Done
+            </button>
+          </div>
+        )}
+
+        {!wbPickMode && zoomPickMode && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-cyan-400 text-zinc-950 text-xs font-semibold shadow-lg flex items-center gap-2">
             <Crosshair className="w-3.5 h-3.5" />
             <span>Click eyes, lips, or any detail on the video to set Close-Up Zoom</span>
@@ -598,7 +737,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           </div>
         )}
 
-        {!zoomPickMode && loopRange && (
+        {!wbPickMode && !zoomPickMode && loopRange && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-amber-400/95 text-zinc-950 text-[11px] font-semibold shadow-lg flex items-center gap-2">
             <span>
               A-B Loop: {formatTime(loopRange.start, true)} → {formatTime(loopRange.end, true)}
@@ -612,13 +751,13 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           </div>
         )}
 
-        {!zoomPickMode && !loopRange && tempSkipRange && isPlaying && (
+        {!wbPickMode && !zoomPickMode && !loopRange && tempSkipRange && isPlaying && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-cyan-500/90 text-zinc-950 text-[11px] font-semibold shadow-lg">
             Testing cut transition ({formatTime(tempSkipRange.start, true)} → {formatTime(tempSkipRange.end, true)})
           </div>
         )}
 
-        {!zoomPickMode && eraseDrawMode && (
+        {!wbPickMode && !zoomPickMode && eraseDrawMode && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1.5 rounded-full bg-rose-500 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
             <Eraser className="w-3.5 h-3.5" />
             <span>
@@ -637,14 +776,16 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           ref={frameRef}
           style={{ width: `${frameDimensions.width}px`, height: `${frameDimensions.height}px` }}
           className={`relative bg-black rounded-xl overflow-hidden shadow-2xl border flex items-center justify-center shrink-0 ${
-            zoomPickMode
+            wbPickMode
+              ? 'border-amber-400 ring-2 ring-amber-400/50'
+              : zoomPickMode
               ? 'border-cyan-400 ring-2 ring-cyan-400/50'
               : eraseDrawMode
               ? 'border-rose-500 ring-2 ring-rose-500/40'
               : 'border-studio-border'
           }`}
         >
-          {/* Zoomable Video + Live FX Layer (keeps subtitles sharp & un-zoomed above) */}
+          {/* Zoomable Video + Live FX Layer */}
           <div
             style={{
               transform: activeZoom.scale > 1.005 ? `scale(${activeZoom.scale.toFixed(4)})` : undefined,
@@ -724,13 +865,13 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 setVideoError(detail);
                 onPlayStateChange(false);
               }}
-              onClick={() => !eraseDrawMode && !zoomPickMode && togglePlay()}
+              onClick={() => !eraseDrawMode && !zoomPickMode && !wbPickMode && togglePlay()}
               style={{
                 filter: cssFilter,
                 objectPosition: smartObjectPosition,
               }}
               className={`relative z-10 w-full h-full ${
-                eraseDrawMode || zoomPickMode ? 'cursor-crosshair' : 'cursor-pointer'
+                eraseDrawMode || zoomPickMode || wbPickMode ? 'cursor-crosshair' : 'cursor-pointer'
               } ${
                 (adjustments.reframe_mode === 'crop' || adjustments.reframe_mode === 'smart') &&
                 adjustments.aspect_ratio !== 'original'
@@ -751,8 +892,103 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             )}
           </div>
 
+          {/* Live PiP Study Screenshots & Split-Screen Overlays */}
+          {!removalPreviewUrl &&
+            activePipOverlays.map((pip) => {
+              if (pip.layout === 'split-top' || pip.layout === 'split-bottom') {
+                return (
+                  <div
+                    key={pip.id}
+                    className={`absolute left-0 right-0 h-1/2 z-[18] bg-[#0c0f18]/95 flex items-center justify-center p-2 pointer-events-none ${
+                      pip.layout === 'split-top'
+                        ? 'top-0 border-b-2 border-cyan-400/80'
+                        : 'bottom-0 border-t-2 border-cyan-400/80'
+                    }`}
+                  >
+                    <img
+                      src={pip.url}
+                      alt={pip.label}
+                      className="max-w-full max-h-full object-contain rounded"
+                    />
+                  </div>
+                );
+              }
+              const posStyle: React.CSSProperties = {
+                width: `${Math.round(pip.scale * 100)}%`,
+                maxHeight: '48%',
+              };
+              if (pip.layout === 'card-tl') {
+                posStyle.top = isVerticalFrame ? '12%' : '5%';
+                posStyle.left = '4%';
+              } else if (pip.layout === 'card-bl') {
+                posStyle.bottom = isVerticalFrame ? '23%' : '10%';
+                posStyle.left = '4%';
+              } else if (pip.layout === 'card-br') {
+                posStyle.bottom = isVerticalFrame ? '23%' : '10%';
+                posStyle.right = isVerticalFrame ? '17%' : '4%';
+              } else {
+                posStyle.top = isVerticalFrame ? '12%' : '5%';
+                posStyle.right = isVerticalFrame ? '17%' : '4%';
+              }
+              return (
+                <div
+                  key={pip.id}
+                  style={posStyle}
+                  className={`absolute z-[18] overflow-hidden border-2 border-white/80 shadow-xl bg-black pointer-events-none ${
+                    pip.rounded ? 'rounded-xl' : 'rounded-none'
+                  }`}
+                >
+                  <img src={pip.url} alt={pip.label} className="w-full h-full object-contain" />
+                </div>
+              );
+            })}
+
+          {/* Live Floating Product & Shade Callout Tags */}
+          {!removalPreviewUrl &&
+            activeProductTags.map((tag) => {
+              const cls = tagThemeClasses(tag.theme);
+              const posStyle: React.CSSProperties = {};
+              if (tag.position === 'top-right') {
+                posStyle.top = isVerticalFrame ? '13%' : '6%';
+                posStyle.right = isVerticalFrame ? '18%' : '4.5%';
+              } else if (tag.position === 'bottom-left') {
+                posStyle.bottom = isVerticalFrame ? '24%' : '12%';
+                posStyle.left = '4.5%';
+              } else if (tag.position === 'bottom-right') {
+                posStyle.bottom = isVerticalFrame ? '24%' : '12%';
+                posStyle.right = isVerticalFrame ? '18%' : '4.5%';
+              } else {
+                posStyle.top = isVerticalFrame ? '13%' : '6%';
+                posStyle.left = '4.5%';
+              }
+              return (
+                <div
+                  key={tag.id}
+                  style={posStyle}
+                  className={`absolute z-[19] max-w-[74%] px-3 py-2 rounded-xl border shadow-xl flex items-stretch gap-2 pointer-events-none ${cls.box}`}
+                >
+                  <div className={`w-1 rounded-full shrink-0 ${cls.accent}`} />
+                  <div className="min-w-0 leading-tight">
+                    {tag.brand && (
+                      <div className="text-[9px] font-bold uppercase tracking-wider text-fuchsia-300 truncate">
+                        {tag.brand}
+                      </div>
+                    )}
+                    <div className={`text-xs font-bold truncate ${cls.title}`}>
+                      {tag.product || 'Product'}
+                    </div>
+                    {tag.shade && (
+                      <div className={`text-[10px] truncate mt-0.5 ${cls.sub}`}>
+                        Shade: {tag.shade}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
           {/* Active Speed Ramp / Close-Up HUD Pill */}
-          {(activeSpeedRamp || activeZoom.activeCue) && !zoomPickMode && !removalPreviewUrl && (
+          {(activeSpeedRamp || activeZoom.activeCue) && !zoomPickMode && !wbPickMode && !removalPreviewUrl && (
             <div className="absolute top-2.5 left-2.5 z-[22] flex items-center gap-1.5 pointer-events-none">
               {activeSpeedRamp && (
                 <span className="px-2 py-0.5 rounded-full bg-amber-400/90 text-zinc-950 text-[10px] font-bold flex items-center gap-1 shadow">
@@ -768,8 +1004,16 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
+          {/* Neutral White Balance Dropper Overlay */}
+          {wbPickMode && (
+            <div
+              onClick={handleWbPickClick}
+              className="absolute inset-0 z-[27] cursor-crosshair bg-amber-950/5"
+            />
+          )}
+
           {/* Click-to-Zoom Focal Point Picker Overlay */}
-          {zoomPickMode && (
+          {zoomPickMode && !wbPickMode && (
             <div
               onClick={handleZoomPickClick}
               className="absolute inset-0 z-[26] cursor-crosshair bg-cyan-950/10"
@@ -809,7 +1053,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && !zoomPickMode && (
+          {(eraseDrawMode || activeRegionsAtTime.length > 0) && !removalPreviewUrl && !zoomPickMode && !wbPickMode && (
             <svg
               viewBox="0 0 1000 1000"
               preserveAspectRatio="none"
@@ -918,7 +1162,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           )}
 
-          {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !zoomPickMode && !removalPreviewUrl && (
+          {!isPlaying && !videoError && !rebuildingPreview && !eraseDrawMode && !zoomPickMode && !wbPickMode && !removalPreviewUrl && (
             <button
               onClick={togglePlay}
               aria-label="Play video"

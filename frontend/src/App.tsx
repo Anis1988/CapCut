@@ -36,16 +36,21 @@ import {
 } from './api/client';
 import {
   computeEffectiveDurationWithRamps,
+  DEFAULT_WHITE_BALANCE,
   deleteStylePreset,
   listStylePresets,
+  PipOverlayItem,
+  ProductTagOverlay,
   saveStylePreset,
   SpeedRampSegment,
   startExportJobWithMotion,
   StylePreset,
   StylePresetCategory,
   transcribeVoiceover,
+  uploadPipImage,
   uploadVoiceover,
   VoiceoverTrack,
+  WhiteBalanceSettings,
   ZoomCue,
 } from './api/studioExtras';
 import { AdjustTab } from './components/AdjustTab';
@@ -171,6 +176,7 @@ export default function App() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [rebuildingPreview, setRebuildingPreview] = useState(false);
   const [uploadingMusic, setUploadingMusic] = useState(false);
+  const [uploadingPip, setUploadingPip] = useState(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('smart-cut');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
@@ -209,6 +215,10 @@ export default function App() {
   const [repickingZoomId, setRepickingZoomId] = useState<string | null>(null);
   const [voiceoverTracks, setVoiceoverTracks] = useState<VoiceoverTrack[]>([]);
   const [transcribingVoId, setTranscribingVoId] = useState<string | null>(null);
+  const [whiteBalance, setWhiteBalance] = useState<WhiteBalanceSettings>(DEFAULT_WHITE_BALANCE);
+  const [wbPickMode, setWbPickMode] = useState(false);
+  const [productTags, setProductTags] = useState<ProductTagOverlay[]>([]);
+  const [pipOverlays, setPipOverlays] = useState<PipOverlayItem[]>([]);
 
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
@@ -321,6 +331,9 @@ export default function App() {
         speedRamps,
         zoomCues,
         voiceoverTracks,
+        whiteBalance,
+        productTags,
+        pipOverlays,
         loopPlayback,
         loopRange,
         detectedLanguage,
@@ -361,6 +374,9 @@ export default function App() {
     speedRamps,
     zoomCues,
     voiceoverTracks,
+    whiteBalance,
+    productTags,
+    pipOverlays,
     loopPlayback,
     loopRange,
     detectedLanguage,
@@ -654,7 +670,19 @@ export default function App() {
   const handleToggleZoomPickMode = useCallback((enabled: boolean, repickId?: string | null) => {
     setZoomPickMode(enabled);
     setRepickingZoomId(enabled ? repickId || null : null);
-    if (enabled) setEraseDrawMode(false);
+    if (enabled) {
+      setEraseDrawMode(false);
+      setWbPickMode(false);
+    }
+  }, []);
+
+  const handleToggleWbPickMode = useCallback((enabled: boolean) => {
+    setWbPickMode(enabled);
+    if (enabled) {
+      setEraseDrawMode(false);
+      setZoomPickMode(false);
+      setRepickingZoomId(null);
+    }
   }, []);
 
   const handlePickZoomPoint = useCallback(
@@ -692,6 +720,54 @@ export default function App() {
       flashToast(`Added ${cue.label} at (${Math.round(pt.x * 100)}%, ${Math.round(pt.y * 100)}%)`);
     },
     [project, repickingZoomId, selectedRange, currentTime, zoomCues.length, flashToast],
+  );
+
+  const handleAddProductTag = useCallback(
+    (tag: Omit<ProductTagOverlay, 'id'>) => {
+      const item: ProductTagOverlay = {
+        ...tag,
+        id: `tag_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      };
+      setProductTags((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+      flashToast(`Added product callout: ${item.brand ? `${item.brand} ` : ''}${item.product}`);
+    },
+    [flashToast],
+  );
+
+  const handleUploadPipImage = useCallback(
+    async (file: File) => {
+      if (!project) return;
+      setErrorBanner(null);
+      setUploadingPip(true);
+      try {
+        const res = await uploadPipImage(project.project_id, file);
+        const start = selectedRange
+          ? Number(selectedRange.start.toFixed(2))
+          : Number(currentTime.toFixed(2));
+        const end = selectedRange
+          ? Number(selectedRange.end.toFixed(2))
+          : Number(Math.min(project.duration, start + 5.0).toFixed(2));
+        const item: PipOverlayItem = {
+          id: res.id,
+          label: file.name.replace(/\.[^/.]+$/, '').slice(0, 28) || 'Study Card',
+          filename: res.filename,
+          url: res.url,
+          start,
+          end: end > start + 0.15 ? end : Math.min(project.duration, start + 4.0),
+          layout: 'card-tr',
+          scale: 0.38,
+          rounded: true,
+          enabled: true,
+        };
+        setPipOverlays((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+        flashToast(`Added PiP overlay: ${item.label}`);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'PiP image upload failed.');
+      } finally {
+        setUploadingPip(false);
+      }
+    },
+    [project, selectedRange, currentTime, flashToast],
   );
 
   const handleSaveVoiceover = useCallback(
@@ -940,6 +1016,10 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        if (wbPickMode) {
+          setWbPickMode(false);
+          return;
+        }
         if (zoomPickMode) {
           setZoomPickMode(false);
           setRepickingZoomId(null);
@@ -1021,6 +1101,7 @@ export default function App() {
     currentTime,
     selectedRange,
     selectedSegmentId,
+    wbPickMode,
     zoomPickMode,
     showGuideModal,
     showStylesModal,
@@ -1051,9 +1132,13 @@ export default function App() {
     setEraseDrawMode(false);
     setZoomPickMode(false);
     setRepickingZoomId(null);
+    setWbPickMode(false);
     setSpeedRamps([]);
     setZoomCues([]);
     setVoiceoverTracks([]);
+    setWhiteBalance(DEFAULT_WHITE_BALANCE);
+    setProductTags([]);
+    setPipOverlays([]);
     setExportedSplitsResult(null);
     setExportResult(null);
     setDetectedLanguage(null);
@@ -1133,6 +1218,11 @@ export default function App() {
         if (Array.isArray(s.speedRamps)) setSpeedRamps(s.speedRamps as SpeedRampSegment[]);
         if (Array.isArray(s.zoomCues)) setZoomCues(s.zoomCues as ZoomCue[]);
         if (Array.isArray(s.voiceoverTracks)) setVoiceoverTracks(s.voiceoverTracks as VoiceoverTrack[]);
+        if (s.whiteBalance && typeof s.whiteBalance === 'object') {
+          setWhiteBalance({ ...DEFAULT_WHITE_BALANCE, ...(s.whiteBalance as Partial<WhiteBalanceSettings>) });
+        }
+        if (Array.isArray(s.productTags)) setProductTags(s.productTags as ProductTagOverlay[]);
+        if (Array.isArray(s.pipOverlays)) setPipOverlays(s.pipOverlays as PipOverlayItem[]);
         if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
         if (s.loopRange && typeof s.loopRange === 'object') {
           const lr = s.loopRange as TimeRange;
@@ -1435,6 +1525,9 @@ export default function App() {
         speed_ramps: speedRamps,
         zoom_cues: zoomCues,
         voiceover_tracks: voiceoverTracks,
+        white_balance: whiteBalance,
+        product_tags: productTags,
+        pip_overlays: pipOverlays,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
@@ -1600,6 +1693,7 @@ export default function App() {
           setExportResult(null);
           setEraseDrawMode(false);
           setZoomPickMode(false);
+          setWbPickMode(false);
           setSelectedRange(null);
         }}
         onOpenExport={() => {
@@ -1654,6 +1748,10 @@ export default function App() {
           speedRamps={speedRamps}
           zoomCues={zoomCues}
           zoomPickMode={zoomPickMode}
+          whiteBalance={whiteBalance}
+          wbPickMode={wbPickMode}
+          productTags={productTags}
+          pipOverlays={pipOverlays}
           reframeKeyframes={reframeKeyframes}
           eraseDrawMode={eraseDrawMode}
           eraseTool={eraseTool}
@@ -1672,6 +1770,12 @@ export default function App() {
             setZoomPickMode(false);
             setRepickingZoomId(null);
           }}
+          onPickWhiteBalance={(wb) => {
+            setWhiteBalance(wb);
+            setWbPickMode(false);
+            flashToast('White balance neutralized to Daylight');
+          }}
+          onExitWbPickMode={() => setWbPickMode(false)}
           onUploadFile={handleUploadFile}
           onStitchFiles={(files) => {
             setPendingStitchFiles(files);
@@ -1702,6 +1806,7 @@ export default function App() {
                   if (tab.id !== 'adjust') {
                     setZoomPickMode(false);
                     setRepickingZoomId(null);
+                    setWbPickMode(false);
                   }
                 }}
                 className={`py-2.5 flex flex-col items-center justify-center gap-1 text-[10px] font-medium border-b-2 transition ${
@@ -1870,6 +1975,7 @@ export default function App() {
                   if (enabled) {
                     setZoomPickMode(false);
                     setRepickingZoomId(null);
+                    setWbPickMode(false);
                   }
                 }}
                 onChangeTool={setEraseTool}
@@ -1908,6 +2014,11 @@ export default function App() {
                 zoomCues={zoomCues}
                 zoomPickMode={zoomPickMode}
                 repickingZoomId={repickingZoomId}
+                whiteBalance={whiteBalance}
+                wbPickMode={wbPickMode}
+                productTags={productTags}
+                pipOverlays={pipOverlays}
+                uploadingPip={uploadingPip}
                 onChange={(patch) => setAdjustments((prev) => ({ ...prev, ...patch }))}
                 onApplyPreset={handleApplyPreset}
                 onRunSmartReframe={handleRunSmartReframe}
@@ -1921,6 +2032,18 @@ export default function App() {
                   setZoomCues((prev) => prev.map((z) => (z.id === id ? { ...z, ...patch } : z)))
                 }
                 onDeleteZoomCue={(id) => setZoomCues((prev) => prev.filter((z) => z.id !== id))}
+                onChangeWhiteBalance={setWhiteBalance}
+                onToggleWbPickMode={handleToggleWbPickMode}
+                onAddProductTag={handleAddProductTag}
+                onUpdateProductTag={(id, patch) =>
+                  setProductTags((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+                }
+                onDeleteProductTag={(id) => setProductTags((prev) => prev.filter((t) => t.id !== id))}
+                onUploadPipImage={handleUploadPipImage}
+                onUpdatePipOverlay={(id, patch) =>
+                  setPipOverlays((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)))
+                }
+                onDeletePipOverlay={(id) => setPipOverlays((prev) => prev.filter((p) => p.id !== id))}
                 onSeek={handleSeek}
               />
             )}
