@@ -876,13 +876,6 @@ export default function App() {
     });
   };
 
-  const handleAutoCutSilences = useCallback(() => {
-    if (silences.length === 0) return;
-    const allCut = silences.every((s) => s.deleted);
-    const nextDeleted = !allCut;
-    setSilences((prev) => prev.map((s) => ({ ...s, deleted: nextDeleted })));
-  }, [silences, setSilences]);
-
   const handleRestoreAllCuts = () => {
     const restoredWords = words.map((w) => ({ ...w, deleted: false }));
     applyBatch({
