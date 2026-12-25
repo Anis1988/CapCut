@@ -40,7 +40,7 @@ from models import (
     TranscribeRequest,
     TranscribeResponse,
 )
-from services.audio_enhancer import HAS_NOISEREDUCE
+from services.audio_enhancer import HAS_DEEPFILTER, HAS_NOISEREDUCE
 from services.highlights import find_best_highlights
 from services.job_manager import job_manager
 from services.media import (
@@ -70,7 +70,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="3.1.0")
+app = FastAPI(title="CapCut Studio API", version="4.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -159,6 +159,8 @@ def health() -> dict:
         "prores_encoder": caps["prores_encoder"],
         "videotoolbox_qscale": caps["videotoolbox_qscale"],
         "subtitle_backend": caps["subtitle_backend"],
+        "zscale_tonemap": bool(caps.get("has_zscale") and caps.get("has_tonemap")),
+        "sidechain_ducking": bool(caps.get("has_sidechaincompress")),
         "mlx_whisper": HAS_MLX_WHISPER,
         "parakeet_mlx": HAS_PARAKEET_MLX,
         "silero_vad": HAS_SILERO_VAD,
@@ -166,6 +168,7 @@ def health() -> dict:
         "lama_inpainting": HAS_LAMA,
         "mediapipe": HAS_MEDIAPIPE,
         "noisereduce": HAS_NOISEREDUCE,
+        "deepfilternet": HAS_DEEPFILTER,
         "hf_authenticated": _has_hf_token(),
     }
 
@@ -302,6 +305,11 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         "thumbnails": thumbnails,
         "video_codec": info.get("video_codec", ""),
         "audio_codec": info.get("audio_codec", ""),
+        "pix_fmt": info.get("pix_fmt", ""),
+        "color_transfer": info.get("color_transfer", ""),
+        "color_primaries": info.get("color_primaries", ""),
+        "color_space": info.get("color_space", ""),
+        "is_hdr": bool(info.get("is_hdr", False)),
         "preview_transcoded": preview_transcoded,
         "preview_note": preview_note,
         "created_at": now,
@@ -394,6 +402,9 @@ def rebuild_project_preview(project_id: str) -> ProjectMetadata:
     meta["preview_filename"] = preview_filename
     meta["preview_transcoded"] = preview_transcoded
     meta["preview_note"] = preview_note
+    meta["is_hdr"] = bool(info.get("is_hdr", False))
+    meta["color_transfer"] = info.get("color_transfer", "")
+    meta["color_primaries"] = info.get("color_primaries", "")
     meta["video_url"] = f"/api/projects/{project_id}/stream?v={uuid.uuid4().hex[:6]}"
     meta["updated_at"] = _utc_now()
     (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -461,6 +472,7 @@ def start_transcribe_job(project_id: str, req: TranscribeRequest) -> dict:
             model_size=req.model_size,
             engine=req.engine,
             vad_mode=req.vad_mode,
+            tight_timestamps=req.tight_timestamps,
             filler_words=req.filler_words,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_duration=req.min_silence_duration,
@@ -629,6 +641,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeRespons
             model_size=req.model_size,
             engine=req.engine,
             vad_mode=req.vad_mode,
+            tight_timestamps=req.tight_timestamps,
             filler_words=req.filler_words,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_duration=req.min_silence_duration,

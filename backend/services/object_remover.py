@@ -102,6 +102,48 @@ def _rasterize_region_mask(region: RemovalRegion, width: int, height: int) -> An
     return mask
 
 
+def _refine_mask_silhouette(frame: Any, mask: Any, bbox: tuple[int, int, int, int]) -> Any:
+    """
+    Smart Silhouette Snap using OpenCV GrabCut on the drawn ROI so a rough circle or box
+    tightly hugs the actual object contour (less background needs reconstruction).
+    """
+    cv2, np = _load_cv2()
+    h, w = frame.shape[:2]
+    bx1, by1, bx2, by2 = bbox
+    margin = max(16, int(round(min(w, h) * 0.03)))
+    rx1 = max(0, bx1 - margin)
+    ry1 = max(0, by1 - margin)
+    rx2 = min(w, bx2 + margin)
+    ry2 = min(h, by2 + margin)
+    if rx2 - rx1 < 16 or ry2 - ry1 < 16:
+        return mask
+
+    roi = frame[ry1:ry2, rx1:rx2]
+    roi_mask = mask[ry1:ry2, rx1:rx2]
+    gc_mask = np.full(roi_mask.shape, cv2.GC_BGD, dtype=np.uint8)
+    gc_mask[roi_mask > 0] = cv2.GC_PR_FGD
+
+    # Mark inner core as probable/definite foreground if area is large enough
+    eroded = cv2.erode(roi_mask, np.ones((7, 7), np.uint8), iterations=1)
+    if np.count_nonzero(eroded) > 25:
+        gc_mask[eroded > 0] = cv2.GC_FGD
+
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(roi, gc_mask, None, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_MASK)
+        refined_roi = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        # Keep only if GrabCut produced a sensible non-empty mask (at least 15% of original area)
+        if np.count_nonzero(refined_roi) >= max(25, int(np.count_nonzero(roi_mask) * 0.15)):
+            refined_roi = cv2.dilate(refined_roi, np.ones((5, 5), np.uint8), iterations=1)
+            out_mask = mask.copy()
+            out_mask[ry1:ry2, rx1:rx2] = refined_roi
+            return out_mask
+    except Exception:
+        pass
+    return mask
+
+
 def _shift_mask(mask: Any, dx: int, dy: int) -> Any:
     cv2, np = _load_cv2()
     if dx == 0 and dy == 0:
@@ -111,14 +153,15 @@ def _shift_mask(mask: Any, dx: int, dy: int) -> Any:
     return cv2.warpAffine(mask, mat, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
 
 
-def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -> Any:
+def _inpaint_roi_raw(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -> tuple[Any, Any]:
+    """Returns (inpainted_bgr_full_roi, soft_feather_alpha_0_to_1)."""
     cv2, np = _load_cv2()
 
     if method == "blur":
         k = max(15, int(round(frame_min_dim * 0.04)) | 1)
         blurred = cv2.GaussianBlur(roi_bgr, (k, k), 0)
         feather = cv2.GaussianBlur(roi_mask.astype(np.float32) / 255.0, (11, 11), 0)[..., None]
-        return (blurred * feather + roi_bgr * (1.0 - feather)).astype(np.uint8)
+        return blurred, feather
 
     if method == "lama":
         lama = _get_lama_model()
@@ -135,7 +178,7 @@ def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -
                     res_np = cv2.resize(res_np, (rw, rh), interpolation=cv2.INTER_LINEAR)
                 inpainted_bgr = cv2.cvtColor(res_np, cv2.COLOR_RGB2BGR)
                 feather = cv2.GaussianBlur(dilated.astype(np.float32) / 255.0, (9, 9), 0)[..., None]
-                return (inpainted_bgr * feather + roi_bgr * (1.0 - feather)).astype(np.uint8)
+                return inpainted_bgr, feather
             except Exception:
                 pass
 
@@ -143,15 +186,18 @@ def _inpaint_roi(roi_bgr: Any, roi_mask: Any, method: str, frame_min_dim: int) -
     inpainted = cv2.inpaint(roi_bgr, roi_mask, radius, cv2.INPAINT_TELEA)
     dilated = cv2.dilate(roi_mask, np.ones((5, 5), np.uint8), iterations=1)
     feather = cv2.GaussianBlur(dilated.astype(np.float32) / 255.0, (9, 9), 0)[..., None]
-    return (inpainted * feather + roi_bgr * (1.0 - feather)).astype(np.uint8)
+    return inpainted, feather
 
 
 def _compile_regions(
-    regions: list[RemovalRegion], width: int, height: int, high_precision: bool = False
+    regions: list[RemovalRegion],
+    width: int,
+    height: int,
+    high_precision: bool = False,
+    anchor_frame: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     _, np = _load_cv2()
     compiled: list[dict[str, Any]] = []
-    # Wider context padding in high_precision mode gives LaMa richer background texture
     pad_ratio = 0.14 if high_precision else 0.08
     pad = max(64 if high_precision else 48, int(round(min(width, height) * pad_ratio)))
 
@@ -162,16 +208,35 @@ def _compile_regions(
         ys, xs = np.where(mask > 0)
         if ys.size == 0:
             continue
-        bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+        if reg.smart_silhouette and anchor_frame is not None:
+            mask = _refine_mask_silhouette(anchor_frame, mask, bbox)
+            ys, xs = np.where(mask > 0)
+            if ys.size > 0:
+                bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
         compiled.append(
             {
                 "region": reg,
                 "mask": mask,
-                "bbox": (bx1, by1, bx2, by2),
+                "bbox": bbox,
                 "pad": pad,
             }
         )
     return compiled
+
+
+def _match_patch_luminance(patch_bgr: Any, curr_roi_bgr: Any, roi_mask: Any) -> Any:
+    """Adjusts a static clean-plate patch slightly to follow subtle ambient light changes."""
+    _, np = _load_cv2()
+    border = roi_mask == 0
+    if np.count_nonzero(border) < 40:
+        return patch_bgr
+    curr_mean = curr_roi_bgr[border].mean(axis=0)
+    patch_mean = patch_bgr[border].mean(axis=0)
+    delta = np.clip(curr_mean - patch_mean, -28.0, 28.0)
+    return np.clip(patch_bgr.astype(np.float32) + delta[None, None, :], 0, 255).astype(np.uint8)
 
 
 def _apply_compiled_on_frame(
@@ -179,6 +244,8 @@ def _apply_compiled_on_frame(
     compiled_regions: list[dict[str, Any]],
     timestamp: float,
     offsets: Optional[dict[str, tuple[int, int]]] = None,
+    temporal_state: Optional[dict[str, dict[str, Any]]] = None,
+    clean_plates: Optional[dict[str, dict[str, Any]]] = None,
 ) -> Any:
     _, np = _load_cv2()
     out = frame
@@ -212,7 +279,51 @@ def _apply_compiled_on_frame(
             out = frame.copy()
 
         roi = out[ry1:ry2, rx1:rx2]
-        out[ry1:ry2, rx1:rx2] = _inpaint_roi(roi, roi_mask, reg.method, min_dim)
+
+        # 1. Static Clean-Plate Mode (Zero Flicker & 10x faster on tripod/steady shots)
+        if reg.clean_plate and clean_plates is not None and not reg.track_motion:
+            plate = clean_plates.get(reg.id)
+            if plate is None or plate["shape"] != roi.shape:
+                inpainted_bgr, feather = _inpaint_roi_raw(roi, roi_mask, reg.method, min_dim)
+                clean_plates[reg.id] = {
+                    "patch": inpainted_bgr,
+                    "feather": feather,
+                    "shape": roi.shape,
+                }
+                plate = clean_plates[reg.id]
+            adapted = _match_patch_luminance(plate["patch"], roi, roi_mask)
+            feather = plate["feather"]
+            out[ry1:ry2, rx1:rx2] = (adapted * feather + roi * (1.0 - feather)).astype(np.uint8)
+            continue
+
+        # 2. Dynamic Per-Frame Inpaint + Optional Motion-Gated Temporal EMA Stabilization
+        inpainted_bgr, feather = _inpaint_roi_raw(roi, roi_mask, reg.method, min_dim)
+
+        if reg.temporal_stabilize and temporal_state is not None:
+            prev = temporal_state.get(reg.id)
+            if prev is not None and prev["shape"] == inpainted_bgr.shape:
+                # Measure border change; blend strongly when background is steady, adapt quickly on camera pans
+                border = roi_mask == 0
+                border_diff = (
+                    float(np.mean(np.abs(roi[border].astype(np.float32) - prev["border_ref"])))
+                    if np.count_nonzero(border) > 30 and prev.get("border_ref") is not None
+                    else 25.0
+                )
+                if border_diff < 14.0:
+                    alpha = 0.55  # Smooth out LaMa texture shimmer/boiling
+                    inpainted_bgr = (
+                        inpainted_bgr.astype(np.float32) * alpha
+                        + prev["patch"].astype(np.float32) * (1.0 - alpha)
+                    ).astype(np.uint8)
+
+            border = roi_mask == 0
+            temporal_state[reg.id] = {
+                "patch": inpainted_bgr,
+                "shape": inpainted_bgr.shape,
+                "border_ref": roi[border].astype(np.float32).mean(axis=0) if np.count_nonzero(border) > 30 else None,
+            }
+
+        out[ry1:ry2, rx1:rx2] = (inpainted_bgr * feather + roi * (1.0 - feather)).astype(np.uint8)
 
     return out
 
@@ -362,7 +473,7 @@ def preview_object_removal_frame(
             raise RuntimeError("Could not decode frame at requested timestamp.")
 
         h, w = frame.shape[:2]
-        compiled = _compile_regions(regions, w, h, high_precision=True)
+        compiled = _compile_regions(regions, w, h, high_precision=True, anchor_frame=frame)
         cleaned = _apply_compiled_on_frame(frame, compiled, timestamp)
         cv2.imwrite(str(out_png), cleaned)
         return out_png
@@ -424,9 +535,20 @@ def apply_object_removal_pass(
     if fps <= 0.1 or fps > 240.0:
         fps = 30.0
     total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+
+    # Grab an anchor frame for smart silhouette GrabCut refinement if requested
+    anchor_frame = None
+    if any(r.smart_silhouette for r in active):
+        anchor_t = next((r.anchor_time for r in active if r.smart_silhouette), 0.0)
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, anchor_t) * 1000.0)
+        ok_a, fr_a = cap.read()
+        if ok_a and fr_a is not None:
+            anchor_frame = fr_a
     cap.release()
 
-    compiled = _compile_regions(active, width, height, high_precision=high_precision)
+    compiled = _compile_regions(
+        active, width, height, high_precision=high_precision, anchor_frame=anchor_frame
+    )
     if not compiled:
         return input_video
 
@@ -450,11 +572,13 @@ def apply_object_removal_pass(
         )
 
     using_lama = any(r.method == "lama" for r in active) and _get_lama_model() is not None
-    stage_label = "AI LaMa Object Eraser (Master)" if (using_lama and high_precision) else (
-        "AI LaMa Object Eraser" if using_lama else "Removing highlighted objects"
+    using_plate = any(r.clean_plate and not r.track_motion for r in active)
+    stage_label = (
+        "Clean-Plate AI Object Eraser"
+        if using_plate
+        else ("AI LaMa Object Eraser (Flicker-Free)" if using_lama else "Removing highlighted objects")
     )
 
-    # Near-lossless intermediate CRF (10 in master mode) prevents generation loss before final encode
     inter_crf = "10" if high_precision else "15"
 
     cap = cv2.VideoCapture(str(input_video))
@@ -481,7 +605,10 @@ def apply_object_removal_pass(
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     job_manager.register_process(job_id, proc)
 
+    temporal_state: dict[str, dict[str, Any]] = {}
+    clean_plates: dict[str, dict[str, Any]] = {}
     frame_idx = 0
+
     try:
         while True:
             if job_manager.is_cancelled(job_id):
@@ -495,7 +622,14 @@ def apply_object_removal_pass(
             offsets = {
                 rid: fmap.get(frame_idx, (0, 0)) for rid, fmap in motion_tracks.items()
             }
-            cleaned = _apply_compiled_on_frame(frame, compiled, ts, offsets=offsets)
+            cleaned = _apply_compiled_on_frame(
+                frame,
+                compiled,
+                ts,
+                offsets=offsets,
+                temporal_state=temporal_state,
+                clean_plates=clean_plates,
+            )
             if proc.stdin:
                 proc.stdin.write(cleaned.tobytes())
 

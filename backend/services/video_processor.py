@@ -15,8 +15,15 @@ from models import (
     TimeRange,
     VideoAdjustments,
 )
-from services.audio_enhancer import HAS_NOISEREDUCE, isolate_voice_studio
+from services.audio_enhancer import (
+    HAS_DEEPFILTER,
+    HAS_NOISEREDUCE,
+    build_two_pass_loudnorm_filter,
+    build_vocal_polish_filters,
+    isolate_voice_studio,
+)
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
+from services.media import probe_video
 from services.object_remover import (
     HAS_LAMA,
     HAS_OPENCV,
@@ -30,7 +37,7 @@ from services.subtitle_renderer import build_png_subtitle_concat
 _FFMPEG_INFO_CACHE: Optional[dict] = None
 
 
-def _binary_has_libass(ffmpeg_bin: str) -> bool:
+def _probe_filters(ffmpeg_bin: str) -> dict[str, bool]:
     try:
         out = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-filters"],
@@ -38,9 +45,19 @@ def _binary_has_libass(ffmpeg_bin: str) -> bool:
             text=True,
             timeout=10,
         ).stdout
-        return bool(re.search(r"\bass\b", out))
+        return {
+            "has_libass": bool(re.search(r"\bass\b", out)),
+            "has_zscale": bool(re.search(r"\bzscale\b", out)),
+            "has_tonemap": bool(re.search(r"\btonemap\b", out)),
+            "has_sidechaincompress": bool(re.search(r"\bsidechaincompress\b", out)),
+        }
     except Exception:
-        return False
+        return {
+            "has_libass": False,
+            "has_zscale": False,
+            "has_tonemap": False,
+            "has_sidechaincompress": False,
+        }
 
 
 def _test_encoder_cmd(ffmpeg_bin: str, enc_args: list[str]) -> bool:
@@ -60,7 +77,6 @@ def _test_encoder_cmd(ffmpeg_bin: str, enc_args: list[str]) -> bool:
 
 
 def _probe_hardware_capabilities(ffmpeg_bin: str) -> dict:
-    """Probes H.264, HEVC 10-bit, ProRes hardware encoders and Apple Silicon -q:v support."""
     try:
         enc_out = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-encoders"],
@@ -142,25 +158,30 @@ def get_ffmpeg_capabilities() -> dict:
 
     default_bin = shutil.which("ffmpeg") or "ffmpeg"
     chosen_bin = default_bin
-    has_libass = _binary_has_libass(default_bin)
+    flt = _probe_filters(default_bin)
 
-    if not has_libass:
+    if not flt["has_libass"]:
         for candidate in (
             "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
             "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
         ):
-            if Path(candidate).exists() and _binary_has_libass(candidate):
-                chosen_bin = candidate
-                has_libass = True
-                break
+            if Path(candidate).exists():
+                cand_flt = _probe_filters(candidate)
+                if cand_flt["has_libass"]:
+                    chosen_bin = candidate
+                    flt = cand_flt
+                    break
 
     flag = _detect_filter_flag_for_bin(chosen_bin)
     hw = _probe_hardware_capabilities(chosen_bin)
     _FFMPEG_INFO_CACHE = {
         "ffmpeg_bin": chosen_bin,
-        "has_libass": has_libass,
+        "has_libass": flt["has_libass"],
+        "has_zscale": flt["has_zscale"],
+        "has_tonemap": flt["has_tonemap"],
+        "has_sidechaincompress": flt["has_sidechaincompress"],
         "filter_flag": flag,
-        "subtitle_backend": "libass" if has_libass else "pillow_overlay",
+        "subtitle_backend": "libass" if flt["has_libass"] else "pillow_overlay",
         "hardware_encoder": hw["hardware_encoder"],
         "hevc_encoder": hw["hevc_encoder"],
         "prores_encoder": hw["prores_encoder"],
@@ -169,6 +190,7 @@ def get_ffmpeg_capabilities() -> dict:
         "lama_available": HAS_LAMA,
         "mediapipe_available": HAS_MEDIAPIPE,
         "noisereduce_available": HAS_NOISEREDUCE,
+        "deepfilter_available": HAS_DEEPFILTER,
     }
     return _FFMPEG_INFO_CACHE
 
@@ -219,13 +241,11 @@ def _video_encoder_args(
     quality_tier: str,
     video_codec: str,
 ) -> tuple[list[str], str]:
-    """Returns (ffmpeg_video_args, human_label) tuned for Apple Silicon M-series & CPU fallback."""
     vt_qscale = bool(caps.get("videotoolbox_qscale"))
     hw_h264 = caps.get("hardware_encoder")
     hw_hevc = caps.get("hevc_encoder")
     hw_prores = caps.get("prores_encoder")
 
-    # 1. Apple ProRes 422 HQ (Zero-compromise studio master .mov)
     if video_codec == "prores":
         if use_hw and hw_prores == "prores_videotoolbox":
             return (
@@ -237,7 +257,6 @@ def _video_encoder_args(
             "CPU ProRes 422 HQ",
         )
 
-    # 2. HEVC / H.265 10-bit (Crisp gradients, zero banding, Apple/QuickTime hvc1 tag)
     if video_codec == "hevc_10bit":
         if use_hw and hw_hevc == "hevc_videotoolbox":
             if vt_qscale:
@@ -280,7 +299,6 @@ def _video_encoder_args(
             f"CPU libx265 10-bit (CRF {crf})",
         )
 
-    # 3. H.264 High Profile (Universal maximum compatibility)
     if use_hw and hw_h264 == "h264_videotoolbox":
         if vt_qscale:
             q_val = {"balanced": "64", "high": "75", "master": "86"}.get(quality_tier, "75")
@@ -370,7 +388,25 @@ def _color_filter_chain(adj: VideoAdjustments) -> list[str]:
     if abs(brightness) > 0.001 or abs(contrast - 1.0) > 0.001 or abs(saturation - 1.0) > 0.001:
         filters.append(f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}")
 
+    if adj.detail_enhance:
+        # Subtle chroma/temporal denoise + crisp micro-sharpening without crunchy halos
+        filters.append("hqdn3d=1.2:1.2:3:3,unsharp=5:5:0.45:3:3:0.15")
+
     return filters
+
+
+def _punch_in_suffix(idx: int, src_w: int, src_h: int, enabled: bool, scale: float) -> str:
+    """Alternates subtle punch-in zoom (100% <-> 106%) across cuts so jump cuts look intentional."""
+    if not enabled or idx % 2 == 0 or scale <= 1.01:
+        return ""
+    z = max(1.02, min(1.2, float(scale)))
+    cw = max(16, int(round(src_w / z)))
+    ch = max(16, int(round(src_h / z)))
+    cw -= cw % 2
+    ch -= ch % 2
+    cx = max(0, (src_w - cw) // 2)
+    cy = max(0, (src_h - ch) // 2)
+    return f",crop={cw}:{ch}:{cx}:{cy},scale={src_w}:{src_h}:flags=lanczos,setsar=1"
 
 
 def _build_seamless_audio_chain(
@@ -447,6 +483,17 @@ def render_video(
     on_fraction: Optional[Callable[[float, str], None]] = None,
     skip_inpaint_pass: bool = False,
 ) -> Path:
+    """
+    Studio-grade FFmpeg render pipeline:
+      - True 10-bit filtergraph (yuv420p10le) for HEVC 10-bit & ProRes 422 HQ
+      - Automatic iPhone HDR-to-SDR Hable tone-mapping or true 10-bit HDR preservation
+      - Explicit Rec.709 color tags (prevents macOS QuickTime gamma shift)
+      - Alternating jump-cut punch-in zoom (100% <-> 106%)
+      - Lanczos scaling + optional chroma denoise & micro-sharpen detail restoration
+      - Neural/Studio voice isolation, Broadcast Vocal Polish EQ, Two-Pass Linear loudnorm
+      - Automatic background music ducking via sidechaincompress (with normalize=0)
+      - Flicker-free Big-LaMa / Clean-Plate object removal + animated libass pop-in captions
+    """
     caps = get_ffmpeg_capabilities()
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
@@ -457,6 +504,14 @@ def render_video(
     keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges, min_keep_duration=min_keep)
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
+
+    # Probe source HDR color metadata so we preserve or tone-map accurately
+    try:
+        src_probe = probe_video(input_video)
+    except Exception:
+        src_probe = {}
+    src_is_hdr = bool(src_probe.get("is_hdr", False))
+    src_trc = str(src_probe.get("color_transfer") or "")
 
     regions = removal_regions or []
     active_inpaint = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
@@ -485,20 +540,27 @@ def render_video(
         )
         render_p_start = mid_progress
 
-    use_studio_denoise = bool(has_audio and audio.denoise and audio.denoise_mode == "studio" and HAS_NOISEREDUCE)
-    if use_studio_denoise:
+    # Optional Neural (DeepFilterNet) or Studio (noisereduce) voice isolation
+    use_external_denoise = bool(
+        has_audio
+        and audio.denoise
+        and audio.denoise_mode in ("neural", "studio")
+        and (HAS_NOISEREDUCE or HAS_DEEPFILTER)
+    )
+    if use_external_denoise:
         candidate_wav = output_video.with_suffix(".clean.wav")
         cleaned_wav = isolate_voice_studio(
             input_video=effective_input,
             out_wav=candidate_wav,
             ffmpeg_bin=ffmpeg_bin,
+            mode=audio.denoise_mode,
             strength=audio.denoise_strength,
             job_id=job_id,
         )
         if cleaned_wav is not None and cleaned_wav.exists():
             temp_denoised_wav = cleaned_wav
         else:
-            use_studio_denoise = False
+            use_external_denoise = False
 
     next_idx = 1
     clean_audio_idx: Optional[int] = None
@@ -519,16 +581,37 @@ def render_video(
     cut_style = adjustments.cut_style
     crossfade_sec = max(0.0, min(0.25, adjustments.cut_crossfade_ms / 1000.0))
 
+    is_10bit_out = adjustments.video_codec in ("hevc_10bit", "prores")
+    working_pix_fmt = "yuv420p10le" if is_10bit_out else "yuv420p"
+    preserve_hdr = bool(src_is_hdr and adjustments.hdr_mode == "preserve_hdr" and is_10bit_out)
+    apply_hdr_tonemap = bool(
+        src_is_hdr
+        and adjustments.hdr_mode == "auto_tonemap"
+        and caps.get("has_zscale")
+        and caps.get("has_tonemap")
+        and temp_inpaint_path is None
+    )
+
     filter_parts: list[str] = []
     join_overlaps: list[float] = []
     n_segs = len(keep_ranges)
 
+    # Pre-process [0:v] (optional delogo + HDR Hable tone-map)
     src_v_label = "0:v"
+    v_pre: list[str] = []
     if active_delogo:
-        delogo_filters = build_ffmpeg_delogo_filters(active_delogo, src_width, src_height)
-        if delogo_filters:
-            filter_parts.append(f"[0:v]{','.join(delogo_filters)}[vdelogo]")
-            src_v_label = "vdelogo"
+        v_pre.extend(build_ffmpeg_delogo_filters(active_delogo, src_width, src_height))
+    if apply_hdr_tonemap:
+        v_pre.append(
+            f"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            f"tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format={working_pix_fmt}"
+        )
+    if v_pre:
+        filter_parts.append(f"[0:v]{','.join(v_pre)}[vpre]")
+        src_v_label = "vpre"
+
+    punch_enabled = bool(adjustments.auto_punch_in and n_segs > 1)
+    punch_scale = float(adjustments.punch_in_scale)
 
     if n_segs == 1:
         seg = keep_ranges[0]
@@ -543,9 +626,10 @@ def render_video(
     elif cut_style == "dissolve" and crossfade_sec >= 0.03:
         norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
         for idx, seg in enumerate(keep_ranges):
+            punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},"
-                f"fps={norm_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
+                f"fps={norm_fps},format={working_pix_fmt},settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
             )
             if has_audio:
                 filter_parts.append(
@@ -587,8 +671,9 @@ def render_video(
     elif cut_style == "seamless" and has_audio and crossfade_sec >= 0.012:
         v_inputs: list[str] = []
         for idx, seg in enumerate(keep_ranges):
+            punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
             )
             v_inputs.append(f"[v{idx}]")
         filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
@@ -598,8 +683,9 @@ def render_video(
         concat_inputs: list[str] = []
         for idx, seg in enumerate(keep_ranges):
             seg_dur = seg.end - seg.start
+            punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
             )
             concat_inputs.append(f"[v{idx}]")
             if has_audio:
@@ -629,7 +715,7 @@ def render_video(
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
-    # High-precision Lanczos scaling preserves razor-sharp 4K/1080p edges during reframing
+    # High-precision Lanczos scaling & reframing
     if adjustments.reframe_mode == "blur" and adjustments.aspect_ratio != "original":
         filter_parts.append(f"[{v_label}]split=2[vbg_in][vfg_in]")
         filter_parts.append(
@@ -704,16 +790,32 @@ def render_video(
         )
         v_label = "vsub"
 
+    # Broadcast Audio Mastering Pipeline
     a_label: Optional[str] = None
     if has_audio:
         a_chain: list[str] = []
         if abs(speed - 1.0) > 0.01:
             a_chain.append(_build_atempo_chain(speed))
-        if audio.denoise and not use_studio_denoise:
+        if audio.denoise and not use_external_denoise:
             a_chain.append("afftdn=nf=-25")
+        if audio.vocal_polish:
+            a_chain.extend(build_vocal_polish_filters())
         if audio.normalize:
-            target_i = max(-24.0, min(-10.0, float(audio.target_lufs)))
-            a_chain.append(f"loudnorm=I={target_i:.1f}:TP=-1.5:LRA=11")
+            if audio.two_pass_loudnorm:
+                measure_src = temp_denoised_wav if temp_denoised_wav is not None else effective_input
+                pre_for_measure = build_vocal_polish_filters() if audio.vocal_polish else []
+                a_chain.append(
+                    build_two_pass_loudnorm_filter(
+                        audio_source=measure_src,
+                        ffmpeg_bin=ffmpeg_bin,
+                        target_lufs=audio.target_lufs,
+                        pre_filters=pre_for_measure,
+                        job_id=job_id,
+                    )
+                )
+            else:
+                target_i = max(-24.0, min(-10.0, float(audio.target_lufs)))
+                a_chain.append(f"loudnorm=I={target_i:.1f}:TP=-1.5:LRA=11")
         if abs(audio.volume - 1.0) > 0.01:
             a_chain.append(f"volume={audio.volume:.2f}")
         if adjustments.fade_in > 0.05:
@@ -728,13 +830,28 @@ def render_video(
         else:
             a_label = "acat"
 
+    # Background Music Mixing with Auto-Ducking (sidechaincompress) & normalize=0
     if use_music and music_idx is not None:
         filter_parts.append(
             f"[{music_idx}:a]atrim=start=0:end={effective_duration:.3f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates=48000:channel_layouts=stereo,"
             f"volume={audio.music_volume:.2f}[abgm]"
         )
         if a_label:
-            filter_parts.append(f"[{a_label}][abgm]amix=inputs=2:duration=first:dropout_transition=2[amix]")
+            if audio.music_ducking and caps.get("has_sidechaincompress"):
+                filter_parts.append(
+                    f"[{a_label}]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[avoice][asc]"
+                )
+                filter_parts.append(
+                    "[abgm][asc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350:makeup=1[abgm_duck]"
+                )
+                filter_parts.append(
+                    "[avoice][abgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amix]"
+                )
+            else:
+                filter_parts.append(
+                    f"[{a_label}][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amix]"
+                )
             a_label = "amix"
         else:
             a_label = "abgm"
@@ -744,6 +861,21 @@ def render_video(
 
     is_prores = adjustments.video_codec == "prores"
     a_bitrate = adjustments.audio_bitrate or "256k"
+
+    # Explicit color metadata prevents macOS QuickTime gamma shift & preserves HDR when requested
+    if preserve_hdr:
+        out_trc = src_trc if src_trc in ("arib-std-b67", "smpte2084") else "arib-std-b67"
+        color_tag_args = [
+            "-colorspace", "bt2020nc",
+            "-color_primaries", "bt2020",
+            "-color_trc", out_trc,
+        ]
+    else:
+        color_tag_args = [
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+        ]
 
     def _build_cmd(use_hw_flag: bool, codec_override: Optional[str] = None) -> tuple[list[str], str]:
         codec = codec_override or adjustments.video_codec
@@ -769,6 +901,7 @@ def render_video(
             c.append("-an")
 
         c.extend(v_args)
+        c.extend(color_tag_args)
         if not is_prores:
             c.extend(["-movflags", "+faststart"])
         c.append(str(output_video))
@@ -794,7 +927,6 @@ def render_video(
         except RuntimeError:
             if not use_hw:
                 raise
-            # Graceful CPU fallback (also handles macOS VideoToolbox parallel session limits)
             fallback_cmd, fallback_label = _build_cmd(False)
             job_manager.update(
                 job_id,

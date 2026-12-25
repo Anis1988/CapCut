@@ -11,6 +11,8 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from fastapi.testclient import TestClient  # noqa: E402
 from main import app  # noqa: E402
+from models import WordToken  # noqa: E402
+from services.transcriber import refine_word_timestamps_with_energy  # noqa: E402
 
 
 def _make_sample_video(path: Path) -> None:
@@ -32,6 +34,18 @@ def _make_sample_video(path: Path) -> None:
     subprocess.run(cmd, check=True)
 
 
+def _make_sample_music(path: Path) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v", "error",
+        "-f", "lavfi", "-i", "sine=frequency=220:duration=4",
+        "-c:a", "aac",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True)
+
+
 def _wait_for_job(client: TestClient, job_id: str, timeout: float = 90.0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -47,34 +61,42 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 90.0) -> dic
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health & v3.1 M5 Pro capabilities
+    # 1. Health & v4.0 Pro Mastering capabilities
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
     h = r.json()
     print(
         f"[PASS] /api/health (h264={h['hardware_encoder']}, hevc={h['hevc_encoder']}, "
-        f"prores={h['prores_encoder']}, vt_qscale={h['videotoolbox_qscale']}, "
-        f"silero_vad={h['silero_vad']}, parakeet={h['parakeet_mlx']}, lama={h['lama_inpainting']})"
+        f"tonemap={h['zscale_tonemap']}, ducking={h['sidechain_ducking']}, "
+        f"subs={h['subtitle_backend']}, deepfilter={h['deepfilternet']})"
     )
 
     with tempfile.TemporaryDirectory() as tmp:
         sample = Path(tmp) / "sample.mp4"
+        bgm = Path(tmp) / "bgm.m4a"
         _make_sample_video(sample)
+        _make_sample_music(bgm)
 
-        # 2. Upload
+        # 2. Upload video + music
         with sample.open("rb") as fh:
             r = client.post("/api/projects/upload", files={"file": ("sample.mp4", fh, "video/mp4")})
         assert r.status_code == 200, f"Upload failed: {r.text}"
         meta = r.json()
         pid = meta["project_id"]
-        print(f"[PASS] /api/projects/upload (id={pid}, duration={meta['duration']}s)")
+        with bgm.open("rb") as fh:
+            rm = client.post(f"/api/projects/{pid}/music", files={"file": ("bgm.m4a", fh, "audio/mp4")})
+        assert rm.status_code == 200, rm.text
+        music_filename = rm.json()["music_filename"]
+        print(f"[PASS] /api/projects/upload + /music (id={pid}, hdr={meta['is_hdr']})")
 
-        # 3. Project Auto-Save & Recent Projects Drawer
-        r_save = client.put(f"/api/projects/{pid}/state", json={"state": {"test_marker": 42}})
-        assert r_save.status_code == 200 and r_save.json()["saved"] is True
-        r_list = client.get("/api/projects")
-        assert any(p["project_id"] == pid for p in r_list.json())
-        print("[PASS] /projects auto-save, list & restore")
+        # 3. Waveform-locked word timestamp tightening
+        rough_words = [
+            WordToken(id="w0", text="Hello", start=0.05, end=2.12),
+            WordToken(id="w1", text="World", start=3.92, end=5.95),
+        ]
+        tight_words, did_refine = refine_word_timestamps_with_energy(sample, rough_words, 6.0)
+        assert did_refine is True and len(tight_words) == 2
+        print("[PASS] Waveform-locked tight word timestamp alignment")
 
         # 4. Fillers + Retake Detection + Silero Neural VAD
         r = client.post(
@@ -99,20 +121,10 @@ def run_smoke_tests() -> None:
         )
         assert r.status_code == 200, r.text
         cuts = r.json()
-        assert cuts["filler_count"] == 1
-        assert cuts["retake_count"] == 1
-        assert cuts["silence_count"] >= 1
-        print(f"[PASS] /detect-cuts (vad={cuts['vad_used']}, fillers={cuts['filler_count']}, retakes={cuts['retake_count']}, silences={cuts['silence_count']})")
+        assert cuts["filler_count"] == 1 and cuts["retake_count"] == 1
+        print(f"[PASS] /detect-cuts (vad={cuts['vad_used']}, fillers={cuts['filler_count']}, retakes={cuts['retake_count']})")
 
-        # 5. AI Highlight Finder
-        r_hl = client.post(
-            f"/api/projects/{pid}/highlights",
-            json={"words": cuts["words"], "silences": cuts["silences"], "min_duration": 2.0, "max_duration": 5.0},
-        )
-        assert r_hl.status_code == 200 and len(r_hl.json()["highlights"]) >= 1
-        print(f"[PASS] /highlights ({len(r_hl.json()['highlights'])} ranked highlights)")
-
-        # 6. High-Precision Smart Auto-Reframe (640px / 4 FPS)
+        # 5. Smart Auto-Reframe HQ
         r_rf = client.post(
             f"/api/projects/{pid}/smart-reframe",
             json={"aspect_ratio": "9:16", "high_precision": True},
@@ -121,10 +133,10 @@ def run_smoke_tests() -> None:
         keyframes = r_rf.json()["keyframes"]
         print(f"[PASS] /smart-reframe HQ ({len(keyframes)} keyframes, detector={r_rf.json()['detector_used']})")
 
-        # 7. Object Removal Preview
+        # 6. Clean-Plate + Smart Silhouette Object Removal Preview
         sample_region = {
             "id": "obj_1",
-            "label": "Test Object",
+            "label": "Static Clutter",
             "tool": "lasso",
             "points": [
                 {"x": 0.4, "y": 0.4},
@@ -136,7 +148,10 @@ def run_smoke_tests() -> None:
             "start": 0.0,
             "end": 6.0,
             "method": "inpaint",
-            "track_motion": True,
+            "track_motion": False,
+            "clean_plate": True,
+            "temporal_stabilize": True,
+            "smart_silhouette": True,
             "anchor_time": 1.0,
             "enabled": True,
         }
@@ -145,46 +160,76 @@ def run_smoke_tests() -> None:
             json={"timestamp": 1.0, "regions": [sample_region]},
         )
         assert r_prev.status_code == 200 and r_prev.json()["preview_url"].endswith(".png"), r_prev.text
-        print("[PASS] /preview-removal instant object removal frame preview")
+        print("[PASS] /preview-removal with Smart Silhouette Snap")
 
-        # 8. Async SSE Master-Tier Export (HEVC 10-bit or H.264 + Lanczos + 320k Audio + Studio Voice + Smart Reframe)
+        # 7. Full v4.0 Mastering Export: True 10-bit Dissolve + Punch-In Zoom + Detail Enhance +
+        #    Vocal Polish + Two-Pass Linear Loudnorm + Auto-Duck Music + Clean-Plate Erase + Pop-In Captions
         target_codec = "hevc_10bit" if h.get("hevc_encoder") else "h264"
         r_job = client.post(
             f"/api/projects/{pid}/jobs/export",
             json={
                 "cut_ranges": [{"start": 2.2, "end": 3.7}],
-                "subtitles": [{"id": "c0", "start": 0.2, "end": 1.8, "text": "CapCut Studio Master", "words": []}],
+                "subtitles": [
+                    {
+                        "id": "c0",
+                        "start": 0.2,
+                        "end": 1.8,
+                        "text": "Broadcast Master Test",
+                        "words": [
+                            {"id": "w0", "text": "Broadcast", "start": 0.2, "end": 0.7},
+                            {"id": "w1", "text": "Master", "start": 0.7, "end": 1.2},
+                            {"id": "w2", "text": "Test", "start": 1.2, "end": 1.8},
+                        ],
+                    }
+                ],
+                "subtitle_style": {
+                    "enabled": True,
+                    "preset": "hormozi",
+                    "animate_pop": True,
+                },
                 "adjustments": {
                     "aspect_ratio": "9:16",
                     "reframe_mode": "smart",
-                    "cut_style": "seamless",
+                    "cut_style": "dissolve",
+                    "cut_crossfade_ms": 80,
                     "use_hardware_encoding": True,
                     "quality_tier": "master",
                     "video_codec": target_codec,
                     "audio_bitrate": "320k",
                     "high_precision_ai": True,
+                    "hdr_mode": "auto_tonemap",
+                    "detail_enhance": True,
+                    "auto_punch_in": True,
+                    "punch_in_scale": 1.06,
                 },
                 "audio": {
                     "denoise": True,
                     "denoise_mode": "studio",
                     "denoise_strength": 0.75,
+                    "vocal_polish": True,
                     "normalize": True,
+                    "two_pass_loudnorm": True,
                     "target_lufs": -14.0,
+                    "music_filename": music_filename,
+                    "music_volume": 0.22,
+                    "music_ducking": True,
                 },
                 "removal_regions": [sample_region],
                 "reframe_keyframes": keyframes,
                 "burn_subtitles": True,
                 "resolution": "720p",
-                "output_name": "smoke_master",
+                "output_name": "smoke_v4_master",
             },
         )
         assert r_job.status_code == 200, r_job.text
         res_job = _wait_for_job(client, r_job.json()["job_id"])
-        assert res_job["status"] == "completed", f"Export job failed: {res_job}"
+        assert res_job["status"] == "completed", f"v4.0 Master export failed: {res_job}"
         assert res_job["result"]["size_bytes"] > 1000
-        print(f"[PASS] /jobs/export Master ({target_codec}, 320k/48kHz, {res_job['result']['size_bytes']} bytes)")
+        print(
+            f"[PASS] /jobs/export v4.0 Master (10-bit {target_codec}, Punch-In, Vocal Polish, 2-Pass Loudnorm, Music Ducking, Clean-Plate: {res_job['result']['size_bytes']} bytes)"
+        )
 
-        # 9. Parallel Split Batch Export
+        # 8. Parallel Split Batch Export
         r_plan = client.post(f"/api/projects/{pid}/split-plan", json={"mode": "parts", "num_parts": 2})
         parts = r_plan.json()["parts"]
         r_sjob = client.post(

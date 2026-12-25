@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -13,6 +14,7 @@ from services.vad import HAS_SILERO_VAD, detect_smart_silences
 
 HAS_MLX_WHISPER = importlib.util.find_spec("mlx_whisper") is not None
 HAS_PARAKEET_MLX = importlib.util.find_spec("parakeet_mlx") is not None
+HAS_STABLE_TS = importlib.util.find_spec("stable_whisper") is not None
 
 _MODEL_CACHE: dict[str, Any] = {}
 _PARAKEET_MODEL: Any = None
@@ -36,7 +38,6 @@ DEFAULT_FILLER_WORDS = [
     "mm", "mhm", "ben", "bah", "like", "you know", "du coup",
 ]
 
-# Prompting Whisper with hesitations prevents it from silently stripping "hmm", "hein", "euh", "um".
 VERBATIM_PROMPT = (
     "Umm, hmm, uh, hein, euh, ah, er, mm, mhm, ben, bah... "
     "Transcribe every word verbatim including all hesitations, pauses, and filler sounds."
@@ -76,8 +77,118 @@ def _collapse_repeats(word: str) -> str:
     return re.sub(r"(.)\1+", r"\1", word)
 
 
+def refine_word_timestamps_with_energy(
+    video_path: Path,
+    words: list[WordToken],
+    duration: float,
+) -> tuple[list[WordToken], bool]:
+    """
+    Waveform-locked word timestamp refinement (10ms RMS energy envelope @ 16kHz).
+    Tightens Whisper/Parakeet word start & end boundaries against real vocal energy
+    so filler cuts never clip neighboring words and karaoke highlights stay dead-on.
+    """
+    if not words or importlib.util.find_spec("numpy") is None:
+        return words, False
+
+    import numpy as np  # type: ignore
+
+    sr = 16000
+    frame_samples = 160  # 10ms frames
+    cmd = [
+        "ffmpeg",
+        "-v", "error",
+        "-i", str(video_path),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac", "1",
+        "-ar", str(sr),
+        "-f", "f32le",
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    raw = proc.stdout
+    if not raw or len(raw) < frame_samples * 4 * 10:
+        return words, False
+
+    samples = np.frombuffer(raw, dtype=np.float32)
+    n_frames = len(samples) // frame_samples
+    if n_frames < 10:
+        return words, False
+
+    trimmed = samples[: n_frames * frame_samples].reshape((n_frames, frame_samples))
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+
+    # Adaptive noise floor (20th percentile) + speech threshold
+    noise_floor = float(np.percentile(rms, 20))
+    peak_level = float(np.percentile(rms, 95))
+    if peak_level <= noise_floor * 1.4:
+        return words, False
+
+    global_thresh = noise_floor + (peak_level - noise_floor) * 0.14
+    frame_sec = frame_samples / float(sr)
+
+    refined: list[WordToken] = []
+    n_words = len(words)
+
+    for idx, w in enumerate(words):
+        orig_s = max(0.0, w.start)
+        orig_e = min(duration, max(orig_s + 0.04, w.end))
+
+        prev_limit = refined[-1].end if refined else 0.0
+        next_limit = words[idx + 1].start if idx + 1 < n_words else duration
+
+        # Only tighten words that have at least a small silent pocket nearby
+        win_s = max(prev_limit, orig_s - 0.08)
+        win_e = min(next_limit, orig_e + 0.08)
+        f_start = max(0, min(n_frames - 1, int(round(orig_s / frame_sec))))
+        f_end = max(f_start + 1, min(n_frames, int(round(orig_e / frame_sec))))
+        word_rms = rms[f_start:f_end]
+        if word_rms.size < 3:
+            refined.append(w)
+            continue
+
+        local_peak = float(np.max(word_rms))
+        if local_peak < global_thresh:
+            refined.append(w)
+            continue
+
+        thresh = max(global_thresh, noise_floor + (local_peak - noise_floor) * 0.18)
+
+        # Tighten inward from start if leading frames are silent (up to 120ms)
+        new_s = orig_s
+        if idx == 0 or (orig_s - prev_limit) >= 0.05:
+            above = np.where(word_rms >= thresh)[0]
+            if above.size > 0:
+                first_active_t = (f_start + int(above[0])) * frame_sec - 0.015
+                if first_active_t > orig_s and (first_active_t - orig_s) <= 0.14:
+                    new_s = max(win_s, first_active_t)
+
+        # Tighten inward from end if trailing frames are silent (up to 120ms)
+        new_e = orig_e
+        if idx == n_words - 1 or (next_limit - orig_e) >= 0.05:
+            above = np.where(word_rms >= thresh)[0]
+            if above.size > 0:
+                last_active_t = (f_start + int(above[-1]) + 1) * frame_sec + 0.02
+                if last_active_t < orig_e and (orig_e - last_active_t) <= 0.14:
+                    new_e = min(win_e, last_active_t)
+
+        if new_e - new_s < 0.05:
+            new_s, new_e = orig_s, orig_e
+
+        refined.append(
+            w.model_copy(
+                update={
+                    "start": round(max(prev_limit, new_s), 3),
+                    "end": round(min(duration, max(new_s + 0.04, new_e)), 3),
+                }
+            )
+        )
+
+    return refined, True
+
+
 def detect_filler_words(words: list[WordToken], filler_words: list[str]) -> list[WordToken]:
-    """Flags single-word and multi-word filler matches (e.g. 'hmm', 'hein', 'you know')."""
     normalized_targets = [_normalize_word(f) for f in filler_words if f.strip()]
     single_exact = {t for t in normalized_targets if " " not in t}
     single_collapsed = {_collapse_repeats(t) for t in single_exact if len(t) >= 2}
@@ -104,7 +215,6 @@ def detect_filler_words(words: list[WordToken], filler_words: list[str]) -> list
 
 
 def detect_retakes(words: list[WordToken]) -> tuple[list[WordToken], list[RetakeGroup]]:
-    """Detects repeated sentences and stumbled false starts (auto-retakes)."""
     updated = [w.model_copy(update={"is_retake": False}) for w in words]
     if len(updated) < 4:
         return updated, []
@@ -343,7 +453,7 @@ def _transcribe_with_parakeet(
             cur_end = max(cur_end, t_end)
         flush_word()
 
-    job_manager.update(job_id, progress=82.0, stage="Scanning fillers, retakes & Silero VAD")
+    job_manager.update(job_id, progress=80.0, stage="Tightening word timestamps")
     return words, (language or "en"), 0.99
 
 
@@ -395,7 +505,7 @@ def _transcribe_with_mlx(
             idx += 1
 
     detected_lang = out.get("language") or language or "en"
-    job_manager.update(job_id, progress=82.0, stage="Scanning fillers, retakes & Silero VAD")
+    job_manager.update(job_id, progress=80.0, stage="Tightening word timestamps")
     return words, detected_lang, 0.99
 
 
@@ -406,6 +516,7 @@ def transcribe_video(
     model_size: str = "large-v3-turbo",
     engine: str = "auto",
     vad_mode: str = "silero",
+    tight_timestamps: bool = True,
     filler_words: Optional[list[str]] = None,
     silence_threshold_db: float = -35.0,
     min_silence_duration: float = 0.55,
@@ -414,20 +525,12 @@ def transcribe_video(
     job_id: Optional[str] = None,
     on_progress: Optional[Callable[[float, str], None]] = None,
 ) -> dict:
-    """
-    Runs local word-level transcription:
-      1. parakeet-mlx (Apple Silicon GPU — ultra-fast for EN/FR/EU)
-      2. mlx-whisper (Apple Silicon GPU — supports up to large-v3-turbo & large-v3, 99 languages incl. Arabic)
-      3. faster-whisper (Multi-threaded CPU fallback)
-    """
     words: list[WordToken] = []
     detected_lang = language or "en"
     lang_prob = 0.0
     engine_used = f"faster-whisper ({model_size})"
     completed_asr = False
 
-    # If user explicitly picked large-v3 or large-v3-turbo with auto engine, prefer MLX Whisper when available
-    # unless they explicitly requested parakeet.
     explicit_max_whisper = model_size in ("large-v3-turbo", "large-v3")
     can_parakeet = HAS_PARAKEET_MLX and (
         engine == "parakeet"
@@ -481,7 +584,7 @@ def transcribe_video(
             if job_manager.is_cancelled(job_id):
                 raise JobCancelledError("Transcription cancelled by user.")
 
-            pct = 8.0 + min(1.0, float(segment.end) / safe_dur) * 74.0
+            pct = 8.0 + min(1.0, float(segment.end) / safe_dur) * 72.0
             msg = f"{int(segment.end)}s / {int(duration)}s ({detected_lang.upper()})"
             job_manager.update(job_id, progress=pct, stage="Transcribing speech", message=msg)
             if on_progress:
@@ -510,9 +613,19 @@ def transcribe_video(
     if job_manager.is_cancelled(job_id):
         raise JobCancelledError("Transcription cancelled by user.")
 
+    timestamps_refined = False
+    if tight_timestamps and words:
+        job_manager.update(
+            job_id,
+            progress=83.0,
+            stage="Waveform-locking word boundaries",
+            message="Snapping timestamps to audio energy...",
+        )
+        words, timestamps_refined = refine_word_timestamps_with_energy(video_path, words, duration)
+
     job_manager.update(
         job_id,
-        progress=86.0,
+        progress=88.0,
         stage="Detecting fillers, retakes & silences",
         message="Running Silero Neural VAD..." if (vad_mode == "silero" and HAS_SILERO_VAD) else "Scanning gaps...",
     )
@@ -541,6 +654,7 @@ def transcribe_video(
         "language_probability": lang_prob,
         "engine_used": engine_used,
         "vad_used": vad_used,
+        "timestamps_refined": timestamps_refined,
         "words": words,
         "silences": silences,
         "retakes": retakes,
