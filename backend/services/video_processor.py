@@ -4,9 +4,24 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from models import AudioSettings, SubtitleCue, SubtitleStyle, TimeRange, VideoAdjustments
+from models import (
+    AudioSettings,
+    ReframeKeyframe,
+    RemovalRegion,
+    SubtitleCue,
+    SubtitleStyle,
+    TimeRange,
+    VideoAdjustments,
+)
+from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
+from services.object_remover import (
+    HAS_OPENCV,
+    apply_object_removal_pass,
+    build_ffmpeg_delogo_filters,
+)
+from services.smart_reframe import build_smart_crop_expr
 from services.subtitle_engine import compute_keep_ranges, remap_subtitles, write_ass_file
 from services.subtitle_renderer import build_png_subtitle_concat
 
@@ -24,6 +39,39 @@ def _binary_has_libass(ffmpeg_bin: str) -> bool:
         return bool(re.search(r"\bass\b", out))
     except Exception:
         return False
+
+
+def _probe_hardware_encoder(ffmpeg_bin: str) -> Optional[str]:
+    """Tests candidate GPU H.264 encoders on a 0.1s synthetic frame so we only pick a working GPU encoder."""
+    try:
+        enc_out = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except Exception:
+        return None
+
+    for candidate in ("h264_videotoolbox", "h264_nvenc", "h264_qsv"):
+        if candidate not in enc_out:
+            continue
+        test_cmd = [
+            ffmpeg_bin,
+            "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1:r=24",
+            "-c:v", candidate,
+            "-pix_fmt", "yuv420p",
+            "-f", "null",
+            "-",
+        ]
+        try:
+            res = subprocess.run(test_cmd, capture_output=True, timeout=8)
+            if res.returncode == 0:
+                return candidate
+        except Exception:
+            continue
+    return None
 
 
 def _detect_filter_flag_for_bin(ffmpeg_bin: str) -> str:
@@ -51,9 +99,9 @@ def _detect_filter_flag_for_bin(ffmpeg_bin: str) -> str:
 
 def get_ffmpeg_capabilities() -> dict:
     """
-    Resolves the best available FFmpeg binary (auto-preferring Homebrew ffmpeg-full if
-    the default ffmpeg lacks libass), checks libass support, and picks the right
-    filter_complex file flag (-/filter_complex vs -filter_complex_script).
+    Resolves the best available FFmpeg binary, detects GPU hardware encoding
+    (Apple Silicon h264_videotoolbox / NVENC / QSV), checks libass, and selects
+    the right filter_complex file flag.
     """
     global _FFMPEG_INFO_CACHE
     if _FFMPEG_INFO_CACHE is not None:
@@ -63,7 +111,6 @@ def get_ffmpeg_capabilities() -> dict:
     chosen_bin = default_bin
     has_libass = _binary_has_libass(default_bin)
 
-    # Check keg-only Homebrew ffmpeg-full locations if default ffmpeg lacks libass
     if not has_libass:
         for candidate in (
             "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
@@ -75,11 +122,14 @@ def get_ffmpeg_capabilities() -> dict:
                 break
 
     flag = _detect_filter_flag_for_bin(chosen_bin)
+    hw_encoder = _probe_hardware_encoder(chosen_bin)
     _FFMPEG_INFO_CACHE = {
         "ffmpeg_bin": chosen_bin,
         "has_libass": has_libass,
         "filter_flag": flag,
         "subtitle_backend": "libass" if has_libass else "pillow_overlay",
+        "hardware_encoder": hw_encoder,
+        "opencv_available": HAS_OPENCV,
     }
     return _FFMPEG_INFO_CACHE
 
@@ -123,8 +173,41 @@ def _resolve_target_dimensions(
     return w, h
 
 
+def _video_encoder_args(
+    use_hw: bool,
+    hw_encoder: Optional[str],
+    resolution: str,
+) -> list[str]:
+    if use_hw and hw_encoder == "h264_videotoolbox":
+        bitrate = {"720p": "6M", "1080p": "12M", "4k": "26M"}.get(resolution, "12M")
+        return [
+            "-c:v", "h264_videotoolbox",
+            "-b:v", bitrate,
+            "-allow_sw", "1",
+            "-pix_fmt", "yuv420p",
+        ]
+    if use_hw and hw_encoder == "h264_nvenc":
+        return [
+            "-c:v", "h264_nvenc",
+            "-preset", "p4",
+            "-cq", "21",
+            "-pix_fmt", "yuv420p",
+        ]
+    if use_hw and hw_encoder == "h264_qsv":
+        return [
+            "-c:v", "h264_qsv",
+            "-global_quality", "21",
+            "-pix_fmt", "yuv420p",
+        ]
+    return [
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "20",
+        "-pix_fmt", "yuv420p",
+    ]
+
+
 def _build_atempo_chain(speed: float) -> str:
-    """Chains FFmpeg atempo filters to support any speed between 0.25x and 4.0x."""
     filters: list[str] = []
     remaining = speed
     while remaining > 2.0:
@@ -138,7 +221,6 @@ def _build_atempo_chain(speed: float) -> str:
 
 
 def _escape_ffmpeg_path(path: Path) -> str:
-    """Escapes file paths for FFmpeg filter arguments across POSIX and Windows."""
     s = str(path.resolve()).replace("\\", "/")
     s = s.replace(":", "\\:").replace("'", "\\'")
     return s
@@ -177,12 +259,6 @@ def _build_seamless_audio_chain(
     crossfade_sec: float,
     filter_parts: list[str],
 ) -> str:
-    """
-    Zero-drift J/L-cut audio micro-crossfade:
-    Borrows `half` seconds from the cut gap on each side of a splice, then overlaps
-    by `2 * half` with `acrossfade`. Output audio duration equals exact video duration
-    with zero A/V drift and zero clicks/pops.
-    """
     n_segs = len(keep_ranges)
     if n_segs == 1:
         seg = keep_ranges[0]
@@ -240,22 +316,55 @@ def render_video(
     window_end: Optional[float] = None,
     music_path: Optional[Path] = None,
     src_fps: float = 30.0,
+    removal_regions: Optional[list[RemovalRegion]] = None,
+    reframe_keyframes: Optional[list[ReframeKeyframe]] = None,
+    job_id: Optional[str] = None,
+    progress_start: float = 0.0,
+    progress_end: float = 100.0,
+    on_fraction: Optional[Callable[[float, str], None]] = None,
+    skip_inpaint_pass: bool = False,
 ) -> Path:
     """
-    Renders an edited video using FFmpeg with seamless cuts, reframe, color,
-    audio enhancement, and synced subtitles (libass when available, or automatic
-    Pillow transparent PNG overlay fallback for Homebrew FFmpeg builds without libass).
+    Renders an edited video with GPU hardware encoding (Apple Silicon VideoToolbox),
+    live progress/cancel support, object removal, smart auto-reframe, seamless cuts,
+    color grading, loudness normalization, and synced subtitles.
     """
     caps = get_ffmpeg_capabilities()
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
     script_flag = caps["filter_flag"]
+    hw_encoder = caps["hardware_encoder"]
 
     w_end = duration if window_end is None else min(duration, window_end)
     min_keep = max(0.0, min(1.0, adjustments.min_keep_duration))
     keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges, min_keep_duration=min_keep)
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
+
+    # Optional OpenCV inpainting pre-pass for circled/brushed object removal
+    regions = removal_regions or []
+    active_inpaint = [r for r in regions if r.enabled and r.points and r.method != "delogo"]
+    active_delogo = [
+        r for r in regions if r.enabled and r.points and (r.method == "delogo" or not HAS_OPENCV)
+    ]
+
+    effective_input = input_video
+    temp_inpaint_path: Optional[Path] = None
+    render_p_start = progress_start
+
+    if active_inpaint and HAS_OPENCV and not skip_inpaint_pass:
+        mid_progress = progress_start + (progress_end - progress_start) * 0.45
+        temp_inpaint_path = output_video.with_suffix(".inpaint.mp4")
+        effective_input = apply_object_removal_pass(
+            input_video=input_video,
+            output_video=temp_inpaint_path,
+            regions=active_inpaint,
+            ffmpeg_bin=ffmpeg_bin,
+            job_id=job_id,
+            progress_start=progress_start,
+            progress_end=mid_progress,
+        )
+        render_p_start = mid_progress
 
     out_w, out_h = _resolve_target_dimensions(src_width, src_height, adjustments.aspect_ratio, resolution)
     speed = max(0.25, min(4.0, adjustments.speed))
@@ -266,10 +375,18 @@ def render_video(
     join_overlaps: list[float] = []
     n_segs = len(keep_ranges)
 
+    # Pure-FFmpeg delogo pass on [0:v] when requested or when OpenCV is unavailable
+    src_v_label = "0:v"
+    if active_delogo:
+        delogo_filters = build_ffmpeg_delogo_filters(active_delogo, src_width, src_height)
+        if delogo_filters:
+            filter_parts.append(f"[0:v]{','.join(delogo_filters)}[vdelogo]")
+            src_v_label = "vdelogo"
+
     if n_segs == 1:
         seg = keep_ranges[0]
         filter_parts.append(
-            f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
+            f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
         )
         if has_audio:
             filter_parts.append(
@@ -280,7 +397,7 @@ def render_video(
         norm_fps = int(round(max(24.0, min(60.0, src_fps or 30.0))))
         for idx, seg in enumerate(keep_ranges):
             filter_parts.append(
-                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},"
                 f"fps={norm_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
             )
             if has_audio:
@@ -324,7 +441,7 @@ def render_video(
         v_inputs: list[str] = []
         for idx, seg in enumerate(keep_ranges):
             filter_parts.append(
-                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
             )
             v_inputs.append(f"[v{idx}]")
         filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
@@ -335,7 +452,7 @@ def render_video(
         for idx, seg in enumerate(keep_ranges):
             seg_dur = seg.end - seg.start
             filter_parts.append(
-                f"[0:v]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
+                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[v{idx}]"
             )
             concat_inputs.append(f"[v{idx}]")
             if has_audio:
@@ -366,7 +483,7 @@ def render_video(
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
-    # Aspect ratio / reframe
+    # Aspect ratio / Smart Auto-Reframe
     if adjustments.reframe_mode == "blur" and adjustments.aspect_ratio != "original":
         filter_parts.append(f"[{v_label}]split=2[vbg_in][vfg_in]")
         filter_parts.append(
@@ -382,6 +499,14 @@ def render_video(
         filter_parts.append(
             f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
             f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black[vref]"
+        )
+        v_label = "vref"
+    elif adjustments.reframe_mode == "smart" and reframe_keyframes and adjustments.aspect_ratio != "original":
+        x_expr = build_smart_crop_expr(reframe_keyframes, axis="x", max_offset_expr="iw-ow")
+        y_expr = build_smart_crop_expr(reframe_keyframes, axis="y", max_offset_expr="ih-oh")
+        filter_parts.append(
+            f"[{v_label}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+            f"crop={out_w}:{out_h}:'{x_expr}':'{y_expr}'[vref]"
         )
         v_label = "vref"
     else:
@@ -444,7 +569,8 @@ def render_video(
         if audio.denoise:
             a_chain.append("afftdn=nf=-25")
         if audio.normalize:
-            a_chain.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+            target_i = max(-24.0, min(-10.0, float(audio.target_lufs)))
+            a_chain.append(f"loudnorm=I={target_i:.1f}:TP=-1.5:LRA=11")
         if abs(audio.volume - 1.0) > 0.01:
             a_chain.append(f"volume={audio.volume:.2f}")
         if adjustments.fade_in > 0.05:
@@ -473,36 +599,65 @@ def render_video(
     filter_script = output_video.with_suffix(".filter.txt")
     filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
 
-    cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(input_video)]
-    if use_music:
-        cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
-    if png_manifest_path is not None:
-        cmd.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
+    def _build_cmd(use_hw_flag: bool) -> list[str]:
+        c = [ffmpeg_bin, "-y", "-v", "error", "-i", str(effective_input)]
+        if use_music:
+            c.extend(["-stream_loop", "-1", "-i", str(music_path)])
+        if png_manifest_path is not None:
+            c.extend(["-f", "concat", "-safe", "0", "-i", str(png_manifest_path)])
 
-    cmd.extend([script_flag, str(filter_script), "-map", f"[{v_label}]"])
-    if a_label:
-        cmd.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", "192k"])
-    else:
-        cmd.append("-an")
+        c.extend([script_flag, str(filter_script), "-map", f"[{v_label}]"])
+        if a_label:
+            c.extend(["-map", f"[{a_label}]", "-c:a", "aac", "-b:a", "192k"])
+        else:
+            c.append("-an")
 
-    cmd.extend([
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "20",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        str(output_video),
-    ])
+        c.extend(_video_encoder_args(use_hw_flag, hw_encoder, resolution))
+        c.extend(["-movflags", "+faststart", str(output_video)])
+        return c
+
+    use_hw = bool(adjustments.use_hardware_encoding and hw_encoder)
+    enc_label = f"GPU ({hw_encoder})" if use_hw else "CPU (libx264)"
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg render failed: {result.stderr[-800:]}")
+        try:
+            run_ffmpeg_with_progress(
+                cmd=_build_cmd(use_hw),
+                total_duration=effective_duration,
+                job_id=job_id,
+                progress_start=render_p_start,
+                progress_end=progress_end,
+                stage=f"Encoding MP4 · {enc_label}",
+                on_fraction=on_fraction,
+            )
+        except JobCancelledError:
+            output_video.unlink(missing_ok=True)
+            raise
+        except RuntimeError:
+            if not use_hw:
+                raise
+            # Graceful fallback to libx264 if hardware encoder hits an unusual frame/dimension edge case
+            job_manager.update(
+                job_id,
+                stage="Retrying with CPU (libx264)",
+                message="Hardware encoder fallback",
+            )
+            run_ffmpeg_with_progress(
+                cmd=_build_cmd(False),
+                total_duration=effective_duration,
+                job_id=job_id,
+                progress_start=render_p_start,
+                progress_end=progress_end,
+                stage="Encoding MP4 · CPU (libx264)",
+                on_fraction=on_fraction,
+            )
     finally:
         filter_script.unlink(missing_ok=True)
         if ass_path and ass_path.exists():
             ass_path.unlink(missing_ok=True)
         if png_sub_dir and png_sub_dir.exists():
             shutil.rmtree(png_sub_dir, ignore_errors=True)
+        if temp_inpaint_path and temp_inpaint_path.exists():
+            temp_inpaint_path.unlink(missing_ok=True)
 
     return output_video

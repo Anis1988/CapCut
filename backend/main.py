@@ -5,6 +5,7 @@ import mimetypes
 import re
 import shutil
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -18,31 +19,48 @@ from models import (
     DetectCutsResponse,
     ExportRequest,
     ExportSplitsRequest,
+    HighlightRequest,
+    HighlightResponse,
     ProjectMetadata,
+    ProjectStatePayload,
+    ProjectSummary,
+    RemovalPreviewRequest,
+    SmartReframeRequest,
+    SmartReframeResponse,
     SplitPlanRequest,
     SplitPlanResponse,
     SubtitleExportRequest,
     TranscribeRequest,
     TranscribeResponse,
 )
+from services.highlights import find_best_highlights
+from services.job_manager import job_manager
 from services.media import (
     ensure_browser_preview,
     extract_waveform,
     generate_thumbnails,
     probe_video,
 )
+from services.object_remover import HAS_OPENCV, preview_object_removal_frame
+from services.smart_reframe import analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
 from services.subtitle_engine import compute_keep_ranges, generate_srt, generate_vtt, remap_subtitles
-from services.transcriber import detect_filler_words, detect_silences, transcribe_video
-from services.video_processor import render_video
+from services.transcriber import (
+    HAS_MLX_WHISPER,
+    detect_filler_words,
+    detect_retakes,
+    detect_silences,
+    transcribe_video,
+)
+from services.video_processor import get_ffmpeg_capabilities, render_video
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024  # 2 MB bounded chunks prevent Vite proxy stalls on Chrome
+STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="1.3.0")
+app = FastAPI(title="CapCut Studio API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -55,8 +73,13 @@ app.add_middleware(
 app.mount("/media", StaticFiles(directory=str(STORAGE_DIR)), name="media")
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _project_dir(project_id: str) -> Path:
-    p = STORAGE_DIR / project_id
+    safe_id = Path(project_id).name
+    p = STORAGE_DIR / safe_id
     if not p.exists():
         raise HTTPException(status_code=404, detail="Project not found.")
     return p
@@ -67,6 +90,17 @@ def _load_meta(project_id: str) -> dict:
     if not meta_path.exists():
         raise HTTPException(status_code=404, detail="Project metadata missing.")
     return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for f in path.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+    return total
 
 
 def _file_chunk_iterator(path: Path, start: int, length: int, buf_size: int = 65536) -> Iterator[bytes]:
@@ -95,8 +129,116 @@ def _guess_video_mime(path: Path) -> str:
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "ffmpeg": shutil.which("ffmpeg") is not None}
+    caps = get_ffmpeg_capabilities()
+    return {
+        "status": "ok",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "hardware_encoder": caps["hardware_encoder"],
+        "subtitle_backend": caps["subtitle_backend"],
+        "mlx_whisper": HAS_MLX_WHISPER,
+        "opencv": HAS_OPENCV,
+    }
 
+
+# ---------------------------------------------------------------------------
+# Recent Projects & Auto-Save Persistence
+# ---------------------------------------------------------------------------
+
+@app.get("/api/projects", response_model=list[ProjectSummary])
+def list_projects() -> list[ProjectSummary]:
+    summaries: list[ProjectSummary] = []
+    for child in STORAGE_DIR.iterdir():
+        if not child.is_dir():
+            continue
+        meta_path = child / "meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        state_path = child / "state.json"
+        thumbs = meta.get("thumbnails") or []
+        updated = meta.get("updated_at") or meta.get("created_at")
+        if state_path.exists():
+            try:
+                st_mtime = datetime.fromtimestamp(state_path.stat().st_mtime, tz=timezone.utc).isoformat()
+                if not updated or st_mtime > updated:
+                    updated = st_mtime
+            except OSError:
+                pass
+        summaries.append(
+            ProjectSummary(
+                project_id=meta["project_id"],
+                filename=meta.get("filename", "video.mp4"),
+                duration=float(meta.get("duration", 0.0)),
+                width=int(meta.get("width", 1920)),
+                height=int(meta.get("height", 1080)),
+                thumbnail=thumbs[0] if thumbs else None,
+                disk_bytes=_dir_size(child),
+                has_saved_state=state_path.exists(),
+                updated_at=updated,
+            )
+        )
+
+    summaries.sort(key=lambda s: s.updated_at or "", reverse=True)
+    return summaries
+
+
+@app.get("/api/projects/{project_id}")
+def get_project_with_state(project_id: str) -> dict:
+    meta = _load_meta(project_id)
+    # Ensure older projects saved before /stream still use the Chrome-safe range streamer
+    if not str(meta.get("video_url", "")).startswith("/api/projects/"):
+        meta["video_url"] = f"/api/projects/{project_id}/stream"
+    state_path = _project_dir(project_id) / "state.json"
+    saved_state = None
+    if state_path.exists():
+        try:
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            saved_state = None
+    return {"meta": ProjectMetadata(**meta).model_dump(), "state": saved_state}
+
+
+@app.put("/api/projects/{project_id}/state")
+def save_project_state(project_id: str, payload: ProjectStatePayload) -> dict:
+    proj_dir = _project_dir(project_id)
+    now = _utc_now()
+    (proj_dir / "state.json").write_text(json.dumps(payload.state), encoding="utf-8")
+
+    meta_path = proj_dir / "meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["updated_at"] = now
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        except Exception:
+            pass
+    return {"saved": True, "updated_at": now}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str) -> dict:
+    proj_dir = _project_dir(project_id)
+    shutil.rmtree(proj_dir, ignore_errors=True)
+    return {"deleted": True, "project_id": project_id}
+
+
+@app.post("/api/projects/{project_id}/cleanup-exports")
+def cleanup_project_exports(project_id: str) -> dict:
+    proj_dir = _project_dir(project_id)
+    exports_dir = proj_dir / "exports"
+    freed = 0
+    if exports_dir.exists():
+        freed = _dir_size(exports_dir)
+        shutil.rmtree(exports_dir, ignore_errors=True)
+    return {"freed_bytes": freed}
+
+
+# ---------------------------------------------------------------------------
+# Upload & Byte-Range Video Streaming
+# ---------------------------------------------------------------------------
 
 @app.post("/api/projects/upload", response_model=ProjectMetadata)
 def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
@@ -121,6 +263,7 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
     waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
     thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
     thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
+    now = _utc_now()
 
     meta = {
         "project_id": project_id,
@@ -140,6 +283,8 @@ def upload_project_video(file: UploadFile = File(...)) -> ProjectMetadata:
         "audio_codec": info.get("audio_codec", ""),
         "preview_transcoded": preview_transcoded,
         "preview_note": preview_note,
+        "created_at": now,
+        "updated_at": now,
     }
     (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return ProjectMetadata(**meta)
@@ -216,7 +361,6 @@ def stream_project_video(project_id: str, request: Request) -> Response:
 
 @app.post("/api/projects/{project_id}/rebuild-preview", response_model=ProjectMetadata)
 def rebuild_project_preview(project_id: str) -> ProjectMetadata:
-    """Forces a fresh Chrome-safe H.264/AAC preview.mp4 rebuild for an existing project."""
     meta = _load_meta(project_id)
     proj_dir = _project_dir(project_id)
     video_path = proj_dir / meta["video_filename"]
@@ -231,6 +375,7 @@ def rebuild_project_preview(project_id: str) -> ProjectMetadata:
     meta["preview_transcoded"] = preview_transcoded
     meta["preview_note"] = preview_note
     meta["video_url"] = f"/api/projects/{project_id}/stream?v={uuid.uuid4().hex[:6]}"
+    meta["updated_at"] = _utc_now()
     (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return ProjectMetadata(**meta)
 
@@ -252,6 +397,215 @@ def upload_background_music(project_id: str, file: UploadFile = File(...)) -> di
     }
 
 
+# ---------------------------------------------------------------------------
+# SSE Live Progress Jobs + Instant Cancel
+# ---------------------------------------------------------------------------
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str) -> dict:
+    rec = job_manager.get(job_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return rec.to_public_dict()
+
+
+@app.get("/api/jobs/{job_id}/stream")
+def stream_job_progress(job_id: str) -> StreamingResponse:
+    if not job_manager.get(job_id):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return StreamingResponse(
+        job_manager.sse_events(job_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    ok = job_manager.cancel(job_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {"cancelled": True, "job_id": job_id}
+
+
+@app.post("/api/projects/{project_id}/jobs/transcribe")
+def start_transcribe_job(project_id: str, req: TranscribeRequest) -> dict:
+    meta = _load_meta(project_id)
+    video_path = _project_dir(project_id) / meta["video_filename"]
+
+    def _run(job_id: str) -> dict:
+        res = transcribe_video(
+            video_path=video_path,
+            duration=meta["duration"],
+            language=req.language,
+            model_size=req.model_size,
+            engine=req.engine,
+            filler_words=req.filler_words,
+            silence_threshold_db=req.silence_threshold_db,
+            min_silence_duration=req.min_silence_duration,
+            padding_seconds=req.padding_seconds,
+            max_words_per_cue=req.max_words_per_cue,
+            job_id=job_id,
+        )
+        return TranscribeResponse(**res).model_dump()
+
+    rec = job_manager.launch("transcribe", "Preparing transcription", _run)
+    return {"job_id": rec.job_id}
+
+
+@app.post("/api/projects/{project_id}/jobs/export")
+def start_export_job(project_id: str, req: ExportRequest) -> dict:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    out_dir = proj_dir / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in req.output_name).strip("_")
+    filename = f"{safe_name or 'edited_video'}.mp4"
+    out_path = out_dir / filename
+    music_path = (proj_dir / req.audio.music_filename) if req.audio.music_filename else None
+
+    def _run(job_id: str) -> dict:
+        render_video(
+            input_video=proj_dir / meta["video_filename"],
+            output_video=out_path,
+            duration=meta["duration"],
+            src_width=meta["width"],
+            src_height=meta["height"],
+            has_audio=meta["has_audio"],
+            cut_ranges=req.cut_ranges,
+            subtitles=req.subtitles,
+            subtitle_style=req.subtitle_style,
+            adjustments=req.adjustments,
+            audio=req.audio,
+            resolution=req.resolution,
+            burn_subtitles=req.burn_subtitles,
+            music_path=music_path,
+            src_fps=meta.get("fps", 30.0),
+            removal_regions=req.removal_regions,
+            reframe_keyframes=req.reframe_keyframes,
+            job_id=job_id,
+        )
+        return {
+            "filename": filename,
+            "download_url": f"/api/projects/{project_id}/download/{filename}",
+            "preview_url": f"/media/{project_id}/exports/{filename}",
+            "size_bytes": out_path.stat().st_size,
+        }
+
+    rec = job_manager.launch("export", "Preparing FFmpeg render", _run)
+    return {"job_id": rec.job_id}
+
+
+@app.post("/api/projects/{project_id}/jobs/export-splits")
+def start_export_splits_job(project_id: str, req: ExportSplitsRequest) -> dict:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    out_dir = proj_dir / "exports"
+    music_path = (proj_dir / req.audio.music_filename) if req.audio.music_filename else None
+
+    def _run(job_id: str) -> dict:
+        return export_split_parts(
+            input_video=proj_dir / meta["video_filename"],
+            out_dir=out_dir,
+            project_id=project_id,
+            duration=meta["duration"],
+            src_width=meta["width"],
+            src_height=meta["height"],
+            has_audio=meta["has_audio"],
+            parts=req.parts,
+            apply_edits=req.apply_edits,
+            cut_ranges=req.cut_ranges,
+            subtitles=req.subtitles,
+            subtitle_style=req.subtitle_style,
+            adjustments=req.adjustments,
+            audio=req.audio,
+            resolution=req.resolution,
+            burn_subtitles=req.burn_subtitles,
+            music_path=music_path,
+            src_fps=meta.get("fps", 30.0),
+            removal_regions=req.removal_regions,
+            reframe_keyframes=req.reframe_keyframes,
+            parallel_workers=req.parallel_workers,
+            job_id=job_id,
+        )
+
+    rec = job_manager.launch("export-splits", "Starting parallel batch export", _run)
+    return {"job_id": rec.job_id}
+
+
+# ---------------------------------------------------------------------------
+# AI Highlights, Smart Auto-Reframe & Object Removal Preview
+# ---------------------------------------------------------------------------
+
+@app.post("/api/projects/{project_id}/highlights", response_model=HighlightResponse)
+def api_find_highlights(project_id: str, req: HighlightRequest) -> HighlightResponse:
+    meta = _load_meta(project_id)
+    clips = find_best_highlights(
+        duration=meta["duration"],
+        waveform=meta.get("waveform") or [],
+        words=req.words,
+        silences=req.silences,
+        target_duration=req.target_duration,
+        min_duration=req.min_duration,
+        max_duration=req.max_duration,
+        max_clips=req.max_clips,
+    )
+    return HighlightResponse(highlights=clips)
+
+
+@app.post("/api/projects/{project_id}/smart-reframe", response_model=SmartReframeResponse)
+def api_smart_reframe(project_id: str, req: SmartReframeRequest) -> SmartReframeResponse:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    video_path = proj_dir / (meta.get("preview_filename") or meta["video_filename"])
+    if not video_path.exists():
+        video_path = proj_dir / meta["video_filename"]
+
+    keyframes, detector_used, face_hits = analyze_smart_reframe(
+        video_path=video_path,
+        duration=meta["duration"],
+        src_width=meta["width"],
+        src_height=meta["height"],
+        sample_interval=req.sample_interval,
+    )
+    return SmartReframeResponse(
+        keyframes=keyframes,
+        detector_used=detector_used,
+        face_hits=face_hits,
+    )
+
+
+@app.post("/api/projects/{project_id}/preview-removal")
+def api_preview_removal(project_id: str, req: RemovalPreviewRequest) -> dict:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    video_path = proj_dir / (meta.get("preview_filename") or meta["video_filename"])
+    if not video_path.exists():
+        video_path = proj_dir / meta["video_filename"]
+
+    out_name = f"removal_preview_{uuid.uuid4().hex[:6]}.png"
+    out_png = proj_dir / out_name
+    # Remove previous removal preview pngs to keep storage clean
+    for old in proj_dir.glob("removal_preview_*.png"):
+        old.unlink(missing_ok=True)
+
+    try:
+        preview_object_removal_frame(video_path, req.timestamp, req.regions, out_png)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {"preview_url": f"/media/{project_id}/{out_name}"}
+
+
+# ---------------------------------------------------------------------------
+# Direct Synchronous Endpoints (retained for convenience & direct calls)
+# ---------------------------------------------------------------------------
+
 @app.post("/api/projects/{project_id}/transcribe", response_model=TranscribeResponse)
 def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeResponse:
     meta = _load_meta(project_id)
@@ -263,6 +617,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest) -> TranscribeRespons
             duration=meta["duration"],
             language=req.language,
             model_size=req.model_size,
+            engine=req.engine,
             filler_words=req.filler_words,
             silence_threshold_db=req.silence_threshold_db,
             min_silence_duration=req.min_silence_duration,
@@ -281,6 +636,7 @@ def api_detect_cuts(project_id: str, req: DetectCutsRequest) -> DetectCutsRespon
     video_path = _project_dir(project_id) / meta["video_filename"]
 
     updated_words = detect_filler_words(req.words, req.filler_words)
+    updated_words, retakes = detect_retakes(updated_words)
     silences = detect_silences(
         video_path=video_path,
         duration=meta["duration"],
@@ -290,14 +646,17 @@ def api_detect_cuts(project_id: str, req: DetectCutsRequest) -> DetectCutsRespon
         words=updated_words,
     )
     filler_time = sum(max(0.0, w.end - w.start) for w in updated_words if w.is_filler)
+    retake_time = sum(max(0.0, r.end - r.start) for r in retakes)
     silence_time = sum(max(0.0, s.cut_end - s.cut_start) for s in silences)
 
     return DetectCutsResponse(
         words=updated_words,
         silences=silences,
+        retakes=retakes,
         filler_count=sum(1 for w in updated_words if w.is_filler),
         silence_count=len(silences),
-        estimated_time_saved=round(filler_time + silence_time, 2),
+        retake_count=len(retakes),
+        estimated_time_saved=round(filler_time + retake_time + silence_time, 2),
     )
 
 
@@ -342,7 +701,6 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in req.output_name).strip("_")
     filename = f"{safe_name or 'edited_video'}.mp4"
     out_path = out_dir / filename
-
     music_path = (proj_dir / req.audio.music_filename) if req.audio.music_filename else None
 
     try:
@@ -362,6 +720,8 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
             burn_subtitles=req.burn_subtitles,
             music_path=music_path,
             src_fps=meta.get("fps", 30.0),
+            removal_regions=req.removal_regions,
+            reframe_keyframes=req.reframe_keyframes,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -401,6 +761,9 @@ def api_export_splits(project_id: str, req: ExportSplitsRequest) -> dict:
             burn_subtitles=req.burn_subtitles,
             music_path=music_path,
             src_fps=meta.get("fps", 30.0),
+            removal_regions=req.removal_regions,
+            reframe_keyframes=req.reframe_keyframes,
+            parallel_workers=req.parallel_workers,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

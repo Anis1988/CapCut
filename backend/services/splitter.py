@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import math
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
 from models import (
     AudioSettings,
+    ReframeKeyframe,
+    RemovalRegion,
     SilenceGap,
     SplitPart,
     SubtitleCue,
@@ -15,8 +19,10 @@ from models import (
     VideoAdjustments,
     WordToken,
 )
+from services.job_manager import JobCancelledError, job_manager
+from services.object_remover import HAS_OPENCV, apply_object_removal_pass
 from services.subtitle_engine import compute_keep_ranges
-from services.video_processor import render_video
+from services.video_processor import get_ffmpeg_capabilities, render_video
 
 
 def _effective_duration(start: float, end: float, cut_ranges: list[TimeRange]) -> float:
@@ -32,7 +38,6 @@ def _find_best_boundary(
     words: list[WordToken],
     silences: list[SilenceGap],
 ) -> float:
-    """Finds the most natural split point (sentence end or silence pause) near target_time."""
     win_start = max(min_bound + 2.0, target_time - snap_window)
     win_end = min(max_bound - 2.0, target_time + snap_window)
     if win_end <= win_start:
@@ -149,23 +154,72 @@ def export_split_parts(
     burn_subtitles: bool,
     music_path: Optional[Path] = None,
     src_fps: float = 30.0,
+    removal_regions: Optional[list[RemovalRegion]] = None,
+    reframe_keyframes: Optional[list[ReframeKeyframe]] = None,
+    parallel_workers: int = 3,
+    job_id: Optional[str] = None,
 ) -> dict:
-    """Renders each split part and packages them into a ZIP archive."""
+    """Renders split parts in parallel across worker threads with live SSE progress and ZIP packaging."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    rendered_files: list[dict] = []
+    if not parts:
+        raise ValueError("No split parts provided.")
 
     effective_cuts = cut_ranges if apply_edits else []
     effective_adj = adjustments if apply_edits else VideoAdjustments()
     effective_audio = audio if apply_edits else AudioSettings()
     effective_burn = burn_subtitles if apply_edits else False
+    effective_regions = (removal_regions or []) if apply_edits else []
+    effective_reframe = (reframe_keyframes or []) if apply_edits else []
 
-    for part in parts:
+    # Run OpenCV object-removal pass ONCE before parallel splitting so we never duplicate work
+    shared_input = input_video
+    shared_inpaint_tmp: Optional[Path] = None
+    render_base_pct = 2.0
+
+    active_inpaint = [r for r in effective_regions if r.enabled and r.points and r.method != "delogo"]
+    if active_inpaint and HAS_OPENCV:
+        caps = get_ffmpeg_capabilities()
+        shared_inpaint_tmp = out_dir / ".shared_inpaint.mp4"
+        shared_input = apply_object_removal_pass(
+            input_video=input_video,
+            output_video=shared_inpaint_tmp,
+            regions=active_inpaint,
+            ffmpeg_bin=caps["ffmpeg_bin"],
+            job_id=job_id,
+            progress_start=2.0,
+            progress_end=30.0,
+        )
+        render_base_pct = 30.0
+
+    progress_lock = threading.Lock()
+    part_fracs: dict[str, float] = {p.id: 0.0 for p in parts}
+    completed_count = 0
+    total_parts = len(parts)
+    workers = max(1, min(4, parallel_workers, total_parts))
+
+    def _update_aggregate(part_id: str, frac: float) -> None:
+        with progress_lock:
+            part_fracs[part_id] = max(part_fracs.get(part_id, 0.0), min(1.0, frac))
+            avg = sum(part_fracs.values()) / max(1, total_parts)
+            pct = render_base_pct + avg * (94.0 - render_base_pct)
+            done = sum(1 for v in part_fracs.values() if v >= 0.999)
+        job_manager.update(
+            job_id,
+            progress=pct,
+            stage=f"Parallel Export ({workers}× workers)",
+            message=f"{done}/{total_parts} clips done ({int(round(avg * 100))}%)",
+        )
+
+    def _render_one(part: SplitPart) -> tuple[int, dict]:
+        if job_manager.is_cancelled(job_id):
+            raise JobCancelledError("Batch export cancelled.")
+
         safe_title = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in part.title).strip("_")
         filename = f"{part.index:02d}_{safe_title or f'part_{part.index}'}.mp4"
         out_path = out_dir / filename
 
         render_video(
-            input_video=input_video,
+            input_video=shared_input,
             output_video=out_path,
             duration=duration,
             src_width=src_width,
@@ -182,17 +236,39 @@ def export_split_parts(
             window_end=part.end,
             music_path=music_path if apply_edits else None,
             src_fps=src_fps,
+            removal_regions=effective_regions,
+            reframe_keyframes=effective_reframe,
+            job_id=job_id,
+            on_fraction=lambda frac, _msg: _update_aggregate(part.id, frac),
+            skip_inpaint_pass=shared_inpaint_tmp is not None,
         )
-        rendered_files.append(
-            {
-                "part_id": part.id,
-                "title": part.title,
-                "filename": filename,
-                "download_url": f"/api/projects/{project_id}/download/{filename}",
-                "size_bytes": out_path.stat().st_size,
-            }
-        )
+        _update_aggregate(part.id, 1.0)
+        return part.index, {
+            "part_id": part.id,
+            "title": part.title,
+            "filename": filename,
+            "download_url": f"/api/projects/{project_id}/download/{filename}",
+            "size_bytes": out_path.stat().st_size,
+        }
 
+    rendered_indexed: list[tuple[int, dict]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_render_one, part) for part in parts]
+            for fut in as_completed(futures):
+                rendered_indexed.append(fut.result())
+                completed_count += 1
+    finally:
+        if shared_inpaint_tmp and shared_inpaint_tmp.exists():
+            shared_inpaint_tmp.unlink(missing_ok=True)
+
+    if job_manager.is_cancelled(job_id):
+        raise JobCancelledError("Batch export cancelled.")
+
+    rendered_indexed.sort(key=lambda item: item[0])
+    rendered_files = [item[1] for item in rendered_indexed]
+
+    job_manager.update(job_id, progress=96.0, stage="Packaging ZIP archive", message=f"Zipping {len(rendered_files)} clips...")
     zip_name = "all_split_clips.zip"
     zip_path = out_dir / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

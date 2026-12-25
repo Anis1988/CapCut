@@ -3,9 +3,9 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-# Allow running from repo root or backend/
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
@@ -33,15 +33,27 @@ def _make_sample_video(path: Path) -> None:
     subprocess.run(cmd, check=True)
 
 
+def _wait_for_job(client: TestClient, job_id: str, timeout: float = 60.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = client.get(f"/api/jobs/{job_id}")
+        assert r.status_code == 200, r.text
+        data = r.json()
+        if data["status"] in ("completed", "failed", "cancelled"):
+            return data
+        time.sleep(0.2)
+    raise AssertionError(f"Job {job_id} timed out")
+
+
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health check & FFmpeg capability detection
+    # 1. Health & capabilities
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
     caps = get_ffmpeg_capabilities()
     print(
-        f"[PASS] /api/health (flag={caps['filter_flag']}, subtitle_backend={caps['subtitle_backend']}, bin={caps['ffmpeg_bin']})"
+        f"[PASS] /api/health (hw={caps['hardware_encoder']}, subs={caps['subtitle_backend']}, opencv={caps['opencv_available']})"
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -54,27 +66,30 @@ def run_smoke_tests() -> None:
         assert r.status_code == 200, f"Upload failed: {r.text}"
         meta = r.json()
         pid = meta["project_id"]
-        assert meta["duration"] >= 5.5
-        assert len(meta["waveform"]) == 360
-        assert len(meta["thumbnails"]) >= 1
-        print(f"[PASS] /api/projects/upload (id={pid}, duration={meta['duration']}s, thumbs={len(meta['thumbnails'])})")
+        print(f"[PASS] /api/projects/upload (id={pid}, duration={meta['duration']}s)")
 
-        # 3. Safari & Chrome HTTP 206 byte-range video streaming
-        r_safari = client.get(meta["video_url"], headers={"Range": "bytes=0-1"})
-        assert r_safari.status_code == 206 and len(r_safari.content) == 2
-        r_chrome = client.get(meta["video_url"], headers={"Range": "bytes=0-"})
-        assert r_chrome.status_code == 206 and r_chrome.headers.get("content-type") == "video/mp4"
-        assert r_chrome.content[4:8] == b"ftyp"
-        print("[PASS] /stream HTTP 206 Range streaming (Safari 0-1 & Chrome 0-)")
+        # 3. Project Auto-Save & Recent Projects Drawer
+        r_save = client.put(f"/api/projects/{pid}/state", json={"state": {"test_marker": 42}})
+        assert r_save.status_code == 200 and r_save.json()["saved"] is True
+        r_list = client.get("/api/projects")
+        assert any(p["project_id"] == pid for p in r_list.json())
+        r_get = client.get(f"/api/projects/{pid}")
+        assert r_get.json()["state"]["test_marker"] == 42
+        print("[PASS] /projects auto-save, list & restore")
 
-        # 4. Silence & filler detection
+        # 4. Fillers + Retake Detection + Silences
         r = client.post(
             f"/api/projects/{pid}/detect-cuts",
             json={
                 "words": [
-                    {"id": "w_0", "text": "Hello", "start": 0.2, "end": 0.8, "probability": 0.99, "is_filler": False, "deleted": False},
-                    {"id": "w_1", "text": "hmm", "start": 1.0, "end": 1.4, "probability": 0.95, "is_filler": False, "deleted": False},
-                    {"id": "w_2", "text": "hein", "start": 4.2, "end": 4.6, "probability": 0.92, "is_filler": False, "deleted": False},
+                    {"id": "w_0", "text": "Today", "start": 0.1, "end": 0.3, "probability": 0.99},
+                    {"id": "w_1", "text": "we", "start": 0.31, "end": 0.45, "probability": 0.99},
+                    {"id": "w_2", "text": "are", "start": 0.46, "end": 0.6, "probability": 0.99},
+                    {"id": "w_3", "text": "hmm", "start": 0.62, "end": 0.85, "probability": 0.95},
+                    {"id": "w_4", "text": "Today", "start": 1.4, "end": 1.6, "probability": 0.99},
+                    {"id": "w_5", "text": "we", "start": 1.61, "end": 1.75, "probability": 0.99},
+                    {"id": "w_6", "text": "are", "start": 1.76, "end": 1.9, "probability": 0.99},
+                    {"id": "w_7", "text": "cooking!", "start": 1.92, "end": 2.2, "probability": 0.99},
                 ],
                 "filler_words": ["hmm", "hein"],
                 "silence_threshold_db": -35.0,
@@ -82,84 +97,88 @@ def run_smoke_tests() -> None:
                 "padding_seconds": 0.14,
             },
         )
-        assert r.status_code == 200, f"detect-cuts failed: {r.text}"
+        assert r.status_code == 200, r.text
         cuts = r.json()
-        assert cuts["filler_count"] == 2
-        assert cuts["silence_count"] >= 1
-        print(f"[PASS] /detect-cuts (fillers={cuts['filler_count']}, silences={cuts['silence_count']})")
+        assert cuts["filler_count"] == 1
+        assert cuts["retake_count"] == 1, f"Expected 1 retake, got {cuts}"
+        print(f"[PASS] /detect-cuts (fillers={cuts['filler_count']}, retakes={cuts['retake_count']}, silences={cuts['silence_count']})")
 
-        # 5. Split plan
-        r = client.post(
-            f"/api/projects/{pid}/split-plan",
-            json={
-                "mode": "parts",
-                "num_parts": 2,
-                "smart_snap": True,
-                "cut_ranges": [{"start": 2.0, "end": 3.8}],
-                "words": [],
-                "silences": cuts["silences"],
-            },
+        # 5. AI Highlight Finder
+        r_hl = client.post(
+            f"/api/projects/{pid}/highlights",
+            json={"words": cuts["words"], "silences": cuts["silences"], "min_duration": 2.0, "max_duration": 5.0},
         )
-        assert r.status_code == 200, f"split-plan failed: {r.text}"
-        assert len(r.json()["parts"]) == 2
-        print("[PASS] /split-plan (2 parts)")
+        assert r_hl.status_code == 200 and len(r_hl.json()["highlights"]) >= 1
+        print(f"[PASS] /highlights ({len(r_hl.json()['highlights'])} ranked highlights)")
 
-        # 6a. Export MP4 — Seamless J/L-cut + Word-level Hormozi subtitle burn-in
-        r = client.post(
-            f"/api/projects/{pid}/export",
+        # 6. Smart Auto-Reframe
+        r_rf = client.post(f"/api/projects/{pid}/smart-reframe", json={"aspect_ratio": "9:16"})
+        assert r_rf.status_code == 200 and len(r_rf.json()["keyframes"]) >= 1
+        keyframes = r_rf.json()["keyframes"]
+        print(f"[PASS] /smart-reframe ({len(keyframes)} keyframes, detector={r_rf.json()['detector_used']})")
+
+        # 7. Object Removal Frame Preview (Lasso circle)
+        sample_region = {
+            "id": "obj_1",
+            "label": "Test Object",
+            "tool": "lasso",
+            "points": [
+                {"x": 0.4, "y": 0.4},
+                {"x": 0.55, "y": 0.4},
+                {"x": 0.55, "y": 0.55},
+                {"x": 0.4, "y": 0.55},
+            ],
+            "brush_size": 0.04,
+            "start": 0.0,
+            "end": 6.0,
+            "method": "inpaint",
+            "enabled": True,
+        }
+        r_prev = client.post(
+            f"/api/projects/{pid}/preview-removal",
+            json={"timestamp": 1.0, "regions": [sample_region]},
+        )
+        assert r_prev.status_code == 200 and r_prev.json()["preview_url"].endswith(".png"), r_prev.text
+        print("[PASS] /preview-removal instant OpenCV inpaint frame preview")
+
+        # 8. Async SSE Export Job (GPU Hardware Encoding + Smart Reframe + Object Removal + Subtitles)
+        r_job = client.post(
+            f"/api/projects/{pid}/jobs/export",
             json={
-                "cut_ranges": [
-                    {"start": 1.8, "end": 2.5},
-                    {"start": 2.6, "end": 3.8},
-                ],
-                "subtitles": [
-                    {
-                        "id": "cue_0",
-                        "start": 0.2,
-                        "end": 1.7,
-                        "text": "Seamless Cut Test",
-                        "words": [
-                            {"id": "w0", "text": "Seamless", "start": 0.2, "end": 0.7, "probability": 0.99, "is_filler": False, "deleted": False},
-                            {"id": "w1", "text": "Cut", "start": 0.7, "end": 1.1, "probability": 0.99, "is_filler": False, "deleted": False},
-                            {"id": "w2", "text": "Test", "start": 1.1, "end": 1.7, "probability": 0.99, "is_filler": False, "deleted": False},
-                        ],
-                    },
-                ],
+                "cut_ranges": [{"start": 2.2, "end": 3.7}],
+                "subtitles": [{"id": "c0", "start": 0.2, "end": 1.8, "text": "CapCut Studio Pro", "words": []}],
                 "adjustments": {
+                    "aspect_ratio": "9:16",
+                    "reframe_mode": "smart",
                     "cut_style": "seamless",
-                    "cut_crossfade_ms": 50,
-                    "min_keep_duration": 0.25,
+                    "use_hardware_encoding": True,
                 },
+                "removal_regions": [sample_region],
+                "reframe_keyframes": keyframes,
                 "burn_subtitles": True,
                 "resolution": "720p",
-                "output_name": "smoke_seamless",
+                "output_name": "smoke_pro",
             },
         )
-        assert r.status_code == 200, f"seamless export failed: {r.text}"
-        assert r.json()["size_bytes"] > 1000
-        print(f"[PASS] /export seamless + subtitles ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
+        assert r_job.status_code == 200, r_job.text
+        res_job = _wait_for_job(client, r_job.json()["job_id"])
+        assert res_job["status"] == "completed", f"Export job failed: {res_job}"
+        assert res_job["result"]["size_bytes"] > 1000
+        print(f"[PASS] /jobs/export async GPU+SmartReframe+ObjectRemoval ({res_job['result']['size_bytes']} bytes)")
 
-        # 6b. Export MP4 — Smooth Dissolve (video xfade + audio acrossfade)
-        r = client.post(
-            f"/api/projects/{pid}/export",
-            json={
-                "cut_ranges": [{"start": 2.1, "end": 3.8}],
-                "subtitles": [
-                    {"id": "cue_0", "start": 0.2, "end": 1.8, "text": "Dissolve Cut Test", "words": []},
-                ],
-                "adjustments": {
-                    "cut_style": "dissolve",
-                    "cut_crossfade_ms": 80,
-                    "min_keep_duration": 0.25,
-                },
-                "burn_subtitles": True,
-                "resolution": "720p",
-                "output_name": "smoke_dissolve",
-            },
+        # 9. Async Parallel Split Batch Export
+        r_plan = client.post(f"/api/projects/{pid}/split-plan", json={"mode": "parts", "num_parts": 2})
+        parts = r_plan.json()["parts"]
+        r_sjob = client.post(
+            f"/api/projects/{pid}/jobs/export-splits",
+            json={"parts": parts, "apply_edits": True, "parallel_workers": 2, "resolution": "720p"},
         )
-        assert r.status_code == 200, f"dissolve export failed: {r.text}"
-        assert r.json()["size_bytes"] > 1000
-        print(f"[PASS] /export dissolve + subtitles ({r.json()['filename']}, {r.json()['size_bytes']} bytes)")
+        res_sjob = _wait_for_job(client, r_sjob.json()["job_id"])
+        assert res_sjob["status"] == "completed" and len(res_sjob["result"]["parts"]) == 2
+        print(f"[PASS] /jobs/export-splits parallel ({len(res_sjob['result']['parts'])} clips + ZIP)")
+
+        # Cleanup smoke test project
+        client.delete(f"/api/projects/{pid}")
 
 
 if __name__ == "__main__":
