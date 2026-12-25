@@ -1,12 +1,29 @@
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
 class TimeRange(BaseModel):
     start: float = Field(..., ge=0.0)
     end: float = Field(..., ge=0.0)
+
+
+class NormPoint(BaseModel):
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+
+
+class RemovalRegion(BaseModel):
+    id: str
+    label: str = "Object"
+    tool: Literal["lasso", "brush", "box"] = "lasso"
+    points: list[NormPoint] = Field(default_factory=list)
+    brush_size: float = 0.04  # normalized to video width
+    start: float = 0.0
+    end: float = 0.0
+    method: Literal["inpaint", "blur", "delogo"] = "inpaint"
+    enabled: bool = True
 
 
 class WordToken(BaseModel):
@@ -16,6 +33,7 @@ class WordToken(BaseModel):
     end: float
     probability: float = 1.0
     is_filler: bool = False
+    is_retake: bool = False
     deleted: bool = False
 
 
@@ -27,6 +45,30 @@ class SilenceGap(BaseModel):
     cut_start: float
     cut_end: float
     deleted: bool = False
+
+
+class RetakeGroup(BaseModel):
+    id: str
+    start: float
+    end: float
+    word_ids: list[str]
+    take_text: str
+    kept_text: str
+    similarity: float
+    reason: str
+    deleted: bool = False
+
+
+class HighlightClip(BaseModel):
+    id: str
+    rank: int
+    title: str
+    start: float
+    end: float
+    duration: float
+    score: int  # 0-100
+    reasons: list[str] = Field(default_factory=list)
+    preview_text: str = ""
 
 
 class SubtitleCue(BaseModel):
@@ -58,21 +100,30 @@ class VideoAdjustments(BaseModel):
     preset: Literal["none", "cinematic", "vibrant", "bw", "warm", "cool"] = "none"
     speed: float = 1.0       # 0.25 to 4.0
     aspect_ratio: Literal["original", "16:9", "9:16", "1:1", "4:5"] = "original"
-    reframe_mode: Literal["crop", "blur", "fit"] = "crop"
+    reframe_mode: Literal["crop", "blur", "fit", "smart"] = "crop"
     fade_in: float = 0.0     # seconds
     fade_out: float = 0.0    # seconds
-    # Natural cut continuation settings
     cut_style: Literal["seamless", "dissolve", "hard"] = "seamless"
-    cut_crossfade_ms: int = 50       # 0 to 200 ms audio/video blend at cut joins
-    min_keep_duration: float = 0.25  # absorbs tiny glitch slivers shorter than this
+    cut_crossfade_ms: int = 50
+    min_keep_duration: float = 0.25
+    use_hardware_encoding: bool = True
+    export_preset: Literal["custom", "tiktok", "reels", "shorts", "youtube_hd", "youtube_4k", "square"] = "custom"
 
 
 class AudioSettings(BaseModel):
     volume: float = 1.0      # 0.0 to 2.0
     denoise: bool = False
     normalize: bool = False
+    target_lufs: float = -16.0
     music_filename: Optional[str] = None
     music_volume: float = 0.2
+
+
+class ReframeKeyframe(BaseModel):
+    t: float
+    x: float  # normalized 0.0-1.0 subject center X
+    y: float  # normalized 0.0-1.0 subject center Y
+    source: Literal["face", "motion", "center"] = "center"
 
 
 class ProjectMetadata(BaseModel):
@@ -91,11 +142,30 @@ class ProjectMetadata(BaseModel):
     audio_codec: str = ""
     preview_transcoded: bool = False
     preview_note: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class ProjectSummary(BaseModel):
+    project_id: str
+    filename: str
+    duration: float
+    width: int
+    height: int
+    thumbnail: Optional[str] = None
+    disk_bytes: int = 0
+    has_saved_state: bool = False
+    updated_at: Optional[str] = None
+
+
+class ProjectStatePayload(BaseModel):
+    state: dict[str, Any] = Field(default_factory=dict)
 
 
 class TranscribeRequest(BaseModel):
-    language: Optional[str] = None  # None = auto-detect, or "en", "fr", "ar", etc.
+    language: Optional[str] = None
     model_size: Literal["tiny", "base", "small", "medium"] = "base"
+    engine: Literal["auto", "mlx", "faster-whisper"] = "auto"
     filler_words: list[str] = Field(
         default_factory=lambda: [
             "hmm", "hm", "hein", "euh", "uh", "um", "ah", "er", "erm",
@@ -119,20 +189,54 @@ class DetectCutsRequest(BaseModel):
 class TranscribeResponse(BaseModel):
     language: str
     language_probability: float
+    engine_used: str = "faster-whisper"
     words: list[WordToken]
     silences: list[SilenceGap]
+    retakes: list[RetakeGroup] = Field(default_factory=list)
     subtitles: list[SubtitleCue]
     filler_count: int
     silence_count: int
+    retake_count: int = 0
     estimated_time_saved: float
 
 
 class DetectCutsResponse(BaseModel):
     words: list[WordToken]
     silences: list[SilenceGap]
+    retakes: list[RetakeGroup] = Field(default_factory=list)
     filler_count: int
     silence_count: int
+    retake_count: int = 0
     estimated_time_saved: float
+
+
+class HighlightRequest(BaseModel):
+    words: list[WordToken] = Field(default_factory=list)
+    silences: list[SilenceGap] = Field(default_factory=list)
+    target_duration: float = 45.0
+    min_duration: float = 18.0
+    max_duration: float = 75.0
+    max_clips: int = 5
+
+
+class HighlightResponse(BaseModel):
+    highlights: list[HighlightClip]
+
+
+class SmartReframeRequest(BaseModel):
+    aspect_ratio: Literal["16:9", "9:16", "1:1", "4:5"] = "9:16"
+    sample_interval: float = 0.6
+
+
+class SmartReframeResponse(BaseModel):
+    keyframes: list[ReframeKeyframe]
+    detector_used: str
+    face_hits: int
+
+
+class RemovalPreviewRequest(BaseModel):
+    timestamp: float = 0.0
+    regions: list[RemovalRegion] = Field(default_factory=list)
 
 
 class SplitPlanRequest(BaseModel):
@@ -167,6 +271,8 @@ class ExportRequest(BaseModel):
     subtitle_style: SubtitleStyle = Field(default_factory=SubtitleStyle)
     adjustments: VideoAdjustments = Field(default_factory=VideoAdjustments)
     audio: AudioSettings = Field(default_factory=AudioSettings)
+    removal_regions: list[RemovalRegion] = Field(default_factory=list)
+    reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
     output_name: str = "edited_video"
@@ -180,8 +286,11 @@ class ExportSplitsRequest(BaseModel):
     subtitle_style: SubtitleStyle = Field(default_factory=SubtitleStyle)
     adjustments: VideoAdjustments = Field(default_factory=VideoAdjustments)
     audio: AudioSettings = Field(default_factory=AudioSettings)
+    removal_regions: list[RemovalRegion] = Field(default_factory=list)
+    reframe_keyframes: list[ReframeKeyframe] = Field(default_factory=list)
     resolution: Literal["source", "1080p", "720p", "4k"] = "1080p"
     burn_subtitles: bool = True
+    parallel_workers: int = Field(default=3, ge=1, le=4)
 
 
 class SubtitleExportRequest(BaseModel):

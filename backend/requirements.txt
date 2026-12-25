@@ -3,5 +3,7 @@ uvicorn[standard]>=0.32.0
 python-multipart>=0.0.12
 pydantic>=2.9.0
 pillow>=10.1.0
+numpy>=1.26.0
+opencv-python-headless>=4.10.0
 av>=11,<19
 faster-whisper>=1.1.0

@@ -9,7 +9,7 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
 fi
 
 # Prefer Python 3.12 / 3.11 / 3.13 because faster-whisper's native dependencies
-# (onnxruntime, ctranslate2, av) may not have prebuilt wheels for Python 3.14+.
+# (onnxruntime, ctranslate2, av) require prebuilt wheels.
 PYTHON_BIN=""
 for candidate in python3.12 python3.11 python3.13 python3.10 python3; do
   if command -v "$candidate" >/dev/null 2>&1; then
@@ -50,6 +50,14 @@ if ! pip install -r requirements.txt; then
   exit 1
 fi
 
+# Optional Apple Silicon Metal GPU acceleration for Whisper transcription
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+  if ! python -c "import mlx_whisper" >/dev/null 2>&1; then
+    echo "==> Apple Silicon detected: installing optional mlx-whisper for GPU transcription..."
+    pip install -q mlx-whisper >/dev/null 2>&1 || echo "    (Skipped mlx-whisper; using faster-whisper CPU)"
+  fi
+fi
+
 echo "==> Setting up Frontend..."
 cd "$ROOT_DIR/frontend"
 if [ ! -d "node_modules" ]; then
@@ -67,7 +75,6 @@ echo "==> Starting Backend on http://localhost:8000"
 cd "$ROOT_DIR/backend"
 "$ROOT_DIR/backend/.venv/bin/uvicorn" main:app --host 0.0.0.0 --port 8000 --reload --reload-exclude "storage/*" &
 
-# Wait up to 15s for backend health check
 echo "==> Waiting for backend health check..."
 BACKEND_OK=0
 for i in $(seq 1 15); do
