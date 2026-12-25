@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-# Quiet non-fatal Hugging Face Hub unauthenticated download warnings by default
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
@@ -26,6 +25,7 @@ from models import (
     DetectCutsResponse,
     ExportRequest,
     ExportSplitsRequest,
+    FxPreviewRequest,
     HighlightRequest,
     HighlightResponse,
     ProjectMetadata,
@@ -41,6 +41,7 @@ from models import (
     TranscribeResponse,
 )
 from services.audio_enhancer import HAS_DEEPFILTER, HAS_NOISEREDUCE
+from services.fx_processor import preview_fx_frame
 from services.highlights import find_best_highlights
 from services.job_manager import job_manager
 from services.media import (
@@ -70,7 +71,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.0.0")
+app = FastAPI(title="CapCut Studio API", version="4.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -518,6 +519,7 @@ def start_export_job(project_id: str, req: ExportRequest) -> dict:
             src_fps=meta.get("fps", 30.0),
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
+            video_fx=req.video_fx,
             job_id=job_id,
         )
         return {
@@ -560,6 +562,7 @@ def start_export_splits_job(project_id: str, req: ExportSplitsRequest) -> dict:
             src_fps=meta.get("fps", 30.0),
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
+            video_fx=req.video_fx,
             parallel_workers=req.parallel_workers,
             job_id=job_id,
         )
@@ -622,6 +625,27 @@ def api_preview_removal(project_id: str, req: RemovalPreviewRequest) -> dict:
 
     try:
         preview_object_removal_frame(video_path, req.timestamp, req.regions, out_png)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {"preview_url": f"/media/{project_id}/{out_name}"}
+
+
+@app.post("/api/projects/{project_id}/preview-fx")
+def api_preview_fx(project_id: str, req: FxPreviewRequest) -> dict:
+    meta = _load_meta(project_id)
+    proj_dir = _project_dir(project_id)
+    video_path = proj_dir / (meta.get("preview_filename") or meta["video_filename"])
+    if not video_path.exists():
+        video_path = proj_dir / meta["video_filename"]
+
+    out_name = f"fx_preview_{uuid.uuid4().hex[:6]}.png"
+    out_png = proj_dir / out_name
+    for old in proj_dir.glob("fx_preview_*.png"):
+        old.unlink(missing_ok=True)
+
+    try:
+        preview_fx_frame(video_path, req.timestamp, req.video_fx, out_png)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -749,6 +773,7 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
             src_fps=meta.get("fps", 30.0),
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
+            video_fx=req.video_fx,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -790,6 +815,7 @@ def api_export_splits(project_id: str, req: ExportSplitsRequest) -> dict:
             src_fps=meta.get("fps", 30.0),
             removal_regions=req.removal_regions,
             reframe_keyframes=req.reframe_keyframes,
+            video_fx=req.video_fx,
             parallel_workers=req.parallel_workers,
         )
     except Exception as exc:

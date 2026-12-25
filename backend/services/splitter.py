@@ -17,8 +17,10 @@ from models import (
     SubtitleStyle,
     TimeRange,
     VideoAdjustments,
+    VideoFxSettings,
     WordToken,
 )
+from services.fx_processor import apply_fx_pass, has_active_fx
 from services.job_manager import JobCancelledError, job_manager
 from services.object_remover import HAS_OPENCV, apply_object_removal_pass
 from services.subtitle_engine import compute_keep_ranges
@@ -155,10 +157,10 @@ def export_split_parts(
     src_fps: float = 30.0,
     removal_regions: Optional[list[RemovalRegion]] = None,
     reframe_keyframes: Optional[list[ReframeKeyframe]] = None,
-    parallel_workers: int = 3,
+    video_fx: Optional[VideoFxSettings] = None,
+    parallel_workers: int = 4,
     job_id: Optional[str] = None,
 ) -> dict:
-    """Renders split parts in parallel (up to 6x workers on M-series) with live SSE progress and ZIP."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if not parts:
         raise ValueError("No split parts provided.")
@@ -169,27 +171,43 @@ def export_split_parts(
     effective_burn = burn_subtitles if apply_edits else False
     effective_regions = (removal_regions or []) if apply_edits else []
     effective_reframe = (reframe_keyframes or []) if apply_edits else []
+    effective_fx = video_fx if apply_edits else None
     high_prec = bool(effective_adj.high_precision_ai or effective_adj.quality_tier == "master")
 
     shared_input = input_video
     shared_inpaint_tmp: Optional[Path] = None
+    shared_fx_tmp: Optional[Path] = None
     render_base_pct = 2.0
 
+    caps = get_ffmpeg_capabilities()
     active_inpaint = [r for r in effective_regions if r.enabled and r.points and r.method != "delogo"]
     if active_inpaint and HAS_OPENCV:
-        caps = get_ffmpeg_capabilities()
         shared_inpaint_tmp = out_dir / ".shared_inpaint.mp4"
         shared_input = apply_object_removal_pass(
-            input_video=input_video,
+            input_video=shared_input,
             output_video=shared_inpaint_tmp,
             regions=active_inpaint,
             ffmpeg_bin=caps["ffmpeg_bin"],
             job_id=job_id,
-            progress_start=2.0,
-            progress_end=30.0,
+            progress_start=render_base_pct,
+            progress_end=26.0,
             high_precision=high_prec,
         )
-        render_base_pct = 30.0
+        render_base_pct = 26.0
+
+    if has_active_fx(effective_fx) and effective_fx is not None and HAS_OPENCV:
+        shared_fx_tmp = out_dir / ".shared_fx.mp4"
+        shared_input = apply_fx_pass(
+            input_video=shared_input,
+            output_video=shared_fx_tmp,
+            fx=effective_fx,
+            ffmpeg_bin=caps["ffmpeg_bin"],
+            job_id=job_id,
+            progress_start=render_base_pct,
+            progress_end=48.0,
+            high_precision=high_prec,
+        )
+        render_base_pct = 48.0
 
     progress_lock = threading.Lock()
     part_fracs: dict[str, float] = {p.id: 0.0 for p in parts}
@@ -238,9 +256,11 @@ def export_split_parts(
             src_fps=src_fps,
             removal_regions=effective_regions,
             reframe_keyframes=effective_reframe,
+            video_fx=effective_fx,
             job_id=job_id,
             on_fraction=lambda frac, _msg: _update_aggregate(part.id, frac),
             skip_inpaint_pass=shared_inpaint_tmp is not None,
+            skip_fx_pass=shared_fx_tmp is not None,
         )
         _update_aggregate(part.id, 1.0)
         return part.index, {
@@ -260,6 +280,8 @@ def export_split_parts(
     finally:
         if shared_inpaint_tmp and shared_inpaint_tmp.exists():
             shared_inpaint_tmp.unlink(missing_ok=True)
+        if shared_fx_tmp and shared_fx_tmp.exists():
+            shared_fx_tmp.unlink(missing_ok=True)
 
     if job_manager.is_cancelled(job_id):
         raise JobCancelledError("Batch export cancelled.")

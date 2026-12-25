@@ -14,6 +14,7 @@ from models import (
     SubtitleStyle,
     TimeRange,
     VideoAdjustments,
+    VideoFxSettings,
 )
 from services.audio_enhancer import (
     HAS_DEEPFILTER,
@@ -22,6 +23,7 @@ from services.audio_enhancer import (
     build_vocal_polish_filters,
     isolate_voice_studio,
 )
+from services.fx_processor import apply_fx_pass, has_active_fx
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
 from services.media import probe_video
 from services.object_remover import (
@@ -389,14 +391,12 @@ def _color_filter_chain(adj: VideoAdjustments) -> list[str]:
         filters.append(f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}")
 
     if adj.detail_enhance:
-        # Subtle chroma/temporal denoise + crisp micro-sharpening without crunchy halos
         filters.append("hqdn3d=1.2:1.2:3:3,unsharp=5:5:0.45:3:3:0.15")
 
     return filters
 
 
 def _punch_in_suffix(idx: int, src_w: int, src_h: int, enabled: bool, scale: float) -> str:
-    """Alternates subtle punch-in zoom (100% <-> 106%) across cuts so jump cuts look intentional."""
     if not enabled or idx % 2 == 0 or scale <= 1.01:
         return ""
     z = max(1.02, min(1.2, float(scale)))
@@ -477,23 +477,14 @@ def render_video(
     src_fps: float = 30.0,
     removal_regions: Optional[list[RemovalRegion]] = None,
     reframe_keyframes: Optional[list[ReframeKeyframe]] = None,
+    video_fx: Optional[VideoFxSettings] = None,
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
     progress_end: float = 100.0,
     on_fraction: Optional[Callable[[float, str], None]] = None,
     skip_inpaint_pass: bool = False,
+    skip_fx_pass: bool = False,
 ) -> Path:
-    """
-    Studio-grade FFmpeg render pipeline:
-      - True 10-bit filtergraph (yuv420p10le) for HEVC 10-bit & ProRes 422 HQ
-      - Automatic iPhone HDR-to-SDR Hable tone-mapping or true 10-bit HDR preservation
-      - Explicit Rec.709 color tags (prevents macOS QuickTime gamma shift)
-      - Alternating jump-cut punch-in zoom (100% <-> 106%)
-      - Lanczos scaling + optional chroma denoise & micro-sharpen detail restoration
-      - Neural/Studio voice isolation, Broadcast Vocal Polish EQ, Two-Pass Linear loudnorm
-      - Automatic background music ducking via sidechaincompress (with normalize=0)
-      - Flicker-free Big-LaMa / Clean-Plate object removal + animated libass pop-in captions
-    """
     caps = get_ffmpeg_capabilities()
     ffmpeg_bin = caps["ffmpeg_bin"]
     has_libass = caps["has_libass"]
@@ -505,7 +496,6 @@ def render_video(
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
 
-    # Probe source HDR color metadata so we preserve or tone-map accurately
     try:
         src_probe = probe_video(input_video)
     except Exception:
@@ -521,26 +511,45 @@ def render_video(
 
     effective_input = input_video
     temp_inpaint_path: Optional[Path] = None
+    temp_fx_path: Optional[Path] = None
     temp_denoised_wav: Optional[Path] = None
     render_p_start = progress_start
     high_prec = bool(adjustments.high_precision_ai or adjustments.quality_tier == "master")
 
-    if active_inpaint and HAS_OPENCV and not skip_inpaint_pass:
-        mid_progress = progress_start + (progress_end - progress_start) * 0.45
+    do_inpaint = bool(active_inpaint and HAS_OPENCV and not skip_inpaint_pass)
+    do_fx = bool(has_active_fx(video_fx) and HAS_OPENCV and not skip_fx_pass)
+
+    if do_inpaint:
+        share = 0.30 if do_fx else 0.45
+        mid_progress = progress_start + (progress_end - progress_start) * share
         temp_inpaint_path = output_video.with_suffix(".inpaint.mp4")
         effective_input = apply_object_removal_pass(
-            input_video=input_video,
+            input_video=effective_input,
             output_video=temp_inpaint_path,
             regions=active_inpaint,
             ffmpeg_bin=ffmpeg_bin,
             job_id=job_id,
-            progress_start=progress_start,
+            progress_start=render_p_start,
             progress_end=mid_progress,
             high_precision=high_prec,
         )
         render_p_start = mid_progress
 
-    # Optional Neural (DeepFilterNet) or Studio (noisereduce) voice isolation
+    if do_fx and video_fx is not None:
+        mid_progress = progress_start + (progress_end - progress_start) * (0.62 if do_inpaint else 0.42)
+        temp_fx_path = output_video.with_suffix(".fx.mp4")
+        effective_input = apply_fx_pass(
+            input_video=effective_input,
+            output_video=temp_fx_path,
+            fx=video_fx,
+            ffmpeg_bin=ffmpeg_bin,
+            job_id=job_id,
+            progress_start=render_p_start,
+            progress_end=mid_progress,
+            high_precision=high_prec,
+        )
+        render_p_start = mid_progress
+
     use_external_denoise = bool(
         has_audio
         and audio.denoise
@@ -590,13 +599,13 @@ def render_video(
         and caps.get("has_zscale")
         and caps.get("has_tonemap")
         and temp_inpaint_path is None
+        and temp_fx_path is None
     )
 
     filter_parts: list[str] = []
     join_overlaps: list[float] = []
     n_segs = len(keep_ranges)
 
-    # Pre-process [0:v] (optional delogo + HDR Hable tone-map)
     src_v_label = "0:v"
     v_pre: list[str] = []
     if active_delogo:
@@ -715,7 +724,6 @@ def render_video(
         filter_parts.append(f"[{v_label}]setpts=PTS/{speed:.4f}[vspd]")
         v_label = "vspd"
 
-    # High-precision Lanczos scaling & reframing
     if adjustments.reframe_mode == "blur" and adjustments.aspect_ratio != "original":
         filter_parts.append(f"[{v_label}]split=2[vbg_in][vfg_in]")
         filter_parts.append(
@@ -790,7 +798,6 @@ def render_video(
         )
         v_label = "vsub"
 
-    # Broadcast Audio Mastering Pipeline
     a_label: Optional[str] = None
     if has_audio:
         a_chain: list[str] = []
@@ -830,7 +837,6 @@ def render_video(
         else:
             a_label = "acat"
 
-    # Background Music Mixing with Auto-Ducking (sidechaincompress) & normalize=0
     if use_music and music_idx is not None:
         filter_parts.append(
             f"[{music_idx}:a]atrim=start=0:end={effective_duration:.3f},asetpts=PTS-STARTPTS,"
@@ -862,7 +868,6 @@ def render_video(
     is_prores = adjustments.video_codec == "prores"
     a_bitrate = adjustments.audio_bitrate or "256k"
 
-    # Explicit color metadata prevents macOS QuickTime gamma shift & preserves HDR when requested
     if preserve_hdr:
         out_trc = src_trc if src_trc in ("arib-std-b67", "smpte2084") else "arib-std-b67"
         color_tag_args = [
@@ -950,6 +955,8 @@ def render_video(
             shutil.rmtree(png_sub_dir, ignore_errors=True)
         if temp_inpaint_path and temp_inpaint_path.exists():
             temp_inpaint_path.unlink(missing_ok=True)
+        if temp_fx_path and temp_fx_path.exists():
+            temp_fx_path.unlink(missing_ok=True)
         if temp_denoised_wav and temp_denoised_wav.exists():
             temp_denoised_wav.unlink(missing_ok=True)
 

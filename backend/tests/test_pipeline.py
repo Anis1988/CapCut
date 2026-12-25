@@ -61,14 +61,14 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 90.0) -> dic
 def run_smoke_tests() -> None:
     client = TestClient(app)
 
-    # 1. Health & v4.0 Pro Mastering capabilities
+    # 1. Health & v4.1 capabilities
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["ffmpeg"] is True, f"Health check failed: {r.text}"
     h = r.json()
     print(
         f"[PASS] /api/health (h264={h['hardware_encoder']}, hevc={h['hevc_encoder']}, "
         f"tonemap={h['zscale_tonemap']}, ducking={h['sidechain_ducking']}, "
-        f"subs={h['subtitle_backend']}, deepfilter={h['deepfilternet']})"
+        f"mediapipe={h['mediapipe']}, subs={h['subtitle_backend']})"
     )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +133,39 @@ def run_smoke_tests() -> None:
         keyframes = r_rf.json()["keyframes"]
         print(f"[PASS] /smart-reframe HQ ({len(keyframes)} keyframes, detector={r_rf.json()['detector_used']})")
 
-        # 6. Clean-Plate + Smart Silhouette Object Removal Preview
+        # 6. AI Makeup + Auto-Person Background + Random Sparkles Frame Preview
+        sample_fx = {
+            "makeup": {
+                "enabled": True,
+                "preset": "soft_glam",
+                "skin_smooth": 0.5,
+                "lip_intensity": 0.4,
+                "lip_color": "#C94A5A",
+                "blush_intensity": 0.3,
+                "blush_color": "#E87A86",
+                "eye_brighten": 0.3,
+            },
+            "background": {
+                "mode": "bokeh",
+                "blur_strength": 0.65,
+                "bg_color": "#111827",
+                "aura_color": "#22D3EE",
+            },
+            "particles": {
+                "effect": "sparkles",
+                "density": 0.5,
+                "behind_person": True,
+                "seed": 42,
+            },
+        }
+        r_fx = client.post(
+            f"/api/projects/{pid}/preview-fx",
+            json={"timestamp": 1.0, "video_fx": sample_fx},
+        )
+        assert r_fx.status_code == 200 and r_fx.json()["preview_url"].endswith(".png"), r_fx.text
+        print("[PASS] /preview-fx instant AI Makeup + Bokeh BG + Random Sparkles preview")
+
+        # 7. Clean-Plate + Smart Silhouette Object Removal Preview
         sample_region = {
             "id": "obj_1",
             "label": "Static Clutter",
@@ -162,8 +194,7 @@ def run_smoke_tests() -> None:
         assert r_prev.status_code == 200 and r_prev.json()["preview_url"].endswith(".png"), r_prev.text
         print("[PASS] /preview-removal with Smart Silhouette Snap")
 
-        # 7. Full v4.0 Mastering Export: True 10-bit Dissolve + Punch-In Zoom + Detail Enhance +
-        #    Vocal Polish + Two-Pass Linear Loudnorm + Auto-Duck Music + Clean-Plate Erase + Pop-In Captions
+        # 8. Full v4.1 Mastering Export with AI Makeup + Background FX + Random Sparkles
         target_codec = "hevc_10bit" if h.get("hevc_encoder") else "h264"
         r_job = client.post(
             f"/api/projects/{pid}/jobs/export",
@@ -174,11 +205,11 @@ def run_smoke_tests() -> None:
                         "id": "c0",
                         "start": 0.2,
                         "end": 1.8,
-                        "text": "Broadcast Master Test",
+                        "text": "AI FX Master Test",
                         "words": [
-                            {"id": "w0", "text": "Broadcast", "start": 0.2, "end": 0.7},
-                            {"id": "w1", "text": "Master", "start": 0.7, "end": 1.2},
-                            {"id": "w2", "text": "Test", "start": 1.2, "end": 1.8},
+                            {"id": "w0", "text": "AI", "start": 0.2, "end": 0.6},
+                            {"id": "w1", "text": "FX", "start": 0.6, "end": 1.1},
+                            {"id": "w2", "text": "Test", "start": 1.1, "end": 1.8},
                         ],
                     }
                 ],
@@ -216,20 +247,19 @@ def run_smoke_tests() -> None:
                 },
                 "removal_regions": [sample_region],
                 "reframe_keyframes": keyframes,
+                "video_fx": sample_fx,
                 "burn_subtitles": True,
                 "resolution": "720p",
-                "output_name": "smoke_v4_master",
+                "output_name": "smoke_v41_fx",
             },
         )
         assert r_job.status_code == 200, r_job.text
         res_job = _wait_for_job(client, r_job.json()["job_id"])
-        assert res_job["status"] == "completed", f"v4.0 Master export failed: {res_job}"
+        assert res_job["status"] == "completed", f"v4.1 FX export failed: {res_job}"
         assert res_job["result"]["size_bytes"] > 1000
-        print(
-            f"[PASS] /jobs/export v4.0 Master (10-bit {target_codec}, Punch-In, Vocal Polish, 2-Pass Loudnorm, Music Ducking, Clean-Plate: {res_job['result']['size_bytes']} bytes)"
-        )
+        print(f"[PASS] /jobs/export v4.1 Master + AI Makeup/BG/Sparkles ({res_job['result']['size_bytes']} bytes)")
 
-        # 8. Parallel Split Batch Export
+        # 9. Parallel Split Batch Export
         r_plan = client.post(f"/api/projects/{pid}/split-plan", json={"mode": "parts", "num_parts": 2})
         parts = r_plan.json()["parts"]
         r_sjob = client.post(
