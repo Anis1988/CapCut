@@ -6,7 +6,9 @@ import {
   Eye,
   EyeOff,
   Lasso,
+  Layers,
   Loader2,
+  Scan,
   Sparkles,
   Square,
   Trash2,
@@ -77,7 +79,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video, then circle or brush over any unwanted object on the preview player to erase it with AI LaMa inpainting & object tracking.
+        Upload a video, then circle or brush over any unwanted object on the preview player to erase it with flicker-free AI LaMa inpainting, clean-plate lock, and motion tracking.
       </div>
     );
   }
@@ -117,8 +119,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
         </button>
 
         <p className="text-[11px] text-zinc-400 leading-relaxed">
-          Pause on any frame, click draw, and <strong>circle around</strong> or{' '}
-          <strong>brush</strong> any object. Enable <strong>Track Motion</strong> on moving objects.
+          Circle around any object. Use <strong>Static Clean-Plate</strong> for tripod shots (zero flicker + 10× faster) or <strong>Track Motion</strong> for moving objects.
         </p>
 
         {/* Drawing Tool Picker */}
@@ -238,7 +239,7 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
             No areas highlighted yet. Click <strong>Start Drawing on Video</strong> and circle around an object.
           </div>
         ) : (
-          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
             {regions.map((reg) => (
               <div
                 key={reg.id}
@@ -278,24 +279,90 @@ export const ObjectEraseTab: React.FC<ObjectEraseTabProps> = ({
                   </button>
                 </div>
 
-                {/* Moving-Object Tracking Toggle */}
-                <label className="flex items-center justify-between text-[10px] text-zinc-300 bg-studio-panel/70 px-2 py-1 rounded-lg border border-studio-border cursor-pointer">
-                  <span className="flex items-center gap-1">
-                    <Crosshair className="w-3 h-3 text-cyan-400" />
-                    Track Moving Object (from {formatTime(reg.anchor_time, true)})
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(reg.track_motion)}
-                    onChange={(e) =>
-                      onUpdateRegion(reg.id, {
-                        track_motion: e.target.checked,
-                        anchor_time: e.target.checked ? reg.anchor_time || currentTime : reg.anchor_time,
-                      })
-                    }
-                    className="accent-cyan-400"
-                  />
-                </label>
+                {/* Quality & Anti-Flicker Options */}
+                <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                  <label
+                    title="Inpaints once and blends with light adaptation — zero shimmer & 10× faster for stationary camera shots"
+                    className={`flex items-center justify-between px-2 py-1 rounded-lg border cursor-pointer ${
+                      reg.clean_plate
+                        ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+                        : 'bg-studio-panel/70 border-studio-border text-zinc-300'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1 truncate">
+                      <Layers className="w-3 h-3 shrink-0" /> Clean-Plate
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(reg.clean_plate)}
+                      onChange={(e) =>
+                        onUpdateRegion(reg.id, {
+                          clean_plate: e.target.checked,
+                          track_motion: e.target.checked ? false : reg.track_motion,
+                        })
+                      }
+                      className="accent-emerald-400"
+                    />
+                  </label>
+
+                  <label
+                    title="Tracks a moving object across frames from the anchor timestamp"
+                    className={`flex items-center justify-between px-2 py-1 rounded-lg border cursor-pointer ${
+                      reg.track_motion
+                        ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
+                        : 'bg-studio-panel/70 border-studio-border text-zinc-300'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1 truncate">
+                      <Crosshair className="w-3 h-3 shrink-0" /> Track Move
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(reg.track_motion)}
+                      onChange={(e) =>
+                        onUpdateRegion(reg.id, {
+                          track_motion: e.target.checked,
+                          clean_plate: e.target.checked ? false : reg.clean_plate,
+                          anchor_time: e.target.checked ? reg.anchor_time || currentTime : reg.anchor_time,
+                        })
+                      }
+                      className="accent-cyan-400"
+                    />
+                  </label>
+
+                  <label
+                    title="Auto-hugs your rough circle/box tightly to the object's real contour (GrabCut)"
+                    className="flex items-center justify-between px-2 py-1 rounded-lg bg-studio-panel/70 border border-studio-border text-zinc-300 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1 truncate">
+                      <Scan className="w-3 h-3 text-amber-400 shrink-0" /> Smart Edge
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(reg.smart_silhouette)}
+                      onChange={(e) =>
+                        onUpdateRegion(reg.id, { smart_silhouette: e.target.checked })
+                      }
+                      className="accent-amber-400"
+                    />
+                  </label>
+
+                  <label
+                    title="Blends consecutive dynamic LaMa frames to stop background texture shimmer"
+                    className="flex items-center justify-between px-2 py-1 rounded-lg bg-studio-panel/70 border border-studio-border text-zinc-300 cursor-pointer"
+                  >
+                    <span className="truncate">Anti-Flicker</span>
+                    <input
+                      type="checkbox"
+                      checked={reg.temporal_stabilize !== false}
+                      disabled={Boolean(reg.clean_plate)}
+                      onChange={(e) =>
+                        onUpdateRegion(reg.id, { temporal_stabilize: e.target.checked })
+                      }
+                      className="accent-cyan-400"
+                    />
+                  </label>
+                </div>
 
                 {/* Active Time Range */}
                 <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400">

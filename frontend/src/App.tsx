@@ -159,6 +159,7 @@ export default function App() {
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
   const [vadUsed, setVadUsed] = useState<string | null>(null);
   const [vadMode, setVadMode] = useState<VadMode>('silero');
+  const [tightTimestamps, setTightTimestamps] = useState(true);
   const [modelSize, setModelSize] = useState<WhisperModelSize>('large-v3-turbo');
   const [asrEngine, setAsrEngine] = useState<AsrEngine>('auto');
   const [fillerWords, setFillerWords] = useState<string[]>(DEFAULT_FILLER_WORDS);
@@ -246,6 +247,7 @@ export default function App() {
         engineUsed,
         vadUsed,
         vadMode,
+        tightTimestamps,
         modelSize,
         asrEngine,
         fillerWords,
@@ -279,6 +281,7 @@ export default function App() {
     engineUsed,
     vadUsed,
     vadMode,
+    tightTimestamps,
     modelSize,
     asrEngine,
     fillerWords,
@@ -308,17 +311,24 @@ export default function App() {
       adjustments.quality_tier === 'master' &&
       adjustments.high_precision_ai &&
       adjustments.audio_bitrate === '320k' &&
+      audio.vocal_polish &&
+      audio.two_pass_loudnorm &&
       (modelSize === 'large-v3-turbo' || modelSize === 'large-v3')
     );
-  }, [adjustments, modelSize]);
+  }, [adjustments, audio, modelSize]);
 
-  // 1-Click Max Quality tuned for Apple Silicon M5 Pro (24GB RAM, 1TB SSD)
+  // 1-Click Max Quality Mastering Preset tuned for Apple M5 Pro (24GB RAM, 1TB SSD)
   const handleApplyMaxQuality = useCallback(() => {
     setModelSize('large-v3-turbo');
     setAsrEngine('auto');
     setVadMode(health?.silero_vad ? 'silero' : 'db');
+    setTightTimestamps(true);
     setNaturalSnap(true);
     setEraseDefaultMethod(health?.lama_inpainting ? 'lama' : 'inpaint');
+    setSubtitleStyle((prev) => ({
+      ...prev,
+      animate_pop: true,
+    }));
     setAdjustments((prev) => ({
       ...prev,
       cut_style: 'seamless',
@@ -329,14 +339,23 @@ export default function App() {
       audio_bitrate: '320k',
       use_hardware_encoding: Boolean(health?.hardware_encoder),
       high_precision_ai: true,
+      hdr_mode: 'auto_tonemap',
+      detail_enhance: true,
     }));
     setAudio((prev) => ({
       ...prev,
       denoise: true,
-      denoise_mode: health?.noisereduce ? 'studio' : 'ffmpeg',
+      denoise_mode: health?.deepfilternet
+        ? 'neural'
+        : health?.noisereduce
+        ? 'studio'
+        : 'ffmpeg',
       denoise_strength: 0.75,
+      vocal_polish: true,
       normalize: true,
+      two_pass_loudnorm: true,
       target_lufs: -14,
+      music_ducking: true,
     }));
   }, [health]);
 
@@ -580,7 +599,12 @@ export default function App() {
               : [{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }],
           subtitles: Array.isArray(s.subtitles) ? (s.subtitles as SubtitleCue[]) : [],
           removalRegions: Array.isArray(s.removalRegions)
-            ? (s.removalRegions as RemovalRegion[])
+            ? (s.removalRegions as RemovalRegion[]).map((r) => ({
+                clean_plate: false,
+                temporal_stabilize: true,
+                smart_silhouette: false,
+                ...r,
+              }))
             : [],
         });
         useEditorStore.temporal.getState().clear();
@@ -598,6 +622,7 @@ export default function App() {
         if (typeof s.engineUsed === 'string') setEngineUsed(s.engineUsed);
         if (typeof s.vadUsed === 'string') setVadUsed(s.vadUsed);
         if (s.vadMode === 'silero' || s.vadMode === 'db') setVadMode(s.vadMode);
+        if (typeof s.tightTimestamps === 'boolean') setTightTimestamps(s.tightTimestamps);
         if (typeof s.modelSize === 'string') setModelSize(s.modelSize as WhisperModelSize);
         if (typeof s.asrEngine === 'string') setAsrEngine(s.asrEngine as AsrEngine);
         if (Array.isArray(s.fillerWords)) setFillerWords(s.fillerWords as string[]);
@@ -667,6 +692,7 @@ export default function App() {
         model_size: selectedModel,
         engine,
         vad_mode: vadMode,
+        tight_timestamps: tightTimestamps,
         filler_words: fillerWords,
         silence_threshold_db: silenceThresholdDb,
         min_silence_duration: minSilenceDuration,
@@ -992,6 +1018,9 @@ export default function App() {
       end: project.duration,
       method: eraseDefaultMethod,
       track_motion: false,
+      clean_plate: false,
+      temporal_stabilize: true,
+      smart_silhouette: false,
       anchor_time: Number(currentTime.toFixed(2)),
       enabled: true,
     };
@@ -1152,6 +1181,7 @@ export default function App() {
                 engineUsed={engineUsed}
                 vadUsed={vadUsed}
                 vadMode={vadMode}
+                tightTimestamps={tightTimestamps}
                 modelSize={modelSize}
                 asrEngine={asrEngine}
                 words={words}
@@ -1166,6 +1196,7 @@ export default function App() {
                 minKeepDuration={adjustments.min_keep_duration}
                 currentTime={currentTime}
                 onChangeVadMode={setVadMode}
+                onChangeTightTimestamps={setTightTimestamps}
                 onChangeModelSize={setModelSize}
                 onChangeAsrEngine={setAsrEngine}
                 onChangeFillerWords={setFillerWords}
@@ -1304,6 +1335,7 @@ export default function App() {
             {activeTab === 'adjust' && (
               <AdjustTab
                 hasProject={Boolean(project)}
+                isHdr={Boolean(project?.is_hdr)}
                 hardwareEncoder={health?.hardware_encoder || null}
                 adjustments={adjustments}
                 reframeKeyframes={reframeKeyframes}
@@ -1319,6 +1351,7 @@ export default function App() {
               <AudioTab
                 hasProject={Boolean(project)}
                 noisereduceAvailable={Boolean(health?.noisereduce)}
+                deepfilterAvailable={Boolean(health?.deepfilternet)}
                 audio={audio}
                 uploadingMusic={uploadingMusic}
                 onChange={(patch) => setAudio((prev) => ({ ...prev, ...patch }))}

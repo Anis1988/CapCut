@@ -16,6 +16,7 @@ export type WhisperModelSize = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-
 export type QualityTier = 'balanced' | 'high' | 'master';
 export type VideoCodecOption = 'h264' | 'hevc_10bit' | 'prores';
 export type AudioBitrateOption = '192k' | '256k' | '320k';
+export type HdrMode = 'auto_tonemap' | 'preserve_hdr' | 'off';
 
 export interface RemovalRegion {
   id: string;
@@ -27,6 +28,9 @@ export interface RemovalRegion {
   end: number;
   method: RemovalMethod;
   track_motion: boolean;
+  clean_plate: boolean;
+  temporal_stabilize: boolean;
+  smart_silhouette: boolean;
   anchor_time: number;
   enabled: boolean;
 }
@@ -105,6 +109,7 @@ export interface SubtitleStyle {
   position_y: number;
   uppercase: boolean;
   max_words_per_line: number;
+  animate_pop: boolean;
 }
 
 export type ColorPreset = 'none' | 'cinematic' | 'vibrant' | 'bw' | 'warm' | 'cool';
@@ -220,19 +225,26 @@ export interface VideoAdjustments {
   video_codec: VideoCodecOption;
   audio_bitrate: AudioBitrateOption;
   high_precision_ai: boolean;
+  hdr_mode: HdrMode;
+  detail_enhance: boolean;
+  auto_punch_in: boolean;
+  punch_in_scale: number;
   export_preset: ExportPresetId;
 }
 
 export interface AudioSettings {
   volume: number;
   denoise: boolean;
-  denoise_mode: 'studio' | 'ffmpeg';
+  denoise_mode: 'neural' | 'studio' | 'ffmpeg';
   denoise_strength: number;
+  vocal_polish: boolean;
   normalize: boolean;
+  two_pass_loudnorm: boolean;
   target_lufs: number;
   music_filename: string | null;
   music_original_name?: string | null;
   music_volume: number;
+  music_ducking: boolean;
 }
 
 export interface HealthInfo {
@@ -243,6 +255,8 @@ export interface HealthInfo {
   prores_encoder?: string | null;
   videotoolbox_qscale?: boolean;
   subtitle_backend: string;
+  zscale_tonemap?: boolean;
+  sidechain_ducking?: boolean;
   mlx_whisper: boolean;
   parakeet_mlx: boolean;
   silero_vad: boolean;
@@ -250,6 +264,8 @@ export interface HealthInfo {
   lama_inpainting: boolean;
   mediapipe: boolean;
   noisereduce: boolean;
+  deepfilternet?: boolean;
+  hf_authenticated?: boolean;
 }
 
 export interface JobProgress<T = unknown> {
@@ -277,6 +293,11 @@ export interface ProjectMetadata {
   thumbnails: string[];
   video_codec?: string;
   audio_codec?: string;
+  pix_fmt?: string;
+  color_transfer?: string;
+  color_primaries?: string;
+  color_space?: string;
+  is_hdr?: boolean;
   preview_transcoded?: boolean;
   preview_note?: string | null;
   created_at?: string | null;
@@ -364,6 +385,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
   position_y: 78,
   uppercase: true,
   max_words_per_line: 4,
+  animate_pop: true,
 };
 
 export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
@@ -384,6 +406,10 @@ export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
   video_codec: 'h264',
   audio_bitrate: '256k',
   high_precision_ai: false,
+  hdr_mode: 'auto_tonemap',
+  detail_enhance: false,
+  auto_punch_in: false,
+  punch_in_scale: 1.06,
   export_preset: 'custom',
 };
 
@@ -392,9 +418,12 @@ export const DEFAULT_AUDIO: AudioSettings = {
   denoise: false,
   denoise_mode: 'studio',
   denoise_strength: 0.75,
+  vocal_polish: false,
   normalize: false,
+  two_pass_loudnorm: true,
   target_lufs: -16,
   music_filename: null,
   music_original_name: null,
   music_volume: 0.2,
+  music_ducking: true,
 };

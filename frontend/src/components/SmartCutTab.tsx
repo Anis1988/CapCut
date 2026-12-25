@@ -36,6 +36,7 @@ interface SmartCutTabProps {
   engineUsed: string | null;
   vadUsed: string | null;
   vadMode: VadMode;
+  tightTimestamps: boolean;
   modelSize: WhisperModelSize;
   asrEngine: AsrEngine;
   words: WordToken[];
@@ -50,6 +51,7 @@ interface SmartCutTabProps {
   minKeepDuration: number;
   currentTime: number;
   onChangeVadMode: (mode: VadMode) => void;
+  onChangeTightTimestamps: (enabled: boolean) => void;
   onChangeModelSize: (size: WhisperModelSize) => void;
   onChangeAsrEngine: (engine: AsrEngine) => void;
   onChangeFillerWords: (list: string[]) => void;
@@ -102,6 +104,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   engineUsed,
   vadUsed,
   vadMode,
+  tightTimestamps,
   modelSize,
   asrEngine,
   words,
@@ -116,6 +119,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   minKeepDuration,
   currentTime,
   onChangeVadMode,
+  onChangeTightTimestamps,
   onChangeModelSize,
   onChangeAsrEngine,
   onChangeFillerWords,
@@ -187,7 +191,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   if (!hasProject) {
     return (
       <div className="p-4 text-xs text-zinc-400">
-        Upload a video to enable Whisper Large-v3-Turbo / Parakeet GPU transcription, Silero Neural VAD silence detection, filler removal (“hmm”, “hein”), and auto-retake removal.
+        Upload a video to enable Whisper Large-v3-Turbo / Parakeet GPU transcription, Waveform-Locked timestamps, Silero Neural VAD silence detection, filler removal (“hmm”, “hein”), and auto-retake removal.
       </div>
     );
   }
@@ -234,18 +238,11 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             </select>
           </div>
           <div>
-            <label className="text-[10px] text-zinc-400 block mb-1">
-              Whisper Model
-            </label>
+            <label className="text-[10px] text-zinc-400 block mb-1">Whisper Model</label>
             <select
               value={modelSize}
               disabled={isParakeetForced}
               onChange={(e) => onChangeModelSize(e.target.value as WhisperModelSize)}
-              title={
-                isParakeetForced
-                  ? 'Parakeet MLX uses its own 0.6B v3 model'
-                  : 'Large-v3-Turbo is fastest+sharpest on Apple Silicon; Large-v3 is max accuracy'
-              }
               className="w-full bg-studio-panel border border-studio-border rounded-lg px-1.5 py-1.5 text-[11px] text-zinc-200 disabled:opacity-45"
             >
               <option value="tiny">Tiny</option>
@@ -272,6 +269,16 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             </select>
           </div>
         </div>
+
+        <label className="flex items-center justify-between px-2 py-1 rounded-lg bg-studio-panel border border-studio-border text-[10px] text-zinc-300 cursor-pointer">
+          <span>Waveform-Locked Tight Word Timestamps (Crisp Cuts & Karaoke)</span>
+          <input
+            type="checkbox"
+            checked={tightTimestamps}
+            onChange={(e) => onChangeTightTimestamps(e.target.checked)}
+            className="accent-emerald-400"
+          />
+        </label>
 
         {isTranscribing ? (
           <div className="space-y-2">

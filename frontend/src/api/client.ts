@@ -202,6 +202,7 @@ export interface TranscribeResult {
   language_probability: number;
   engine_used: string;
   vad_used: string;
+  timestamps_refined?: boolean;
   words: WordToken[];
   silences: SilenceGap[];
   retakes: RetakeGroup[];
@@ -219,6 +220,7 @@ export async function startTranscribeJob(
     model_size: WhisperModelSize;
     engine: AsrEngine;
     vad_mode: VadMode;
+    tight_timestamps: boolean;
     filler_words: string[];
     silence_threshold_db: number;
     min_silence_duration: number;
