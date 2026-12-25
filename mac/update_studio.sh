@@ -15,13 +15,16 @@ mkdir -p "$CACHE_DIR" "$LOG_DIR"
 LOG_FILE="$LOG_DIR/CapCutStudio-update.log"
 REQ_HASH_FILE="$CACHE_DIR/requirements.sha256"
 PKG_HASH_FILE="$CACHE_DIR/package.sha256"
+SRC_HASH_FILE="$CACHE_DIR/frontend_src.sha256"
 
 DO_PULL=1
 SILENT=0
+FORCE_BUILD=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) DO_PULL=0 ;;
     --silent) SILENT=1 ;;
+    --force-build) FORCE_BUILD=1 ;;
   esac
 done
 
@@ -40,6 +43,8 @@ dialog_info() {
 dialog_error() {
   if [ "$SILENT" -eq 0 ]; then
     osascript -e "display alert \"CapCut Studio Update Failed\" message \"$1\" as critical" >/dev/null 2>&1 || true
+  else
+    echo "Error: $1" >&2
   fi
 }
 
@@ -103,10 +108,12 @@ if [ ! -x "$ROOT_DIR/backend/.venv/bin/uvicorn" ] || [ "$CUR_REQ_HASH" != "$OLD_
   echo "$CUR_REQ_HASH" >"$REQ_HASH_FILE"
 fi
 
-# 2. Rebuild production frontend bundle only if dist is missing, packages changed, or new code was pulled
+# 2. Rebuild production frontend bundle whenever packages changed, source files changed, dist is missing, or forced
 cd "$ROOT_DIR/frontend"
 CUR_PKG_HASH="$(shasum -a 256 package.json package-lock.json 2>/dev/null | shasum -a 256 | awk '{print $1}')"
 OLD_PKG_HASH="$(cat "$PKG_HASH_FILE" 2>/dev/null || echo "")"
+CUR_SRC_HASH="$(find src index.html package.json vite.config.ts -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
+OLD_SRC_HASH="$(cat "$SRC_HASH_FILE" 2>/dev/null || echo "")"
 NEED_FRONTEND_BUILD=0
 
 if [ ! -d "node_modules" ] || [ "$CUR_PKG_HASH" != "$OLD_PKG_HASH" ]; then
@@ -116,16 +123,21 @@ if [ ! -d "node_modules" ] || [ "$CUR_PKG_HASH" != "$OLD_PKG_HASH" ]; then
   NEED_FRONTEND_BUILD=1
 fi
 
-if [ ! -f "dist/index.html" ] || [ "$PULLED_NEW" -eq 1 ]; then
+if [ "$FORCE_BUILD" -eq 1 ] || [ ! -f "dist/index.html" ] || [ "$PULLED_NEW" -eq 1 ] || [ "$CUR_SRC_HASH" != "$OLD_SRC_HASH" ]; then
   NEED_FRONTEND_BUILD=1
 fi
 
 if [ "$NEED_FRONTEND_BUILD" -eq 1 ]; then
   notify "Building fast production app bundle..."
-  npm run build >>"$LOG_FILE" 2>&1
+  rm -rf dist
+  if ! npm run build >>"$LOG_FILE" 2>&1; then
+    dialog_error "Frontend build failed. Check ~/Library/Logs/CapCutStudio-update.log."
+    exit 1
+  fi
+  echo "$CUR_SRC_HASH" >"$SRC_HASH_FILE"
 fi
 
-# 3. If the background server was running and we updated, restart it cleanly
+# 3. If the background server was running and we updated or rebuilt, restart it cleanly
 WAS_RUNNING=0
 if curl -sf "${URL}/api/health" >/dev/null 2>&1; then
   WAS_RUNNING=1
@@ -139,6 +151,8 @@ fi
 if [ "$PULLED_NEW" -eq 1 ]; then
   LATEST_MSG="$(cd "$ROOT_DIR" && git log -1 --pretty=format:'%s' 2>/dev/null || echo 'Latest version')"
   dialog_info "CapCut Studio is updated to the latest version!\n\nLatest change: ${LATEST_MSG}"
+elif [ "$NEED_FRONTEND_BUILD" -eq 1 ] && [ "$DO_PULL" -eq 1 ]; then
+  dialog_info "CapCut Studio rebuilt with the latest UI and is ready!"
 elif [ "$DO_PULL" -eq 1 ]; then
   dialog_info "CapCut Studio is already up to date!"
 fi

@@ -8,8 +8,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "==> Preparing CapCut Studio production build (Apple Silicon optimized)..."
 chmod +x "$ROOT_DIR/start.sh" "$ROOT_DIR/test.sh" "$ROOT_DIR/install_mac_app.sh" "$ROOT_DIR/mac/"*.sh 2>/dev/null || true
 
-# Build venv + production frontend/dist using the fast hash-gated updater
-bash "$ROOT_DIR/mac/update_studio.sh" --no-pull --silent
+# Stop any stale background instance first so updated backend + freshly built frontend load cleanly
+bash "$ROOT_DIR/mac/stop_studio.sh" --silent || true
+
+# Always force a fresh production build of frontend/dist so the Mac app has the latest UI
+echo "==> Building latest frontend production bundle..."
+if ! bash "$ROOT_DIR/mac/update_studio.sh" --no-pull --force-build --silent; then
+  echo "Error: Build failed. Recent log lines from ~/Library/Logs/CapCutStudio-update.log:" >&2
+  tail -n 30 "$HOME/Library/Logs/CapCutStudio-update.log" >&2 || true
+  exit 1
+fi
 
 # Choose Applications install target (/Applications preferred for Spotlight, fallback to ~/Applications)
 INSTALL_DIR="/Applications"
@@ -67,8 +75,6 @@ make_app_bundle() {
 
   rm -rf "$app_path"
 
-  # Compile a real native macOS Mach-O applet binary via osacompile so macOS
-  # properly triggers Desktop/Documents permission prompts and never fails silently.
   cat >"$script_src" <<APPLESCRIPT
 try
   do shell script "/bin/bash " & quoted form of "${target_script}"
@@ -79,7 +85,6 @@ APPLESCRIPT
 
   osacompile -o "$app_path" "$script_src"
 
-  # Set bundle identifier & high-res metadata
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${bundle_id}" "$app_path/Contents/Info.plist" 2>/dev/null \
     || /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string ${bundle_id}" "$app_path/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleName ${app_name}" "$app_path/Contents/Info.plist" 2>/dev/null \
@@ -102,7 +107,6 @@ make_app_bundle "CapCut Studio" "com.anis1988.capcut-studio" "${ROOT_DIR}/mac/la
 make_app_bundle "Update CapCut Studio" "com.anis1988.capcut-studio.updater" "${ROOT_DIR}/mac/update_studio.sh"
 make_app_bundle "Quit CapCut Studio" "com.anis1988.capcut-studio.quit" "${ROOT_DIR}/mac/stop_studio.sh"
 
-# Put convenient Desktop shortcut for main app
 if [ -d "$HOME/Desktop" ]; then
   ln -sfn "${INSTALL_DIR}/CapCut Studio.app" "$HOME/Desktop/CapCut Studio.app"
   echo "  [OK] Added Desktop shortcut: $HOME/Desktop/CapCut Studio.app"
