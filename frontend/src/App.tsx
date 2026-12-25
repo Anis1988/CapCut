@@ -102,12 +102,25 @@ const TABS: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = 
   { id: 'audio', label: 'Audio', icon: <Music className="w-3.5 h-3.5" /> },
 ];
 
+interface MaxQualitySnapshot {
+  modelSize: WhisperModelSize;
+  asrEngine: AsrEngine;
+  vadMode: VadMode;
+  tightTimestamps: boolean;
+  naturalSnap: boolean;
+  eraseDefaultMethod: RemovalMethod;
+  adjustments: VideoAdjustments;
+  audio: AudioSettings;
+  subtitleAnimatePop: boolean;
+}
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const cancelTranscribeRef = useRef<(() => Promise<void>) | null>(null);
   const cancelExportRef = useRef<(() => Promise<void>) | null>(null);
   const cancelSplitsRef = useRef<(() => Promise<void>) | null>(null);
   const skipNextAutoSaveRef = useRef(false);
+  const preMaxQualityRef = useRef<MaxQualitySnapshot | null>(null);
 
   const words = useEditorStore((s) => s.words);
   const silences = useEditorStore((s) => s.silences);
@@ -325,19 +338,97 @@ export default function App() {
   }, [project, cutRanges, adjustments.speed]);
 
   const isMaxQuality = useMemo(() => {
+    const codecMax =
+      !health?.hevc_encoder ||
+      adjustments.video_codec === 'hevc_10bit' ||
+      adjustments.video_codec === 'prores';
     return (
+      modelSize === 'large-v3' &&
+      tightTimestamps &&
+      naturalSnap &&
       adjustments.quality_tier === 'master' &&
       adjustments.high_precision_ai &&
+      adjustments.detail_enhance &&
       adjustments.audio_bitrate === '320k' &&
+      codecMax &&
+      audio.denoise &&
       audio.vocal_polish &&
-      audio.two_pass_loudnorm &&
-      (modelSize === 'large-v3-turbo' || modelSize === 'large-v3')
+      audio.normalize &&
+      audio.two_pass_loudnorm
     );
-  }, [adjustments, audio, modelSize]);
+  }, [modelSize, tightTimestamps, naturalSnap, adjustments, audio, health]);
 
   const handleApplyMaxQuality = useCallback(() => {
-    setModelSize('large-v3-turbo');
-    setAsrEngine('auto');
+    if (isMaxQuality) {
+      const prev = preMaxQualityRef.current;
+      preMaxQualityRef.current = null;
+      if (prev) {
+        setModelSize(prev.modelSize);
+        setAsrEngine(prev.asrEngine);
+        setVadMode(prev.vadMode);
+        setTightTimestamps(prev.tightTimestamps);
+        setNaturalSnap(prev.naturalSnap);
+        setEraseDefaultMethod(prev.eraseDefaultMethod);
+        setAdjustments((curr) => ({
+          ...curr,
+          cut_style: prev.adjustments.cut_style,
+          cut_crossfade_ms: prev.adjustments.cut_crossfade_ms,
+          min_keep_duration: prev.adjustments.min_keep_duration,
+          quality_tier: prev.adjustments.quality_tier,
+          video_codec: prev.adjustments.video_codec,
+          audio_bitrate: prev.adjustments.audio_bitrate,
+          use_hardware_encoding: prev.adjustments.use_hardware_encoding,
+          high_precision_ai: prev.adjustments.high_precision_ai,
+          hdr_mode: prev.adjustments.hdr_mode,
+          detail_enhance: prev.adjustments.detail_enhance,
+        }));
+        setAudio((curr) => ({
+          ...curr,
+          denoise: prev.audio.denoise,
+          denoise_mode: prev.audio.denoise_mode,
+          denoise_strength: prev.audio.denoise_strength,
+          vocal_polish: prev.audio.vocal_polish,
+          normalize: prev.audio.normalize,
+          two_pass_loudnorm: prev.audio.two_pass_loudnorm,
+          target_lufs: prev.audio.target_lufs,
+          music_ducking: prev.audio.music_ducking,
+        }));
+        setSubtitleStyle((curr) => ({ ...curr, animate_pop: prev.subtitleAnimatePop }));
+      } else {
+        setModelSize('large-v3-turbo');
+        setAsrEngine('auto');
+        setAdjustments((curr) => ({
+          ...curr,
+          quality_tier: DEFAULT_ADJUSTMENTS.quality_tier,
+          video_codec: DEFAULT_ADJUSTMENTS.video_codec,
+          audio_bitrate: DEFAULT_ADJUSTMENTS.audio_bitrate,
+          high_precision_ai: DEFAULT_ADJUSTMENTS.high_precision_ai,
+          detail_enhance: DEFAULT_ADJUSTMENTS.detail_enhance,
+        }));
+        setAudio((curr) => ({
+          ...curr,
+          denoise: DEFAULT_AUDIO.denoise,
+          vocal_polish: DEFAULT_AUDIO.vocal_polish,
+          normalize: DEFAULT_AUDIO.normalize,
+        }));
+      }
+      return;
+    }
+
+    preMaxQualityRef.current = {
+      modelSize,
+      asrEngine,
+      vadMode,
+      tightTimestamps,
+      naturalSnap,
+      eraseDefaultMethod,
+      adjustments,
+      audio,
+      subtitleAnimatePop: subtitleStyle.animate_pop,
+    };
+
+    setModelSize('large-v3');
+    setAsrEngine(health?.mlx_whisper ? 'mlx' : 'auto');
     setVadMode(health?.silero_vad ? 'silero' : 'db');
     setTightTimestamps(true);
     setNaturalSnap(true);
@@ -351,7 +442,7 @@ export default function App() {
       quality_tier: 'master',
       video_codec: health?.hevc_encoder ? 'hevc_10bit' : 'h264',
       audio_bitrate: '320k',
-      use_hardware_encoding: Boolean(health?.hardware_encoder),
+      use_hardware_encoding: Boolean(health?.hardware_encoder || health?.hevc_encoder),
       high_precision_ai: true,
       hdr_mode: 'auto_tonemap',
       detail_enhance: true,
@@ -367,7 +458,19 @@ export default function App() {
       target_lufs: -14,
       music_ducking: true,
     }));
-  }, [health]);
+  }, [
+    isMaxQuality,
+    health,
+    modelSize,
+    asrEngine,
+    vadMode,
+    tightTimestamps,
+    naturalSnap,
+    eraseDefaultMethod,
+    adjustments,
+    audio,
+    subtitleStyle.animate_pop,
+  ]);
 
   const handleSeek = useCallback((time: number) => {
     const vid = videoRef.current;
@@ -629,6 +732,7 @@ export default function App() {
     setIsPlaying(false);
     setLoopPlayback(false);
     setLoopRange(null);
+    preMaxQualityRef.current = null;
     resetEditable(meta.duration);
     useEditorStore.temporal.getState().clear();
     setHighlights([]);

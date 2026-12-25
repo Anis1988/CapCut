@@ -287,7 +287,7 @@ def _video_encoder_args(
     if video_codec == "hevc_10bit":
         if use_hw and hw_hevc == "hevc_videotoolbox":
             if vt_qscale:
-                q_val = {"balanced": "64", "high": "75", "master": "85"}.get(quality_tier, "75")
+                q_val = {"balanced": "64", "high": "75", "master": "88"}.get(quality_tier, "75")
                 return (
                     [
                         "-c:v", "hevc_videotoolbox",
@@ -302,7 +302,7 @@ def _video_encoder_args(
             b_map = {
                 "balanced": {"720p": "6M", "1080p": "12M", "4k": "28M"},
                 "high": {"720p": "10M", "1080p": "20M", "4k": "45M"},
-                "master": {"720p": "16M", "1080p": "32M", "4k": "70M"},
+                "master": {"720p": "20M", "1080p": "40M", "4k": "85M"},
             }
             br = b_map.get(quality_tier, b_map["high"]).get(resolution, "20M")
             return (
@@ -317,9 +317,9 @@ def _video_encoder_args(
                 f"GPU HEVC 10-bit ({br})",
             )
         if use_hw and hw_hevc == "hevc_nvenc":
-            cq = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
+            cq = {"balanced": "22", "high": "18", "master": "13"}.get(quality_tier, "18")
             return (["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", cq, "-tag:v", "hvc1"], "GPU HEVC NVENC")
-        crf = {"balanced": "22", "high": "18", "master": "15"}.get(quality_tier, "18")
+        crf = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
         preset = {"balanced": "fast", "high": "medium", "master": "slow"}.get(quality_tier, "medium")
         return (
             ["-c:v", "libx265", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"],
@@ -328,7 +328,7 @@ def _video_encoder_args(
 
     if use_hw and hw_h264 == "h264_videotoolbox":
         if vt_qscale:
-            q_val = {"balanced": "64", "high": "75", "master": "86"}.get(quality_tier, "75")
+            q_val = {"balanced": "64", "high": "75", "master": "88"}.get(quality_tier, "75")
             return (
                 [
                     "-c:v", "h264_videotoolbox",
@@ -342,7 +342,7 @@ def _video_encoder_args(
         b_map = {
             "balanced": {"720p": "6M", "1080p": "12M", "4k": "26M"},
             "high": {"720p": "10M", "1080p": "20M", "4k": "45M"},
-            "master": {"720p": "18M", "1080p": "35M", "4k": "75M"},
+            "master": {"720p": "22M", "1080p": "42M", "4k": "85M"},
         }
         br = b_map.get(quality_tier, b_map["high"]).get(resolution, "20M")
         return (
@@ -357,14 +357,14 @@ def _video_encoder_args(
         )
 
     if use_hw and hw_h264 == "h264_nvenc":
-        cq = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
+        cq = {"balanced": "22", "high": "18", "master": "13"}.get(quality_tier, "18")
         return (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", cq, "-pix_fmt", "yuv420p"], "GPU H.264 NVENC")
 
     if use_hw and hw_h264 == "h264_qsv":
-        gq = {"balanced": "22", "high": "18", "master": "15"}.get(quality_tier, "18")
+        gq = {"balanced": "22", "high": "18", "master": "14"}.get(quality_tier, "18")
         return (["-c:v", "h264_qsv", "-global_quality", gq, "-pix_fmt", "yuv420p"], "GPU H.264 QSV")
 
-    crf = {"balanced": "21", "high": "18", "master": "14"}.get(quality_tier, "18")
+    crf = {"balanced": "21", "high": "18", "master": "13"}.get(quality_tier, "18")
     preset = {"balanced": "fast", "high": "medium", "master": "slow"}.get(quality_tier, "medium")
     return (
         ["-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p"],
