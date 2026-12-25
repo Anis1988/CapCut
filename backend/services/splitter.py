@@ -38,9 +38,8 @@ def _find_best_boundary(
     if win_end <= win_start:
         return round(target_time, 3)
 
-    candidates: list[tuple[float, float]] = []  # (score, timestamp)
+    candidates: list[tuple[float, float]] = []
 
-    # Prefer sentence boundaries (. ! ?)
     for w in words:
         if w.deleted:
             continue
@@ -48,7 +47,6 @@ def _find_best_boundary(
             dist_penalty = abs(w.end - target_time) / max(1.0, snap_window)
             candidates.append((2.0 - dist_penalty, w.end))
 
-    # Also consider acoustic silence gaps
     for s in silences:
         mid = (s.start + s.end) / 2.0
         if win_start <= mid <= win_end:
@@ -56,7 +54,6 @@ def _find_best_boundary(
             bonus = min(0.8, s.duration / 2.0)
             candidates.append((1.6 + bonus - dist_penalty, mid))
 
-    # Fallback: inter-word gaps > 0.25s
     for i in range(len(words) - 1):
         gap = words[i + 1].start - words[i].end
         mid = (words[i].end + words[i + 1].start) / 2.0
@@ -151,6 +148,7 @@ def export_split_parts(
     resolution: str,
     burn_subtitles: bool,
     music_path: Optional[Path] = None,
+    src_fps: float = 30.0,
 ) -> dict:
     """Renders each split part and packages them into a ZIP archive."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +181,7 @@ def export_split_parts(
             window_start=part.start,
             window_end=part.end,
             music_path=music_path if apply_edits else None,
+            src_fps=src_fps,
         )
         rendered_files.append(
             {

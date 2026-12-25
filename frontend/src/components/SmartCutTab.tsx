@@ -6,9 +6,10 @@ import {
   RotateCcw,
   Scissors,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
-import { SilenceGap, WordToken } from '../types/editor';
+import { CutStyle, SilenceGap, WordToken } from '../types/editor';
 import { formatTime } from '../utils/time';
 
 interface SmartCutTabProps {
@@ -22,12 +23,20 @@ interface SmartCutTabProps {
   silenceThresholdDb: number;
   minSilenceDuration: number;
   paddingSeconds: number;
+  cutStyle: CutStyle;
+  cutCrossfadeMs: number;
+  minKeepDuration: number;
   currentTime: number;
   onChangeFillerWords: (list: string[]) => void;
   onChangeSilenceConfig: (cfg: {
     thresholdDb?: number;
     minDuration?: number;
     padding?: number;
+  }) => void;
+  onChangeCutFlow: (cfg: {
+    cut_style?: CutStyle;
+    cut_crossfade_ms?: number;
+    min_keep_duration?: number;
   }) => void;
   onTranscribe: (language: string | null, modelSize: 'tiny' | 'base' | 'small' | 'medium') => void;
   onRescanCuts: () => void;
@@ -38,6 +47,12 @@ interface SmartCutTabProps {
   onRestoreAll: () => void;
   onSeek: (time: number) => void;
 }
+
+const CUT_STYLES: Array<{ id: CutStyle; label: string; desc: string }> = [
+  { id: 'seamless', label: 'Seamless Audio', desc: 'Zero-click J/L blend' },
+  { id: 'dissolve', label: 'Smooth Blend', desc: 'Soft video + audio glide' },
+  { id: 'hard', label: 'Crisp Jump', desc: 'Instant fast cut' },
+];
 
 export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   hasProject,
@@ -50,9 +65,13 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
   silenceThresholdDb,
   minSilenceDuration,
   paddingSeconds,
+  cutStyle,
+  cutCrossfadeMs,
+  minKeepDuration,
   currentTime,
   onChangeFillerWords,
   onChangeSilenceConfig,
+  onChangeCutFlow,
   onTranscribe,
   onRescanCuts,
   onToggleWordDelete,
@@ -167,6 +186,71 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
         </button>
       </div>
 
+      {/* Natural Cut Flow Controls */}
+      <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2.5">
+        <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+          <Wand2 className="w-3.5 h-3.5 text-emerald-400" />
+          Natural Cut Flow (Export Smoothing)
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {CUT_STYLES.map((opt) => (
+            <button
+              key={opt.id}
+              onClick={() => {
+                onChangeCutFlow({
+                  cut_style: opt.id,
+                  cut_crossfade_ms: opt.id === 'dissolve' ? 90 : opt.id === 'seamless' ? 50 : 0,
+                });
+              }}
+              className={`p-2 rounded-lg border text-left transition ${
+                cutStyle === opt.id
+                  ? 'bg-emerald-500/15 border-emerald-400 text-emerald-200'
+                  : 'bg-studio-panel border-studio-border text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <div className="text-[11px] font-semibold leading-tight">{opt.label}</div>
+              <div className="text-[9px] text-zinc-500 mt-0.5 leading-tight">{opt.desc}</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="space-y-2 text-[11px] pt-1">
+          {cutStyle !== 'hard' && (
+            <div>
+              <div className="flex justify-between text-zinc-400 mb-0.5">
+                <span>{cutStyle === 'dissolve' ? 'Video + Audio Blend' : 'Audio Crossfade'}</span>
+                <span className="font-mono text-zinc-200">{cutCrossfadeMs} ms</span>
+              </div>
+              <input
+                type="range"
+                min={20}
+                max={180}
+                step={10}
+                value={cutCrossfadeMs}
+                onChange={(e) => onChangeCutFlow({ cut_crossfade_ms: parseInt(e.target.value, 10) })}
+                className="w-full h-1.5"
+              />
+            </div>
+          )}
+
+          <div>
+            <div className="flex justify-between text-zinc-400 mb-0.5">
+              <span>Absorb Micro-Slivers (No Glitch Blips)</span>
+              <span className="font-mono text-zinc-200">{minKeepDuration.toFixed(2)}s</span>
+            </div>
+            <input
+              type="range"
+              min={0.05}
+              max={0.5}
+              step={0.05}
+              value={minKeepDuration}
+              onChange={(e) => onChangeCutFlow({ min_keep_duration: parseFloat(e.target.value) })}
+              className="w-full h-1.5"
+            />
+          </div>
+        </div>
+      </div>
+
       {/* Filler Words Manager */}
       <div className="p-3 rounded-xl bg-studio-bg border border-studio-border space-y-2.5">
         <div className="text-xs font-semibold text-white">Filler Words to Auto-Delete</div>
@@ -259,7 +343,7 @@ export const SmartCutTab: React.FC<SmartCutTabProps> = ({
             <input
               type="range"
               min={0}
-              max={0.25}
+              max={0.35}
               step={0.01}
               value={paddingSeconds}
               onChange={(e) => onChangeSilenceConfig({ padding: parseFloat(e.target.value) })}

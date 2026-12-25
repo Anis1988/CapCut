@@ -51,6 +51,7 @@ export type ColorPreset = 'none' | 'cinematic' | 'vibrant' | 'bw' | 'warm' | 'co
 export type AspectRatio = 'original' | '16:9' | '9:16' | '1:1' | '4:5';
 export type ReframeMode = 'crop' | 'blur' | 'fit';
 export type ResolutionOption = 'source' | '720p' | '1080p' | '4k';
+export type CutStyle = 'seamless' | 'dissolve' | 'hard';
 
 export interface VideoAdjustments {
   brightness: number;
@@ -62,6 +63,9 @@ export interface VideoAdjustments {
   reframe_mode: ReframeMode;
   fade_in: number;
   fade_out: number;
+  cut_style: CutStyle;
+  cut_crossfade_ms: number;
+  min_keep_duration: number;
 }
 
 export interface AudioSettings {
@@ -172,6 +176,9 @@ export const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
   reframe_mode: 'crop',
   fade_in: 0,
   fade_out: 0,
+  cut_style: 'seamless',
+  cut_crossfade_ms: 50,
+  min_keep_duration: 0.25,
 };
 
 export const DEFAULT_AUDIO: AudioSettings = {

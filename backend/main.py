@@ -42,7 +42,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024  # 2 MB bounded chunks prevent Vite proxy stalls on Chrome
 
-app = FastAPI(title="CapCut Studio API", version="1.2.0")
+app = FastAPI(title="CapCut Studio API", version="1.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -192,7 +192,6 @@ def stream_project_video(project_id: str, request: Request) -> Response:
         if end_str:
             end = min(int(end_str), file_size - 1)
         else:
-            # Cap open-ended Chrome Range: bytes=0- requests to 2MB chunks
             end = min(start + STREAM_CHUNK_MAX_BYTES - 1, file_size - 1)
 
     if start >= file_size or start > end:
@@ -362,6 +361,7 @@ def api_export_video(project_id: str, req: ExportRequest) -> dict:
             resolution=req.resolution,
             burn_subtitles=req.burn_subtitles,
             music_path=music_path,
+            src_fps=meta.get("fps", 30.0),
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -400,6 +400,7 @@ def api_export_splits(project_id: str, req: ExportSplitsRequest) -> dict:
             resolution=req.resolution,
             burn_subtitles=req.burn_subtitles,
             music_path=music_path,
+            src_fps=meta.get("fps", 30.0),
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

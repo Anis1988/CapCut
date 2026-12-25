@@ -40,14 +40,32 @@ export function collectAllCutRanges(
   words: WordToken[],
   silences: SilenceGap[],
   manualSegments: ManualSegment[],
+  minKeepDuration = 0.25,
 ): TimeRange[] {
   const ranges: TimeRange[] = [];
 
-  for (const w of words) {
-    if (w.deleted && w.end > w.start) {
-      ranges.push({ start: w.start, end: w.end });
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w.deleted || w.end <= w.start) continue;
+
+    // Speech-safe margin: avoid clipping the adjacent kept word's first/last consonant
+    let cStart = w.start;
+    let cEnd = w.end;
+    const prevWord = i > 0 ? words[i - 1] : null;
+    const nextWord = i < words.length - 1 ? words[i + 1] : null;
+
+    if (prevWord && !prevWord.deleted && cStart - prevWord.end < 0.06 && cEnd - cStart > 0.14) {
+      cStart += 0.03;
+    }
+    if (nextWord && !nextWord.deleted && nextWord.start - cEnd < 0.06 && cEnd - cStart > 0.14) {
+      cEnd -= 0.03;
+    }
+
+    if (cEnd > cStart + 0.02) {
+      ranges.push({ start: Number(cStart.toFixed(3)), end: Number(cEnd.toFixed(3)) });
     }
   }
+
   for (const s of silences) {
     if (s.deleted && s.cut_end > s.cut_start) {
       ranges.push({ start: s.cut_start, end: s.cut_end });
@@ -58,7 +76,9 @@ export function collectAllCutRanges(
       ranges.push({ start: seg.start, end: seg.end });
     }
   }
-  return mergeCutRanges(ranges);
+
+  // Merge adjacent cuts and absorb tiny micro-slivers shorter than minKeepDuration
+  return mergeCutRanges(ranges, Math.max(0.04, minKeepDuration));
 }
 
 export function computeEffectiveDuration(

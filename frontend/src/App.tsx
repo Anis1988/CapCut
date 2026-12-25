@@ -100,7 +100,7 @@ export default function App() {
   const [fillerWords, setFillerWords] = useState<string[]>(DEFAULT_FILLER_WORDS);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState(-35);
   const [minSilenceDuration, setMinSilenceDuration] = useState(0.55);
-  const [paddingSeconds, setPaddingSeconds] = useState(0.08);
+  const [paddingSeconds, setPaddingSeconds] = useState(0.14);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isRescanning, setIsRescanning] = useState(false);
 
@@ -169,8 +169,8 @@ export default function App() {
   }, [words, silences, manualSegments, subtitles]);
 
   const cutRanges = useMemo(
-    () => collectAllCutRanges(words, silences, manualSegments),
-    [words, silences, manualSegments],
+    () => collectAllCutRanges(words, silences, manualSegments, adjustments.min_keep_duration),
+    [words, silences, manualSegments, adjustments.min_keep_duration],
   );
 
   const effectiveDuration = useMemo(() => {
@@ -564,6 +564,9 @@ export default function App() {
                 silenceThresholdDb={silenceThresholdDb}
                 minSilenceDuration={minSilenceDuration}
                 paddingSeconds={paddingSeconds}
+                cutStyle={adjustments.cut_style}
+                cutCrossfadeMs={adjustments.cut_crossfade_ms}
+                minKeepDuration={adjustments.min_keep_duration}
                 currentTime={currentTime}
                 onChangeFillerWords={setFillerWords}
                 onChangeSilenceConfig={(cfg) => {
@@ -571,6 +574,12 @@ export default function App() {
                   if (cfg.minDuration !== undefined) setMinSilenceDuration(cfg.minDuration);
                   if (cfg.padding !== undefined) setPaddingSeconds(cfg.padding);
                 }}
+                onChangeCutFlow={(cfg) =>
+                  setAdjustments((prev) => ({
+                    ...prev,
+                    ...cfg,
+                  }))
+                }
                 onTranscribe={handleTranscribe}
                 onRescanCuts={handleRescanCuts}
                 onToggleWordDelete={handleToggleWordDelete}
