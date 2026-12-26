@@ -36,6 +36,15 @@ export interface StylePreset {
   updated_at?: string;
 }
 
+export interface ClipSequenceItem {
+  id: string;
+  source_start: number;
+  source_end: number;
+  kind: 'original' | 'copied' | 'moved';
+  label?: string;
+  ignore_cuts?: boolean;
+}
+
 export interface SpeedRampSegment {
   id: string;
   label: string;
@@ -378,24 +387,51 @@ async function handleJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+function subtractCutsFromSpan(start: number, end: number, sortedCuts: TimeRange[]): TimeRange[] {
+  const keeps: TimeRange[] = [];
+  let cursor = start;
+  for (const c of sortedCuts) {
+    if (c.end <= start) continue;
+    if (c.start >= end) break;
+    const cs = Math.max(start, c.start);
+    const ce = Math.min(end, c.end);
+    if (cs > cursor + 0.01) {
+      keeps.push({ start: cursor, end: cs });
+    }
+    cursor = Math.max(cursor, ce);
+  }
+  if (cursor < end - 0.01) {
+    keeps.push({ start: cursor, end });
+  }
+  return keeps;
+}
+
 export function computeEffectiveDurationWithRamps(
   totalDuration: number,
   cutRanges: TimeRange[],
   globalSpeed: number,
   speedRamps: SpeedRampSegment[],
+  clipSequence?: ClipSequenceItem[],
 ): number {
   const baseSpeed = Math.max(0.25, globalSpeed || 1);
   const sortedCuts = [...cutRanges].sort((a, b) => a.start - b.start);
-  const keeps: TimeRange[] = [];
-  let cursor = 0;
-  for (const c of sortedCuts) {
-    if (c.start > cursor + 0.01) {
-      keeps.push({ start: cursor, end: Math.min(totalDuration, c.start) });
+
+  let keeps: TimeRange[] = [];
+  if (clipSequence && clipSequence.length > 0) {
+    for (const item of clipSequence) {
+      const s = Math.max(0, Math.min(totalDuration, item.source_start));
+      const e = Math.max(0, Math.min(totalDuration, item.source_end));
+      if (e - s <= 0.02) continue;
+      if (item.ignore_cuts || sortedCuts.length === 0) {
+        keeps.push({ start: s, end: e });
+      } else {
+        const sub = subtractCutsFromSpan(s, e, sortedCuts);
+        if (sub.length > 0) keeps.push(...sub);
+        else if (item.kind === 'copied' || item.kind === 'moved') keeps.push({ start: s, end: e });
+      }
     }
-    cursor = Math.max(cursor, c.end);
-  }
-  if (cursor < totalDuration - 0.01) {
-    keeps.push({ start: cursor, end: totalDuration });
+  } else {
+    keeps = subtractCutsFromSpan(0, totalDuration, sortedCuts);
   }
 
   const activeRamps = speedRamps.filter((r) => r.enabled && r.end > r.start + 0.05);
@@ -679,6 +715,7 @@ export async function startExportJobWithMotion(
     white_balance: WhiteBalanceSettings;
     product_tags: ProductTagOverlay[];
     pip_overlays: PipOverlayItem[];
+    clip_sequence?: ClipSequenceItem[];
     resolution: ResolutionOption;
     burn_subtitles: boolean;
     output_name: string;

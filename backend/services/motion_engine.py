@@ -5,6 +5,16 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 from models import SubtitleCue, TimeRange, WordToken
+from services.subtitle_engine import compute_keep_ranges
+
+
+class ClipSequenceItem(BaseModel):
+    id: str
+    source_start: float = Field(..., ge=0.0)
+    source_end: float = Field(..., ge=0.0)
+    kind: Literal["original", "copied", "moved"] = "original"
+    label: Optional[str] = None
+    ignore_cuts: bool = False
 
 
 class SpeedRampSegment(BaseModel):
@@ -67,6 +77,46 @@ class PipOverlayItem(BaseModel):
     scale: float = Field(default=0.38, ge=0.18, le=0.65)
     rounded: bool = True
     enabled: bool = True
+
+
+def resolve_keep_ranges_with_sequence(
+    window_start: float,
+    window_end: float,
+    cut_ranges: list[TimeRange],
+    clip_sequence: Optional[list[ClipSequenceItem]] = None,
+    min_keep_duration: float = 0.25,
+) -> list[TimeRange]:
+    """
+    Resolves ordered source TimeRanges to render.
+    - When `clip_sequence` is empty, behaves identically to `compute_keep_ranges`.
+    - When `clip_sequence` is provided (from Cut/Copy/Paste A-B rearrangements),
+      preserves the exact user-chosen clip order while still removing deleted fillers/silences
+      inside each clip (and safely preserving copied/moved silent B-roll clips).
+    """
+    if not clip_sequence:
+        return compute_keep_ranges(
+            window_start, window_end, cut_ranges, min_keep_duration=min_keep_duration
+        )
+
+    ordered: list[TimeRange] = []
+    for item in clip_sequence:
+        s = max(window_start, min(window_end, float(item.source_start)))
+        e = max(window_start, min(window_end, float(item.source_end)))
+        if e - s <= 0.03:
+            continue
+
+        if item.ignore_cuts or not cut_ranges:
+            ordered.append(TimeRange(start=round(s, 3), end=round(e, 3)))
+            continue
+
+        sub_keeps = compute_keep_ranges(s, e, cut_ranges, min_keep_duration=min_keep_duration)
+        if sub_keeps:
+            ordered.extend(sub_keeps)
+        elif item.kind in ("copied", "moved"):
+            # If user intentionally copied/moved a silent B-roll span, keep it instead of dropping it
+            ordered.append(TimeRange(start=round(s, 3), end=round(e, 3)))
+
+    return ordered
 
 
 def split_keep_ranges_with_ramps(
@@ -135,19 +185,35 @@ def _piece_output_offsets(
     return rows
 
 
-def remap_interval_to_output(
+def _group_contiguous_passages(
+    rows: list[tuple[float, float, float, float, float]],
+) -> list[list[tuple[float, float, float, float, float]]]:
+    """
+    Groups consecutive output rows that are contiguous in source time (e.g. split only by a speed ramp).
+    Non-contiguous jumps (cuts, moved clips, or duplicated copied clips) start a fresh passage so
+    subtitles and overlays move or duplicate accurately without stretching across jumps.
+    """
+    if not rows:
+        return []
+    passages: list[list[tuple[float, float, float, float, float]]] = [[rows[0]]]
+    for row in rows[1:]:
+        prev = passages[-1][-1]
+        if abs(row[0] - prev[1]) <= 0.05:
+            passages[-1].append(row)
+        else:
+            passages.append([row])
+    return passages
+
+
+def _map_interval_in_passage(
     start: float,
     end: float,
-    pieces: list[dict],
-    join_overlaps: Optional[list[float]] = None,
+    passage: list[tuple[float, float, float, float, float]],
+    min_dur: float = 0.04,
 ) -> Optional[tuple[float, float]]:
-    """Maps a source-timeline [start, end] interval onto the post-cut/post-speed output timeline."""
-    rows = _piece_output_offsets(pieces, join_overlaps)
-    if not rows or end <= start + 0.02:
-        return None
     out_a: Optional[float] = None
     out_b: Optional[float] = None
-    for s, e, spd, os_, _oe in rows:
+    for s, e, spd, os_, _oe in passage:
         ov_s = max(start, s)
         ov_e = min(end, e)
         if ov_e <= ov_s + 0.01:
@@ -158,9 +224,42 @@ def remap_interval_to_output(
             out_a = ma
         if out_b is None or mb > out_b:
             out_b = mb
-    if out_a is None or out_b is None or out_b - out_a < 0.04:
+    if out_a is None or out_b is None or out_b - out_a < min_dur:
         return None
     return round(out_a, 3), round(out_b, 3)
+
+
+def remap_intervals_to_output(
+    start: float,
+    end: float,
+    pieces: list[dict],
+    join_overlaps: Optional[list[float]] = None,
+    min_dur: float = 0.04,
+) -> list[tuple[float, float]]:
+    """
+    Maps a source-timeline [start, end] interval onto every matching occurrence in the
+    post-cut / post-sequence / post-speed output timeline.
+    """
+    rows = _piece_output_offsets(pieces, join_overlaps)
+    if not rows or end <= start + 0.02:
+        return []
+    out: list[tuple[float, float]] = []
+    for passage in _group_contiguous_passages(rows):
+        mapped = _map_interval_in_passage(start, end, passage, min_dur=min_dur)
+        if mapped:
+            out.append(mapped)
+    return out
+
+
+def remap_interval_to_output(
+    start: float,
+    end: float,
+    pieces: list[dict],
+    join_overlaps: Optional[list[float]] = None,
+) -> Optional[tuple[float, float]]:
+    """Backward-compatible helper returning the first mapped output interval."""
+    hits = remap_intervals_to_output(start, end, pieces, join_overlaps=join_overlaps)
+    return hits[0] if hits else None
 
 
 def map_source_time_to_output(
@@ -171,11 +270,12 @@ def map_source_time_to_output(
     rows = _piece_output_offsets(pieces, join_overlaps)
     if not rows:
         return None
-    for s, e, spd, os_, oe_ in rows:
-        if t <= s:
-            return os_
+    for s, e, spd, os_, _oe in rows:
         if s <= t <= e:
             return os_ + (t - s) / spd
+    for s, _e, _spd, os_, _oe in rows:
+        if t <= s:
+            return os_
     return rows[-1][4]
 
 
@@ -184,50 +284,63 @@ def remap_subtitles_with_pieces(
     pieces: list[dict],
     join_overlaps: Optional[list[float]] = None,
 ) -> list[SubtitleCue]:
-    """Remaps subtitle cues and word timings across both cuts and variable-speed ramps."""
+    """
+    Remaps subtitle cues and word timings across cuts, Cut/Copy/Paste clip rearrangements,
+    and variable-speed ramps. Moved clips shift their captions; copied clips duplicate captions
+    cleanly at each occurrence.
+    """
     rows = _piece_output_offsets(pieces, join_overlaps)
-    if not rows:
+    if not rows or not subtitles:
         return []
 
-    def _map_interval(a: float, b: float) -> Optional[tuple[float, float]]:
-        out_a: Optional[float] = None
-        out_b: Optional[float] = None
-        for s, e, spd, os_, _oe in rows:
-            ov_s = max(a, s)
-            ov_e = min(b, e)
-            if ov_e <= ov_s + 0.01:
-                continue
-            ma = os_ + (ov_s - s) / spd
-            mb = os_ + (ov_e - s) / spd
-            if out_a is None or ma < out_a:
-                out_a = ma
-            if out_b is None or mb > out_b:
-                out_b = mb
-        if out_a is None or out_b is None or out_b - out_a < 0.04:
-            return None
-        return round(out_a, 3), round(out_b, 3)
-
+    passages = _group_contiguous_passages(rows)
     remapped: list[SubtitleCue] = []
-    for cue in subtitles:
-        mapped_cue = _map_interval(cue.start, cue.end)
-        if not mapped_cue:
-            continue
-        new_words: list[WordToken] = []
-        for w in cue.words:
-            if w.deleted:
+
+    for p_idx, passage in enumerate(passages):
+        p_src_min = min(r[0] for r in passage)
+        p_src_max = max(r[1] for r in passage)
+
+        for cue in subtitles:
+            if cue.end <= p_src_min + 0.01 or cue.start >= p_src_max - 0.01:
                 continue
-            mw = _map_interval(w.start, w.end)
-            if mw:
-                new_words.append(w.model_copy(update={"start": mw[0], "end": mw[1]}))
-        remapped.append(
-            cue.model_copy(
-                update={
-                    "start": mapped_cue[0],
-                    "end": mapped_cue[1],
-                    "words": new_words,
-                }
-            )
-        )
+
+            if cue.words:
+                new_words: list[WordToken] = []
+                for w in cue.words:
+                    if w.deleted:
+                        continue
+                    mw = _map_interval_in_passage(w.start, w.end, passage, min_dur=0.025)
+                    if mw:
+                        new_words.append(w.model_copy(update={"start": mw[0], "end": mw[1]}))
+                if not new_words:
+                    continue
+                remapped.append(
+                    cue.model_copy(
+                        update={
+                            "id": f"{cue.id}_p{p_idx}" if len(passages) > 1 else cue.id,
+                            "start": new_words[0].start,
+                            "end": new_words[-1].end,
+                            "text": " ".join(w.text for w in new_words).strip() or cue.text,
+                            "words": new_words,
+                        }
+                    )
+                )
+            else:
+                mapped_cue = _map_interval_in_passage(cue.start, cue.end, passage, min_dur=0.04)
+                if not mapped_cue:
+                    continue
+                remapped.append(
+                    cue.model_copy(
+                        update={
+                            "id": f"{cue.id}_p{p_idx}" if len(passages) > 1 else cue.id,
+                            "start": mapped_cue[0],
+                            "end": mapped_cue[1],
+                            "words": [],
+                        }
+                    )
+                )
+
+    remapped.sort(key=lambda c: (c.start, c.end))
     return remapped
 
 
@@ -236,7 +349,7 @@ def remap_zoom_cues_to_output(
     pieces: list[dict],
     join_overlaps: Optional[list[float]] = None,
 ) -> list[dict]:
-    """Projects source-timeline Click-to-Zoom cues onto the post-cut/post-speed output timeline."""
+    """Projects source-timeline Click-to-Zoom cues onto every matching occurrence in the output timeline."""
     rows = _piece_output_offsets(pieces, join_overlaps)
     if not rows or not zoom_cues:
         return []
@@ -245,32 +358,21 @@ def remap_zoom_cues_to_output(
     for cue in zoom_cues:
         if not cue.enabled or cue.end <= cue.start + 0.08 or cue.scale <= 1.02:
             continue
-        out_a: Optional[float] = None
-        out_b: Optional[float] = None
-        for s, e, spd, os_, _oe in rows:
-            ov_s = max(cue.start, s)
-            ov_e = min(cue.end, e)
-            if ov_e <= ov_s + 0.02:
-                continue
-            ma = os_ + (ov_s - s) / spd
-            mb = os_ + (ov_e - s) / spd
-            if out_a is None or ma < out_a:
-                out_a = ma
-            if out_b is None or mb > out_b:
-                out_b = mb
-        if out_a is None or out_b is None or out_b - out_a < 0.12:
-            continue
-        ease = max(0.05, min(float(cue.ease_sec), (out_b - out_a) / 2.2))
-        mapped.append(
-            {
-                "start": round(out_a, 4),
-                "end": round(out_b, 4),
-                "x": max(0.0, min(1.0, float(cue.x))),
-                "y": max(0.0, min(1.0, float(cue.y))),
-                "scale": max(1.05, min(3.0, float(cue.scale))),
-                "ease": round(ease, 4),
-            }
+        occurrences = remap_intervals_to_output(
+            cue.start, cue.end, pieces, join_overlaps=join_overlaps, min_dur=0.12
         )
+        for out_a, out_b in occurrences:
+            ease = max(0.05, min(float(cue.ease_sec), (out_b - out_a) / 2.2))
+            mapped.append(
+                {
+                    "start": round(out_a, 4),
+                    "end": round(out_b, 4),
+                    "x": max(0.0, min(1.0, float(cue.x))),
+                    "y": max(0.0, min(1.0, float(cue.y))),
+                    "scale": max(1.05, min(3.0, float(cue.scale))),
+                    "ease": round(ease, 4),
+                }
+            )
 
     mapped.sort(key=lambda c: c["start"])
     return mapped

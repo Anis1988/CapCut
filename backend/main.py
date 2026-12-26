@@ -68,18 +68,22 @@ from services.media import (
     probe_video,
 )
 from services.motion_engine import (
+    ClipSequenceItem,
     PipOverlayItem,
     ProductTagOverlay,
     SpeedRampSegment,
     VoiceoverTrack,
     WhiteBalanceSettings,
     ZoomCue,
+    remap_subtitles_with_pieces,
+    resolve_keep_ranges_with_sequence,
+    split_keep_ranges_with_ramps,
 )
 from services.object_remover import HAS_LAMA, HAS_OPENCV, preview_object_removal_frame
 from services.smart_reframe import HAS_MEDIAPIPE, analyze_smart_reframe
 from services.splitter import compute_split_plan, export_split_parts
 from services.stitcher import stitch_video_clips
-from services.subtitle_engine import compute_keep_ranges, generate_srt, generate_vtt, remap_subtitles
+from services.subtitle_engine import generate_srt, generate_vtt
 from services.transcriber import (
     HAS_MLX_WHISPER,
     HAS_PARAKEET_MLX,
@@ -101,7 +105,7 @@ CUSTOM_DICTIONARY_FILE = STORAGE_DIR / "custom_dictionary.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.7.0")
+app = FastAPI(title="CapCut Studio API", version="4.8.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -149,6 +153,12 @@ class ExportRequestV2(ExportRequest):
     white_balance: Optional[WhiteBalanceSettings] = None
     product_tags: list[ProductTagOverlay] = Field(default_factory=list)
     pip_overlays: list[PipOverlayItem] = Field(default_factory=list)
+    clip_sequence: list[ClipSequenceItem] = Field(default_factory=list)
+
+
+class SubtitleExportRequestV2(SubtitleExportRequest):
+    speed_ramps: list[SpeedRampSegment] = Field(default_factory=list)
+    clip_sequence: list[ClipSequenceItem] = Field(default_factory=list)
 
 
 class CaptureFrameRequest(BaseModel):
@@ -1141,6 +1151,7 @@ def start_export_job(project_id: str, req: ExportRequestV2) -> dict:
             white_balance=req.white_balance,
             product_tags=req.product_tags,
             pip_overlays=req.pip_overlays,
+            clip_sequence=req.clip_sequence,
             project_dir=proj_dir,
             job_id=job_id,
         )
@@ -1360,10 +1371,16 @@ def api_split_plan(project_id: str, req: SplitPlanRequest) -> SplitPlanResponse:
 
 
 @app.post("/api/projects/{project_id}/export-subtitles")
-def api_export_subtitles(project_id: str, req: SubtitleExportRequest) -> PlainTextResponse:
+def api_export_subtitles(project_id: str, req: SubtitleExportRequestV2) -> PlainTextResponse:
     meta = _load_meta(project_id)
-    keeps = compute_keep_ranges(0.0, meta["duration"], req.cut_ranges)
-    remapped = remap_subtitles(req.subtitles, keeps, speed=req.speed)
+    keeps = resolve_keep_ranges_with_sequence(
+        0.0,
+        meta["duration"],
+        req.cut_ranges,
+        clip_sequence=req.clip_sequence,
+    )
+    pieces = split_keep_ranges_with_ramps(keeps, req.speed_ramps, global_speed=req.speed)
+    remapped = remap_subtitles_with_pieces(req.subtitles, pieces)
     content = generate_srt(remapped) if req.format == "srt" else generate_vtt(remapped)
     media_type = "application/x-subrip" if req.format == "srt" else "text/vtt"
     return PlainTextResponse(
@@ -1412,6 +1429,7 @@ def api_export_video(project_id: str, req: ExportRequestV2) -> dict:
             white_balance=req.white_balance,
             product_tags=req.product_tags,
             pip_overlays=req.pip_overlays,
+            clip_sequence=req.clip_sequence,
             project_dir=proj_dir,
         )
     except Exception as exc:

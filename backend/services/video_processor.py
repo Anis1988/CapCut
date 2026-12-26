@@ -34,6 +34,7 @@ from services.fx_processor import apply_fx_pass, has_active_fx
 from services.job_manager import JobCancelledError, job_manager, run_ffmpeg_with_progress
 from services.media import probe_video
 from services.motion_engine import (
+    ClipSequenceItem,
     PipOverlayItem,
     ProductTagOverlay,
     SpeedRampSegment,
@@ -41,9 +42,10 @@ from services.motion_engine import (
     WhiteBalanceSettings,
     ZoomCue,
     build_zoompan_filter,
-    remap_interval_to_output,
+    remap_intervals_to_output,
     remap_subtitles_with_pieces,
     remap_zoom_cues_to_output,
+    resolve_keep_ranges_with_sequence,
     split_keep_ranges_with_ramps,
 )
 from services.object_remover import (
@@ -53,7 +55,7 @@ from services.object_remover import (
     build_ffmpeg_delogo_filters,
 )
 from services.smart_reframe import HAS_MEDIAPIPE, build_smart_crop_expr
-from services.subtitle_engine import compute_keep_ranges, remap_subtitles, write_ass_file
+from services.subtitle_engine import write_ass_file
 from services.subtitle_renderer import build_png_subtitle_concat
 
 _FFMPEG_INFO_CACHE: Optional[dict] = None
@@ -524,6 +526,11 @@ def _build_seamless_audio_chain(
     filter_parts: list[str],
     audio_src_ref: str = "0:a",
 ) -> str:
+    """
+    Joins kept/reordered/copied audio segments with click-free triangular crossfades.
+    Handles both monotonic cuts (`nxt.start >= curr.end`) and reordered/pasted jumps
+    (`nxt.start < curr.end`) by borrowing safe padding from the untouched source stream.
+    """
     n_segs = len(keep_ranges)
     if n_segs == 1:
         seg = keep_ranges[0]
@@ -536,10 +543,13 @@ def _build_seamless_audio_chain(
     for i in range(n_segs - 1):
         curr = keep_ranges[i]
         nxt = keep_ranges[i + 1]
-        gap = max(0.0, nxt.start - curr.end)
         curr_dur = curr.end - curr.start
         nxt_dur = nxt.end - nxt.start
-        half = min(crossfade_sec / 2.0, gap / 2.0, curr_dur / 4.0, nxt_dur / 4.0)
+        if nxt.start >= curr.end:
+            avail_pad = (nxt.start - curr.end) / 2.0
+        else:
+            avail_pad = min(max(0.0, duration - curr.end), max(0.0, nxt.start))
+        half = min(crossfade_sec / 2.0, avail_pad, curr_dur / 4.0, nxt_dur / 4.0)
         half_overlaps.append(round(half, 4) if half >= 0.006 else 0.0)
 
     for idx, seg in enumerate(keep_ranges):
@@ -547,9 +557,17 @@ def _build_seamless_audio_chain(
         right_pad = half_overlaps[idx] if idx < n_segs - 1 else 0.0
         a_start = max(0.0, seg.start - left_pad)
         a_end = min(duration, seg.end + right_pad)
-        filter_parts.append(
-            f"[{audio_src_ref}]atrim=start={a_start:.4f}:end={a_end:.4f},asetpts=PTS-STARTPTS[a{idx}]"
-        )
+        seg_parts = [
+            f"atrim=start={a_start:.4f}:end={a_end:.4f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        # Add a tiny 4ms de-click fade on any hard boundary that couldn't crossfade
+        seg_len = max(0.01, a_end - a_start)
+        if idx > 0 and left_pad < 0.006 and seg_len > 0.02:
+            seg_parts.append("afade=t=in:st=0:d=0.004")
+        if idx < n_segs - 1 and right_pad < 0.006 and seg_len > 0.02:
+            seg_parts.append(f"afade=t=out:st={max(0.0, seg_len - 0.004):.4f}:d=0.004")
+        filter_parts.append(f"[{audio_src_ref}]{','.join(seg_parts)}[a{idx}]")
 
     prev = "a0"
     for idx in range(1, n_segs):
@@ -638,6 +656,7 @@ def render_video(
     white_balance: Optional[WhiteBalanceSettings] = None,
     product_tags: Optional[list[ProductTagOverlay]] = None,
     pip_overlays: Optional[list[PipOverlayItem]] = None,
+    clip_sequence: Optional[list[ClipSequenceItem]] = None,
     project_dir: Optional[Path] = None,
     job_id: Optional[str] = None,
     progress_start: float = 0.0,
@@ -654,7 +673,14 @@ def render_video(
 
     w_end = duration if window_end is None else min(duration, window_end)
     min_keep = max(0.0, min(1.0, adjustments.min_keep_duration))
-    keep_ranges = compute_keep_ranges(window_start, w_end, cut_ranges, min_keep_duration=min_keep)
+    has_custom_sequence = bool(clip_sequence)
+    keep_ranges = resolve_keep_ranges_with_sequence(
+        window_start,
+        w_end,
+        cut_ranges,
+        clip_sequence=clip_sequence,
+        min_keep_duration=min_keep,
+    )
     if not keep_ranges:
         raise ValueError("All video segments are deleted. Keep at least one clip to export.")
 
@@ -673,7 +699,10 @@ def render_video(
 
     active_ramps = [r for r in (speed_ramps or []) if r.enabled and r.end > r.start + 0.05]
     active_zooms = [z for z in (zoom_cues or []) if z.enabled and z.end > z.start + 0.08 and z.scale > 1.02]
-    active_tags = [t for t in (product_tags or []) if t.enabled and t.end > t.start + 0.05 and (t.brand.strip() or t.product.strip() or t.shade.strip())]
+    active_tags = [
+        t for t in (product_tags or [])
+        if t.enabled and t.end > t.start + 0.05 and (t.brand.strip() or t.product.strip() or t.shade.strip())
+    ]
     active_pips = [p for p in (pip_overlays or []) if p.enabled and p.end > p.start + 0.05 and p.filename]
 
     asset_base_dir = project_dir if project_dir is not None else input_video.parent
@@ -704,6 +733,7 @@ def render_video(
     if (
         (do_inpaint or do_fx)
         and has_audio
+        and not has_custom_sequence
         and not active_ramps
         and not active_zooms
         and not active_tags
@@ -833,8 +863,8 @@ def render_video(
     ramp_pieces = split_keep_ranges_with_ramps(active_keep_ranges, active_ramps, global_speed=speed)
     used_piecewise_ramps = bool(active_ramps and ramp_pieces)
     include_orig_audio = bool(has_audio and not mute_orig_by_vo)
+    v_branch_count = len(ramp_pieces) if used_piecewise_ramps else n_segs
 
-    src_v_label = "0:v"
     v_pre: list[str] = []
     if active_delogo:
         v_pre.extend(build_ffmpeg_delogo_filters(active_delogo, src_width, src_height))
@@ -843,9 +873,18 @@ def render_video(
             f"zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
             f"tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format={working_pix_fmt}"
         )
+
     if v_pre:
-        filter_parts.append(f"[0:v]{','.join(v_pre)}[vpre]")
-        src_v_label = "vpre"
+        if v_branch_count > 1:
+            split_pads = "".join(f"[vpre{i}]" for i in range(v_branch_count))
+            filter_parts.append(f"[0:v]{','.join(v_pre)},split={v_branch_count}{split_pads}")
+        else:
+            filter_parts.append(f"[0:v]{','.join(v_pre)}[vpre]")
+
+    def _src_v_pad(idx: int) -> str:
+        if not v_pre:
+            return "0:v"
+        return f"vpre{idx}" if v_branch_count > 1 else "vpre"
 
     punch_enabled = bool(adjustments.auto_punch_in and n_segs > 1)
     punch_scale = float(adjustments.punch_in_scale)
@@ -860,7 +899,7 @@ def render_video(
             punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
             pts_expr = f"(PTS-STARTPTS)/{p_spd:.4f}" if abs(p_spd - 1.0) > 0.01 else "PTS-STARTPTS"
             filter_parts.append(
-                f"[{src_v_label}]trim=start={p_start:.4f}:end={p_end:.4f}{punch},setpts={pts_expr}[v{idx}]"
+                f"[{_src_v_pad(idx)}]trim=start={p_start:.4f}:end={p_end:.4f}{punch},setpts={pts_expr}[v{idx}]"
             )
             concat_inputs.append(f"[v{idx}]")
             if include_orig_audio:
@@ -893,7 +932,7 @@ def render_video(
         if n_segs == 1:
             seg = active_keep_ranges[0]
             filter_parts.append(
-                f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
+                f"[{_src_v_pad(0)}]trim=start={seg.start:.4f}:end={seg.end:.4f},setpts=PTS-STARTPTS[vcat]"
             )
             if include_orig_audio:
                 filter_parts.append(
@@ -904,7 +943,7 @@ def render_video(
             for idx, seg in enumerate(active_keep_ranges):
                 punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
                 filter_parts.append(
-                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
+                    f"[{_src_v_pad(idx)}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},"
                     f"fps={norm_fps},format={working_pix_fmt},settb=AVTB,setpts=PTS-STARTPTS[v{idx}]"
                 )
                 if include_orig_audio:
@@ -949,11 +988,13 @@ def render_video(
             for idx, seg in enumerate(active_keep_ranges):
                 punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
                 filter_parts.append(
-                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
+                    f"[{_src_v_pad(idx)}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
                 )
                 v_inputs.append(f"[v{idx}]")
             filter_parts.append(f"{''.join(v_inputs)}concat=n={n_segs}:v=1:a=0[vcat]")
-            _build_seamless_audio_chain(active_keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref)
+            _build_seamless_audio_chain(
+                active_keep_ranges, duration, crossfade_sec, filter_parts, audio_src_ref=audio_src_ref
+            )
             total_pre_speed = sum(r.end - r.start for r in active_keep_ranges)
         else:
             concat_inputs_std: list[str] = []
@@ -961,7 +1002,7 @@ def render_video(
                 seg_dur = seg.end - seg.start
                 punch = _punch_in_suffix(idx, src_width, src_height, punch_enabled, punch_scale)
                 filter_parts.append(
-                    f"[{src_v_label}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
+                    f"[{_src_v_pad(idx)}]trim=start={seg.start:.4f}:end={seg.end:.4f}{punch},setpts=PTS-STARTPTS[v{idx}]"
                 )
                 concat_inputs_std.append(f"[v{idx}]")
                 if include_orig_audio:
@@ -1049,8 +1090,8 @@ def render_video(
         filter_parts.append(f"[{v_label}]{','.join(v_post)}[vgraded]")
         v_label = "vgraded"
 
-    # Render PiP Screenshots & Product Callout Tag PNGs and overlay them before subtitles
-    overlay_inputs: list[tuple[Path, int, int, float, float]] = []
+    # Render PiP Screenshots & Product Callout Tag PNGs (supports moved & duplicated clips)
+    overlay_inputs: list[tuple[Path, int, int, list[tuple[float, float]]]] = []
     if active_pips or active_tags:
         temp_overlay_dir = output_video.parent / f".ovl_{output_video.stem}"
         temp_overlay_dir.mkdir(parents=True, exist_ok=True)
@@ -1059,35 +1100,36 @@ def render_video(
             src_img = asset_base_dir / Path(pip.filename).name
             if not src_img.exists():
                 continue
-            mapped = remap_interval_to_output(
+            occurrences = remap_intervals_to_output(
                 pip.start, pip.end, ramp_pieces, join_overlaps=join_overlaps or None
             )
-            if not mapped:
+            if not occurrences:
                 continue
             png_path, ox, oy = render_pip_overlay_png(
                 pip, src_img, out_w, out_h, temp_overlay_dir / f"pip_{idx}.png"
             )
-            overlay_inputs.append((png_path, ox, oy, mapped[0], mapped[1]))
+            overlay_inputs.append((png_path, ox, oy, occurrences))
 
         for idx, tag in enumerate(active_tags):
-            mapped = remap_interval_to_output(
+            occurrences = remap_intervals_to_output(
                 tag.start, tag.end, ramp_pieces, join_overlaps=join_overlaps or None
             )
-            if not mapped:
+            if not occurrences:
                 continue
             png_path, ox, oy = render_product_tag_png(
                 tag, out_w, out_h, temp_overlay_dir / f"tag_{idx}.png"
             )
-            overlay_inputs.append((png_path, ox, oy, mapped[0], mapped[1]))
+            overlay_inputs.append((png_path, ox, oy, occurrences))
 
     overlay_input_paths: list[Path] = []
-    for idx, (png_path, ox, oy, s_out, e_out) in enumerate(overlay_inputs):
+    for idx, (png_path, ox, oy, occurrences) in enumerate(overlay_inputs):
         ov_idx = next_idx
         next_idx += 1
         overlay_input_paths.append(png_path)
         next_lbl = f"vovl{idx}"
+        enable_expr = "+".join(f"between(t,{s_out:.3f},{e_out:.3f})" for s_out, e_out in occurrences)
         filter_parts.append(
-            f"[{v_label}][{ov_idx}:v]overlay=x={ox}:y={oy}:enable='between(t,{s_out:.3f},{e_out:.3f})'[{next_lbl}]"
+            f"[{v_label}][{ov_idx}:v]overlay=x={ox}:y={oy}:enable='{enable_expr}'[{next_lbl}]"
         )
         v_label = next_lbl
 
@@ -1097,14 +1139,9 @@ def render_video(
     png_overlay_y = 0
 
     if burn_subtitles and subtitle_style.enabled and subtitles:
-        if used_piecewise_ramps:
-            remapped = remap_subtitles_with_pieces(
-                subtitles, ramp_pieces, join_overlaps=join_overlaps or None
-            )
-        else:
-            remapped = remap_subtitles(
-                subtitles, keep_ranges, speed=speed, join_overlaps=join_overlaps or None
-            )
+        remapped = remap_subtitles_with_pieces(
+            subtitles, ramp_pieces, join_overlaps=join_overlaps or None
+        )
         if remapped:
             if has_libass:
                 ass_path = output_video.with_suffix(".ass")
