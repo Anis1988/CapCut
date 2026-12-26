@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  MoveRight,
   Pause,
   Pipette,
   Play,
@@ -24,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ClipSequenceItem,
   evaluateZoomAtTime,
   PipOverlayItem,
   ProductTagOverlay,
@@ -44,6 +46,7 @@ import {
   TimeRange,
   VideoAdjustments,
 } from '../types/editor';
+import { resolveSequencedPlaybackStep } from '../utils/clipSequence';
 import { formatTime } from '../utils/time';
 import { LiveFxCanvas } from './LiveFxCanvas';
 
@@ -72,6 +75,8 @@ interface VideoPreviewProps {
   skipCuts: boolean;
   showSafeZone: boolean;
   cutRanges: TimeRange[];
+  clipSequence: ClipSequenceItem[];
+  activeSequenceIndex: number;
   tempSkipRange: TimeRange | null;
   subtitles: SubtitleCue[];
   subtitleStyle: SubtitleStyle;
@@ -91,6 +96,7 @@ interface VideoPreviewProps {
   eraseBrushSize: number;
   removalRegions: RemovalRegion[];
   removalPreviewUrl: string | null;
+  onChangeActiveSequenceIndex: (index: number) => void;
   onAddRemovalRegion: (points: NormPoint[]) => void;
   onClearRemovalPreview: () => void;
   onClearTempSkipRange: () => void;
@@ -176,6 +182,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   skipCuts,
   showSafeZone,
   cutRanges,
+  clipSequence,
+  activeSequenceIndex,
   tempSkipRange,
   subtitles,
   subtitleStyle,
@@ -195,6 +203,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   eraseBrushSize,
   removalRegions,
   removalPreviewUrl,
+  onChangeActiveSequenceIndex,
   onAddRemovalRegion,
   onClearRemovalPreview,
   onClearTempSkipRange,
@@ -220,6 +229,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const frameRef = useRef<HTMLDivElement>(null);
   const blurVideoRef = useRef<HTMLVideoElement>(null);
   const autoRebuiltForProjectRef = useRef<string | null>(null);
+  const activeSeqIdxRef = useRef(activeSequenceIndex);
+  activeSeqIdxRef.current = activeSequenceIndex;
 
   const [dragOver, setDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -232,7 +243,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [isDrawing, setIsDrawing] = useState(false);
   const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
 
-  const effectiveNativeLoop = loopPlayback && !loopRange;
+  const hasCustomSequence = clipSequence.length > 0;
+  const effectiveNativeLoop = loopPlayback && !loopRange && !hasCustomSequence;
+
+  const activeSequenceClip = useMemo(() => {
+    if (!hasCustomSequence) return null;
+    const idx = Math.max(0, Math.min(clipSequence.length - 1, activeSequenceIndex));
+    return clipSequence[idx] || null;
+  }, [hasCustomSequence, clipSequence, activeSequenceIndex]);
 
   const activeSpeedRamp = useMemo(() => {
     return (
@@ -372,6 +390,34 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       }
     }
 
+    // Sequenced playback across Cut/Copy/Paste rearranged clips
+    if (hasCustomSequence && !vid.paused && !loopRange && !tempSkipRange) {
+      const step = resolveSequencedPlaybackStep(
+        clipSequence,
+        activeSeqIdxRef.current,
+        t,
+        cutRanges,
+        skipCuts,
+        loopPlayback,
+      );
+      if (step.action === 'seek') {
+        activeSeqIdxRef.current = step.nextIndex;
+        onChangeActiveSequenceIndex(step.nextIndex);
+        vid.currentTime = step.targetTime;
+        if (blurVideoRef.current) blurVideoRef.current.currentTime = step.targetTime;
+        onTimeUpdate(step.targetTime);
+        return;
+      }
+      if (step.action === 'pause') {
+        vid.pause();
+        blurVideoRef.current?.pause();
+        onPlayStateChange(false);
+        return;
+      }
+      onTimeUpdate(t);
+      return;
+    }
+
     if (skipCuts && !vid.paused && cutRanges.length > 0) {
       const hit = cutRanges.find((r) => t >= r.start && t < r.end - 0.03);
       if (hit) {
@@ -413,6 +459,33 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           vid.currentTime = loopRange.start;
           if (blurVideoRef.current) blurVideoRef.current.currentTime = loopRange.start;
           onTimeUpdate(loopRange.start);
+        }
+      } else if (hasCustomSequence) {
+        const idx = Math.max(0, Math.min(clipSequence.length - 1, activeSeqIdxRef.current));
+        const currSeg = clipSequence[idx];
+        const atEndOfSequence =
+          vid.ended || (idx === clipSequence.length - 1 && vid.currentTime >= currSeg.source_end - 0.08);
+        if (atEndOfSequence) {
+          activeSeqIdxRef.current = 0;
+          onChangeActiveSequenceIndex(0);
+          vid.currentTime = clipSequence[0].source_start;
+          if (blurVideoRef.current) blurVideoRef.current.currentTime = clipSequence[0].source_start;
+          onTimeUpdate(clipSequence[0].source_start);
+        } else if (
+          vid.currentTime < currSeg.source_start - 0.05 ||
+          vid.currentTime >= currSeg.source_end - 0.05
+        ) {
+          const matchIdx = clipSequence.findIndex(
+            (c) => vid.currentTime >= c.source_start - 0.03 && vid.currentTime < c.source_end - 0.05,
+          );
+          if (matchIdx !== -1) {
+            activeSeqIdxRef.current = matchIdx;
+            onChangeActiveSequenceIndex(matchIdx);
+          } else {
+            vid.currentTime = currSeg.source_start;
+            if (blurVideoRef.current) blurVideoRef.current.currentTime = currSeg.source_start;
+            onTimeUpdate(currSeg.source_start);
+          }
         }
       } else {
         const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : project?.duration || 0;
@@ -767,8 +840,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Speed, Zoom &amp; PiP</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Timelapse, tags &amp; notes</div>
+                  <div className="text-xs font-medium text-zinc-200">Cut, Copy &amp; Zoom</div>
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Lossless reorder &amp; PiP</div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
                   <Eraser className="w-4 h-4 text-rose-400 mb-1" />
@@ -785,7 +858,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-studio-bg">
-      {/* Hidden SVG White Balance Color Matrix matching FFmpeg colorbalance */}
       <svg className="hidden" aria-hidden="true">
         <defs>
           <filter id="capcut-wb-filter" colorInterpolationFilters="sRGB">
@@ -921,6 +993,40 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
                   }
                   onTimeUpdate(loopRange.start);
                   return;
+                }
+                if (hasCustomSequence) {
+                  const nextIdx = activeSeqIdxRef.current + 1;
+                  const vid = videoRef.current;
+                  if (nextIdx < clipSequence.length) {
+                    const target = clipSequence[nextIdx].source_start;
+                    activeSeqIdxRef.current = nextIdx;
+                    onChangeActiveSequenceIndex(nextIdx);
+                    if (vid) {
+                      vid.currentTime = target;
+                      vid.play().catch(() => {});
+                    }
+                    if (blurVideoRef.current) {
+                      blurVideoRef.current.currentTime = target;
+                      blurVideoRef.current.play().catch(() => {});
+                    }
+                    onTimeUpdate(target);
+                    return;
+                  }
+                  if (loopPlayback) {
+                    const target = clipSequence[0].source_start;
+                    activeSeqIdxRef.current = 0;
+                    onChangeActiveSequenceIndex(0);
+                    if (vid) {
+                      vid.currentTime = target;
+                      vid.play().catch(() => {});
+                    }
+                    if (blurVideoRef.current) {
+                      blurVideoRef.current.currentTime = target;
+                      blurVideoRef.current.play().catch(() => {});
+                    }
+                    onTimeUpdate(target);
+                    return;
+                  }
                 }
                 if (loopPlayback) {
                   const vid = videoRef.current;
@@ -1074,24 +1180,43 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               );
             })}
 
-          {/* Active Speed Ramp / Close-Up HUD Pill */}
-          {(activeSpeedRamp || activeZoom.activeCue) && !zoomPickMode && !wbPickMode && !removalPreviewUrl && (
-            <div className="absolute top-2.5 left-2.5 z-[22] flex items-center gap-1.5 pointer-events-none">
-              {activeSpeedRamp && (
-                <span className="px-2 py-0.5 rounded-full bg-amber-400/90 text-zinc-950 text-[10px] font-bold flex items-center gap-1 shadow">
-                  <Gauge className="w-3 h-3" />
-                  {activeSpeedRamp.speed}x {activeSpeedRamp.mute_audio ? '· Muted' : ''}
-                </span>
-              )}
-              {activeZoom.activeCue && (
-                <span className="px-2 py-0.5 rounded-full bg-cyan-400/90 text-zinc-950 text-[10px] font-bold shadow">
-                  {activeZoom.scale.toFixed(2)}x Close-Up
-                </span>
-              )}
-            </div>
-          )}
+          {/* Active Sequence / Speed Ramp / Close-Up HUD Pill */}
+          {(activeSequenceClip || activeSpeedRamp || activeZoom.activeCue) &&
+            !zoomPickMode &&
+            !wbPickMode &&
+            !removalPreviewUrl && (
+              <div className="absolute top-2.5 left-2.5 z-[22] flex items-center gap-1.5 flex-wrap pointer-events-none">
+                {activeSequenceClip && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center gap-1 shadow ${
+                      activeSequenceClip.kind === 'moved'
+                        ? 'bg-purple-400/95 text-zinc-950'
+                        : activeSequenceClip.kind === 'copied'
+                        ? 'bg-teal-400/95 text-zinc-950'
+                        : 'bg-zinc-900/85 text-zinc-200 border border-white/20'
+                    }`}
+                  >
+                    <MoveRight className="w-3 h-3" />
+                    Clip {Math.min(clipSequence.length, activeSequenceIndex + 1)}/{clipSequence.length}
+                    {activeSequenceClip.kind !== 'original'
+                      ? ` · ${activeSequenceClip.kind === 'moved' ? 'Moved' : 'Copy'}`
+                      : ''}
+                  </span>
+                )}
+                {activeSpeedRamp && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-400/90 text-zinc-950 text-[10px] font-bold flex items-center gap-1 shadow">
+                    <Gauge className="w-3 h-3" />
+                    {activeSpeedRamp.speed}x {activeSpeedRamp.mute_audio ? '· Muted' : ''}
+                  </span>
+                )}
+                {activeZoom.activeCue && (
+                  <span className="px-2 py-0.5 rounded-full bg-cyan-400/90 text-zinc-950 text-[10px] font-bold shadow">
+                    {activeZoom.scale.toFixed(2)}x Close-Up
+                  </span>
+                )}
+              </div>
+            )}
 
-          {/* Neutral White Balance Dropper Overlay */}
           {wbPickMode && (
             <div
               onClick={handleWbPickClick}
@@ -1099,7 +1224,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             />
           )}
 
-          {/* Click-to-Zoom Focal Point Picker Overlay */}
           {zoomPickMode && !wbPickMode && (
             <div
               onClick={handleZoomPickClick}
