@@ -17,7 +17,6 @@ import {
   cleanupProjectExports,
   deleteProject,
   detectCuts,
-  downloadSubtitles,
   findHighlights,
   generateSplitPlan,
   listProjects,
@@ -35,6 +34,7 @@ import {
   uploadVideo,
 } from './api/client';
 import {
+  ClipSequenceItem,
   computeEffectiveDurationWithRamps,
   DEFAULT_WHITE_BALANCE,
   deleteStylePreset,
@@ -56,6 +56,7 @@ import {
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { BeforeAfterModal } from './components/BeforeAfterModal';
+import { ClipSequenceTrack } from './components/ClipSequenceTrack';
 import { DictionaryModal } from './components/DictionaryModal';
 import { ExportModal } from './components/ExportModal';
 import { FxTab } from './components/FxTab';
@@ -111,8 +112,15 @@ import {
   WordToken,
 } from './types/editor';
 import {
+  ClipClipboard,
+  moveSequenceItem,
+  pasteClipIntoSequence,
+  removeSequenceItem,
+} from './utils/clipSequence';
+import {
   applyRangeCutToSegments,
   collectAllCutRanges,
+  formatTime,
   rebuildSubtitleCuesFromWords,
   snapEdgeToNaturalBoundary,
 } from './utils/time';
@@ -155,11 +163,13 @@ export default function App() {
   const manualSegments = useEditorStore((s) => s.manualSegments);
   const subtitles = useEditorStore((s) => s.subtitles);
   const removalRegions = useEditorStore((s) => s.removalRegions);
+  const clipSequence = useEditorStore((s) => s.clipSequence);
 
   const setSilences = useEditorStore((s) => s.setSilences);
   const setManualSegments = useEditorStore((s) => s.setManualSegments);
   const setSubtitles = useEditorStore((s) => s.setSubtitles);
   const setRemovalRegions = useEditorStore((s) => s.setRemovalRegions);
+  const setClipSequence = useEditorStore((s) => s.setClipSequence);
   const applyBatch = useEditorStore((s) => s.applyBatch);
   const resetEditable = useEditorStore((s) => s.resetEditable);
 
@@ -207,6 +217,8 @@ export default function App() {
   const [rippleView, setRippleView] = useState(false);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null);
+  const [clipboard, setClipboard] = useState<ClipClipboard | null>(null);
+  const [activeSequenceIndex, setActiveSequenceIndex] = useState(0);
   const [naturalSnap, setNaturalSnap] = useState(true);
   const [tempSkipRange, setTempSkipRange] = useState<TimeRange | null>(null);
 
@@ -270,7 +282,7 @@ export default function App() {
     setInfoToast(msg);
     window.setTimeout(() => {
       setInfoToast((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    }, 3600);
   }, []);
 
   const refreshProjects = useCallback(async () => {
@@ -329,6 +341,7 @@ export default function App() {
         retakes,
         manualSegments,
         subtitles,
+        clipSequence,
         subtitleStyle,
         adjustments,
         audio,
@@ -372,6 +385,7 @@ export default function App() {
     retakes,
     manualSegments,
     subtitles,
+    clipSequence,
     subtitleStyle,
     adjustments,
     audio,
@@ -410,8 +424,14 @@ export default function App() {
 
   const effectiveDuration = useMemo(() => {
     if (!project) return 0;
-    return computeEffectiveDurationWithRamps(project.duration, cutRanges, adjustments.speed, speedRamps);
-  }, [project, cutRanges, adjustments.speed, speedRamps]);
+    return computeEffectiveDurationWithRamps(
+      project.duration,
+      cutRanges,
+      adjustments.speed,
+      speedRamps,
+      clipSequence,
+    );
+  }, [project, cutRanges, adjustments.speed, speedRamps, clipSequence]);
 
   const isMaxQuality = useMemo(() => {
     const codecMax =
@@ -836,13 +856,132 @@ export default function App() {
     }
   }, []);
 
-  const handleSeek = useCallback((time: number) => {
+  const handleSeek = useCallback(
+    (time: number) => {
+      const vid = videoRef.current;
+      if (vid) vid.currentTime = time;
+      setCurrentTime(time);
+      setRemovalPreviewUrl(null);
+      setFxPreviewUrl(null);
+      if (clipSequence.length > 0) {
+        const curr = clipSequence[activeSequenceIndex];
+        const insideCurr =
+          curr && time >= curr.source_start - 0.04 && time <= curr.source_end + 0.04;
+        if (!insideCurr) {
+          const matchIdx = clipSequence.findIndex(
+            (c) => time >= c.source_start - 0.04 && time <= c.source_end + 0.04,
+          );
+          if (matchIdx !== -1) setActiveSequenceIndex(matchIdx);
+        }
+      }
+    },
+    [clipSequence, activeSequenceIndex],
+  );
+
+  const handleCutRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
+      setClipboard({ mode: 'cut', start, end });
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      flashToast(
+        `Cut ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to move losslessly`,
+      );
+    },
+    [project, naturalSnap, words, silences, flashToast],
+  );
+
+  const handleCopyRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
+      setClipboard({ mode: 'copy', start, end });
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      flashToast(
+        `Copied ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to duplicate losslessly`,
+      );
+    },
+    [project, naturalSnap, words, silences, flashToast],
+  );
+
+  const handlePasteAtTime = useCallback(
+    (rawTime: number) => {
+      if (!project || !clipboard) return;
+      const prevIds = new Set(clipSequence.map((c) => c.id));
+      const nextSeq = pasteClipIntoSequence(clipSequence, clipboard, rawTime, project.duration);
+      setClipSequence(nextSeq);
+
+      const pastedIdx = nextSeq.findIndex(
+        (c) => !prevIds.has(c.id) && (c.kind === 'moved' || c.kind === 'copied'),
+      );
+      if (pastedIdx !== -1) {
+        setActiveSequenceIndex(pastedIdx);
+        const startT = nextSeq[pastedIdx].source_start;
+        const vid = videoRef.current;
+        if (vid) vid.currentTime = startT;
+        setCurrentTime(startT);
+      }
+
+      const modeLabel = clipboard.mode === 'cut' ? 'Moved' : 'Copied';
+      flashToast(
+        `${modeLabel} ${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)} to ${formatTime(rawTime, true)} (lossless, Cmd+Z to undo)`,
+      );
+      if (clipboard.mode === 'cut') {
+        setClipboard(null);
+      }
+    },
+    [project, clipboard, clipSequence, setClipSequence, flashToast],
+  );
+
+  const handleSelectSequenceClip = useCallback((index: number, startTime: number) => {
+    setActiveSequenceIndex(index);
     const vid = videoRef.current;
-    if (vid) vid.currentTime = time;
-    setCurrentTime(time);
+    if (vid) vid.currentTime = startTime;
+    setCurrentTime(startTime);
     setRemovalPreviewUrl(null);
     setFxPreviewUrl(null);
   }, []);
+
+  const handleMoveSequenceClip = useCallback(
+    (index: number, delta: -1 | 1) => {
+      const next = moveSequenceItem(clipSequence, index, delta);
+      if (next !== clipSequence) {
+        setClipSequence(next);
+        setActiveSequenceIndex(Math.max(0, Math.min(next.length - 1, index + delta)));
+      }
+    },
+    [clipSequence, setClipSequence],
+  );
+
+  const handleRemoveSequenceClip = useCallback(
+    (id: string) => {
+      const next = removeSequenceItem(clipSequence, id);
+      setClipSequence(next);
+      setActiveSequenceIndex((curr) => Math.max(0, Math.min(next.length - 1, curr)));
+    },
+    [clipSequence, setClipSequence],
+  );
+
+  const handleResetSequence = useCallback(() => {
+    setClipSequence([]);
+    setActiveSequenceIndex(0);
+    setClipboard(null);
+    flashToast('Restored original clip order');
+  }, [setClipSequence, flashToast]);
 
   const handleSplitAtTime = useCallback(
     (rawTime: number) => {
@@ -1020,6 +1159,44 @@ export default function App() {
         return;
       }
 
+      if (project && (e.metaKey || e.ctrlKey)) {
+        const k = e.key.toLowerCase();
+        const hasTextSel = Boolean(window.getSelection()?.toString());
+        if (k === 'x' && !hasTextSel) {
+          if (selectedRange) {
+            e.preventDefault();
+            handleCutRange(selectedRange);
+            return;
+          }
+          if (selectedSegmentId) {
+            const seg = manualSegments.find((s) => s.id === selectedSegmentId);
+            if (seg) {
+              e.preventDefault();
+              handleCutRange({ start: seg.start, end: seg.end });
+              return;
+            }
+          }
+        } else if (k === 'c' && !hasTextSel) {
+          if (selectedRange) {
+            e.preventDefault();
+            handleCopyRange(selectedRange);
+            return;
+          }
+          if (selectedSegmentId) {
+            const seg = manualSegments.find((s) => s.id === selectedSegmentId);
+            if (seg) {
+              e.preventDefault();
+              handleCopyRange({ start: seg.start, end: seg.end });
+              return;
+            }
+          }
+        } else if (k === 'v' && clipboard) {
+          e.preventDefault();
+          handlePasteAtTime(currentTime);
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (wbPickMode) {
           setWbPickMode(false);
@@ -1110,6 +1287,8 @@ export default function App() {
     currentTime,
     selectedRange,
     selectedSegmentId,
+    manualSegments,
+    clipboard,
     wbPickMode,
     zoomPickMode,
     showGuideModal,
@@ -1120,6 +1299,9 @@ export default function App() {
     handleSplitAtPlayhead,
     handleDeleteRange,
     handleToggleDeleteSegment,
+    handleCutRange,
+    handleCopyRange,
+    handlePasteAtTime,
     handleUndo,
     handleRedo,
   ]);
@@ -1149,6 +1331,8 @@ export default function App() {
     setWhiteBalance(DEFAULT_WHITE_BALANCE);
     setProductTags([]);
     setPipOverlays([]);
+    setClipboard(null);
+    setActiveSequenceIndex(0);
     setExportedSplitsResult(null);
     setExportResult(null);
     setDetectedLanguage(null);
@@ -1205,6 +1389,7 @@ export default function App() {
                 smart_silhouette: r.smart_silhouette ?? false,
               }))
             : [],
+          clipSequence: Array.isArray(s.clipSequence) ? (s.clipSequence as ClipSequenceItem[]) : [],
         });
         useEditorStore.temporal.getState().clear();
         if (s.subtitleStyle && typeof s.subtitleStyle === 'object') {
@@ -1409,6 +1594,36 @@ export default function App() {
     });
   };
 
+  const handleDownloadSubtitle = async (fmt: 'srt' | 'vtt') => {
+    if (!project) return;
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project.project_id)}/export-subtitles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format: fmt,
+          cut_ranges: cutRanges,
+          subtitles,
+          speed: adjustments.speed,
+          speed_ramps: speedRamps,
+          clip_sequence: clipSequence,
+        }),
+      });
+      if (!res.ok) throw new Error(`Subtitle export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `subtitles.${fmt}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Subtitle download failed.');
+    }
+  };
+
   const handleFindHighlights = async (cfg: { targetDuration: number; maxClips: number }) => {
     if (!project) return;
     setErrorBanner(null);
@@ -1538,6 +1753,7 @@ export default function App() {
         white_balance: whiteBalance,
         product_tags: productTags,
         pip_overlays: pipOverlays,
+        clip_sequence: clipSequence,
         resolution: cfg.resolution,
         burn_subtitles: cfg.burnSubtitles,
         output_name: cfg.outputName,
@@ -1715,6 +1931,7 @@ export default function App() {
           setZoomPickMode(false);
           setWbPickMode(false);
           setSelectedRange(null);
+          setClipboard(null);
         }}
         onOpenExport={() => {
           setExportResult(null);
@@ -1759,6 +1976,8 @@ export default function App() {
           skipCuts={skipCuts}
           showSafeZone={showSafeZone}
           cutRanges={cutRanges}
+          clipSequence={clipSequence}
+          activeSequenceIndex={activeSequenceIndex}
           tempSkipRange={tempSkipRange}
           subtitles={subtitles}
           subtitleStyle={subtitleStyle}
@@ -1778,6 +1997,7 @@ export default function App() {
           eraseBrushSize={eraseBrushSize}
           removalRegions={removalRegions}
           removalPreviewUrl={activeFramePreviewUrl}
+          onChangeActiveSequenceIndex={setActiveSequenceIndex}
           onAddRemovalRegion={handleAddRemovalRegion}
           onClearRemovalPreview={() => {
             setRemovalPreviewUrl(null);
@@ -1920,15 +2140,7 @@ export default function App() {
                     ),
                   );
                 }}
-                onDownloadSubtitle={(fmt) => {
-                  if (!project) return;
-                  downloadSubtitles(project.project_id, {
-                    format: fmt,
-                    cut_ranges: cutRanges,
-                    subtitles,
-                    speed: adjustments.speed,
-                  }).catch((err) => setErrorBanner(err.message));
-                }}
+                onDownloadSubtitle={handleDownloadSubtitle}
                 onSeek={handleSeek}
               />
             )}
@@ -2098,12 +2310,25 @@ export default function App() {
 
       {project && (
         <>
+          <ClipSequenceTrack
+            clipSequence={clipSequence}
+            activeIndex={activeSequenceIndex}
+            clipboard={clipboard}
+            currentTime={currentTime}
+            onSelectClip={handleSelectSequenceClip}
+            onMoveClip={handleMoveSequenceClip}
+            onRemoveClip={handleRemoveSequenceClip}
+            onPasteAtPlayhead={() => handlePasteAtTime(currentTime)}
+            onClearClipboard={() => setClipboard(null)}
+            onResetSequence={handleResetSequence}
+          />
           <Timeline
             project={project}
             currentTime={currentTime}
             manualSegments={manualSegments}
             selectedSegmentId={selectedSegmentId}
             selectedRange={selectedRange}
+            clipboard={clipboard}
             naturalSnap={naturalSnap}
             rippleView={rippleView}
             cutRanges={cutRanges}
@@ -2122,6 +2347,9 @@ export default function App() {
             onDeleteRange={handleDeleteRange}
             onKeepOnlyRange={handleKeepOnlyRange}
             onTestCutRange={handleTestCutRange}
+            onCutRange={handleCutRange}
+            onCopyRange={handleCopyRange}
+            onPasteAtTime={handlePasteAtTime}
             onToggleDeleteSegment={handleToggleDeleteSegment}
             onUpdateSilenceRange={handleUpdateSilenceRange}
             onToggleSilenceDelete={handleToggleSilenceDelete}
