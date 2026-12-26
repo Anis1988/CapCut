@@ -61,6 +61,7 @@ import { DictionaryModal } from './components/DictionaryModal';
 import { ExportModal } from './components/ExportModal';
 import { FxTab } from './components/FxTab';
 import { GuideModal } from './components/GuideModal';
+import { IdleAutoCloseGuard } from './components/IdleAutoCloseGuard';
 import { LiveAudioMixer } from './components/LiveAudioMixer';
 import { MotionTimelineStrip } from './components/MotionTimelineStrip';
 import { ObjectEraseTab } from './components/ObjectEraseTab';
@@ -332,6 +333,83 @@ export default function App() {
     refreshStylePresets();
   }, [refreshProjects, refreshStylePresets]);
 
+  const buildCurrentStatePayload = useCallback(
+    () => ({
+      words,
+      silences,
+      retakes,
+      manualSegments,
+      subtitles,
+      clipSequence,
+      subtitleStyle,
+      adjustments,
+      audio,
+      videoFx,
+      speedRamps,
+      zoomCues,
+      voiceoverTracks,
+      whiteBalance,
+      productTags,
+      pipOverlays,
+      loopPlayback,
+      loopRange,
+      detectedLanguage,
+      engineUsed,
+      vadUsed,
+      vadMode,
+      tightTimestamps,
+      modelSize,
+      asrEngine,
+      fillerWords,
+      silenceThresholdDb,
+      minSilenceDuration,
+      paddingSeconds,
+      highlights,
+      splitParts,
+      reframeKeyframes,
+      reframeMeta,
+      removalRegions,
+      showSafeZone,
+    }),
+    [
+      words,
+      silences,
+      retakes,
+      manualSegments,
+      subtitles,
+      clipSequence,
+      subtitleStyle,
+      adjustments,
+      audio,
+      videoFx,
+      speedRamps,
+      zoomCues,
+      voiceoverTracks,
+      whiteBalance,
+      productTags,
+      pipOverlays,
+      loopPlayback,
+      loopRange,
+      detectedLanguage,
+      engineUsed,
+      vadUsed,
+      vadMode,
+      tightTimestamps,
+      modelSize,
+      asrEngine,
+      fillerWords,
+      silenceThresholdDb,
+      minSilenceDuration,
+      paddingSeconds,
+      highlights,
+      splitParts,
+      reframeKeyframes,
+      reframeMeta,
+      removalRegions,
+      showSafeZone,
+    ],
+  );
+
   useEffect(() => {
     if (!project) return;
     if (skipNextAutoSaveRef.current) {
@@ -341,87 +419,40 @@ export default function App() {
 
     setSaveStatus('saving');
     const timer = window.setTimeout(() => {
-      const statePayload = {
-        words,
-        silences,
-        retakes,
-        manualSegments,
-        subtitles,
-        clipSequence,
-        subtitleStyle,
-        adjustments,
-        audio,
-        videoFx,
-        speedRamps,
-        zoomCues,
-        voiceoverTracks,
-        whiteBalance,
-        productTags,
-        pipOverlays,
-        loopPlayback,
-        loopRange,
-        detectedLanguage,
-        engineUsed,
-        vadUsed,
-        vadMode,
-        tightTimestamps,
-        modelSize,
-        asrEngine,
-        fillerWords,
-        silenceThresholdDb,
-        minSilenceDuration,
-        paddingSeconds,
-        highlights,
-        splitParts,
-        reframeKeyframes,
-        reframeMeta,
-        removalRegions,
-        showSafeZone,
-      };
-      saveProjectState(project.project_id, statePayload)
+      saveProjectState(project.project_id, buildCurrentStatePayload())
         .then(() => setSaveStatus('saved'))
         .catch(() => setSaveStatus('idle'));
     }, 1000);
 
     return () => window.clearTimeout(timer);
-  }, [
-    project,
-    words,
-    silences,
-    retakes,
-    manualSegments,
-    subtitles,
-    clipSequence,
-    subtitleStyle,
-    adjustments,
-    audio,
-    videoFx,
-    speedRamps,
-    zoomCues,
-    voiceoverTracks,
-    whiteBalance,
-    productTags,
-    pipOverlays,
-    loopPlayback,
-    loopRange,
-    detectedLanguage,
-    engineUsed,
-    vadUsed,
-    vadMode,
-    tightTimestamps,
-    modelSize,
-    asrEngine,
-    fillerWords,
-    silenceThresholdDb,
-    minSilenceDuration,
-    paddingSeconds,
-    highlights,
-    splitParts,
-    reframeKeyframes,
-    reframeMeta,
-    removalRegions,
-    showSafeZone,
-  ]);
+  }, [project, buildCurrentStatePayload]);
+
+  const handleFlushStateBeforeAutoClose = useCallback(async () => {
+    if (!project) return;
+    try {
+      await saveProjectState(project.project_id, buildCurrentStatePayload());
+    } catch {
+      // Ignore save error during shutdown
+    }
+  }, [project, buildCurrentStatePayload]);
+
+  const isStudioBusy = Boolean(
+    isPlaying ||
+      uploading ||
+      rebuildingPreview ||
+      uploadingMusic ||
+      uploadingPip ||
+      isTranscribing ||
+      isRescanning ||
+      isFindingHighlights ||
+      isGeneratingPlan ||
+      isExportingSplits ||
+      isTrackingReframe ||
+      isPreviewingRemoval ||
+      isPreviewingFx ||
+      isExporting ||
+      transcribingVoId,
+  );
 
   const cutRanges = useMemo(
     () => collectAllCutRanges(words, silences, manualSegments, adjustments.min_keep_duration),
@@ -2011,6 +2042,13 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-studio-bg text-zinc-100 overflow-hidden">
+      <IdleAutoCloseGuard
+        isBusy={isStudioBusy}
+        timeoutMinutes={20}
+        warningSeconds={60}
+        onBeforeAutoClose={handleFlushStateBeforeAutoClose}
+      />
+
       <LiveAudioMixer
         projectId={project?.project_id || null}
         videoRef={videoRef}
@@ -2521,7 +2559,7 @@ export default function App() {
       {/* Persistent Bottom Version & Status Bar */}
       <footer className="h-6 shrink-0 border-t border-studio-border bg-studio-panel/95 px-3 flex items-center justify-between text-[10px] text-zinc-400 select-none">
         <span className="truncate">
-          CapCut Studio · 100% Local &amp; Watermark-Free
+          CapCut Studio · 100% Local &amp; Watermark-Free · Auto-closes after 20m idle
         </span>
         <span className="font-mono text-cyan-300 font-semibold shrink-0">
           Version {APP_VERSION}
