@@ -6,11 +6,8 @@ import mimetypes
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +17,7 @@ os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -60,6 +57,7 @@ from services.custom_dictionary import (
 )
 from services.fx_processor import preview_fx_frame
 from services.highlights import find_best_highlights
+from services.idle_watchdog import idle_watchdog
 from services.job_manager import job_manager
 from services.media import (
     ensure_browser_preview,
@@ -105,7 +103,7 @@ CUSTOM_DICTIONARY_FILE = STORAGE_DIR / "custom_dictionary.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.8.0")
+app = FastAPI(title="CapCut Studio API", version="4.9.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -115,7 +113,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+PASSIVE_IDLE_PATHS = {"/api/health", "/api/system/idle-status", "/api/system/shutdown"}
+
+
+@app.middleware("http")
+async def _track_user_activity(request: Request, call_next):
+    if request.url.path not in PASSIVE_IDLE_PATHS:
+        idle_watchdog.touch(request.url.path)
+    return await call_next(request)
+
+
+@app.on_event("startup")
+def _start_idle_watchdog() -> None:
+    if os.environ.get("CAPCUT_DISABLE_WATCHDOG", "").lower() not in ("1", "true", "yes"):
+        idle_watchdog.start(job_manager.has_active_jobs)
+
+
 app.mount("/media", StaticFiles(directory=str(STORAGE_DIR)), name="media")
+
+
+class ShutdownRequest(BaseModel):
+    reason: str = "manual"
+    close_windows: bool = False
+    notify: bool = False
 
 
 class RevealInFinderRequest(BaseModel):
@@ -363,20 +383,40 @@ def health() -> dict:
         "noisereduce": HAS_NOISEREDUCE,
         "deepfilternet": HAS_DEEPFILTER,
         "hf_authenticated": _has_hf_token(),
+        "idle_timeout_seconds": idle_watchdog.timeout_seconds,
     }
 
 
+@app.post("/api/system/heartbeat")
+def system_heartbeat() -> dict:
+    idle_watchdog.touch("heartbeat")
+    return idle_watchdog.status(job_manager.has_active_jobs())
+
+
+@app.get("/api/system/idle-status")
+def system_idle_status() -> dict:
+    return idle_watchdog.status(job_manager.has_active_jobs())
+
+
 @app.post("/api/system/shutdown")
-def shutdown_server(request: Request) -> dict:
+def shutdown_server(
+    request: Request,
+    payload: Optional[ShutdownRequest] = Body(default=None),
+) -> dict:
     if not _is_localhost(request):
         raise HTTPException(status_code=403, detail="Shutdown is only allowed from localhost.")
 
-    def _terminate() -> None:
-        time.sleep(0.25)
-        os.kill(os.getpid(), signal.SIGTERM)
+    reason = payload.reason if payload else "manual"
+    close_windows = bool(payload.close_windows) if payload else False
+    notify = bool(payload.notify) if payload else (reason == "idle")
 
-    threading.Thread(target=_terminate, daemon=True).start()
-    return {"shutting_down": True}
+    idle_watchdog.trigger_shutdown(
+        reason=reason,
+        close_windows=close_windows,
+        notify=notify,
+        delay_seconds=0.25,
+    )
+    return {"shutting_down": True, "reason": reason}
 
 
 @app.post("/api/system/reveal-in-finder")

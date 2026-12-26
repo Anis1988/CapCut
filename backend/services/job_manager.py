@@ -51,7 +51,6 @@ class JobManager:
         rec = JobRecord(job_id=job_id, kind=kind, status="queued", stage=stage)
         with self._lock:
             self._jobs[job_id] = rec
-            # Prune very old finished jobs (>100) to avoid unbounded memory growth
             if len(self._jobs) > 100:
                 finished = sorted(
                     (j for j in self._jobs.values() if j.status in ("completed", "cancelled", "failed")),
@@ -64,6 +63,10 @@ class JobManager:
     def get(self, job_id: str) -> Optional[JobRecord]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            return any(j.status in ("queued", "running") for j in self._jobs.values())
 
     def is_cancelled(self, job_id: Optional[str]) -> bool:
         if not job_id:
@@ -223,7 +226,6 @@ def run_ffmpeg_with_progress(
     if job_manager.is_cancelled(job_id):
         raise JobCancelledError("Cancelled before FFmpeg started.")
 
-    # Inject -progress pipe:1 -nostats right after ffmpeg binary
     full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
     proc = subprocess.Popen(
         full_cmd,
