@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { temporal } from 'zundo';
+import { ClipSequenceItem } from '../api/studioExtras';
 import {
   ManualSegment,
   RemovalRegion,
@@ -16,6 +17,7 @@ export interface EditableSlice {
   manualSegments: ManualSegment[];
   subtitles: SubtitleCue[];
   removalRegions: RemovalRegion[];
+  clipSequence: ClipSequenceItem[];
 }
 
 export interface EditorStoreState extends EditableSlice {
@@ -29,6 +31,9 @@ export interface EditorStoreState extends EditableSlice {
   setRemovalRegions: (
     regs: RemovalRegion[] | ((prev: RemovalRegion[]) => RemovalRegion[]),
   ) => void;
+  setClipSequence: (
+    seq: ClipSequenceItem[] | ((prev: ClipSequenceItem[]) => ClipSequenceItem[]),
+  ) => void;
   applyBatch: (patch: Partial<EditableSlice>) => void;
   resetEditable: (duration: number) => void;
 }
@@ -40,6 +45,7 @@ const EMPTY_EDITABLE: EditableSlice = {
   manualSegments: [],
   subtitles: [],
   removalRegions: [],
+  clipSequence: [],
 };
 
 export const useEditorStore = create<EditorStoreState>()(
@@ -73,11 +79,17 @@ export const useEditorStore = create<EditorStoreState>()(
               ? removalRegions(s.removalRegions)
               : removalRegions,
         })),
+      setClipSequence: (clipSequence) =>
+        set((s) => ({
+          clipSequence:
+            typeof clipSequence === 'function' ? clipSequence(s.clipSequence) : clipSequence,
+        })),
       applyBatch: (patch) => set((s) => ({ ...s, ...patch })),
       resetEditable: (duration) =>
         set({
           ...EMPTY_EDITABLE,
           manualSegments: [{ id: 'seg_0', start: 0, end: duration, deleted: false }],
+          clipSequence: [],
         }),
     }),
     {
@@ -89,6 +101,7 @@ export const useEditorStore = create<EditorStoreState>()(
         manualSegments: state.manualSegments,
         subtitles: state.subtitles,
         removalRegions: state.removalRegions,
+        clipSequence: state.clipSequence,
       }),
     },
   ),
