@@ -46,7 +46,12 @@ import {
   TimeRange,
   VideoAdjustments,
 } from '../types/editor';
-import { resolveSequencedPlaybackStep } from '../utils/clipSequence';
+import {
+  computeSequenceLayout,
+  resolveSequencedPlaybackStep,
+  sequenceTimeToSource,
+  sourceToSequenceTime,
+} from '../utils/clipSequence';
 import { formatTime } from '../utils/time';
 import { LiveFxCanvas } from './LiveFxCanvas';
 
@@ -232,6 +237,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const activeSeqIdxRef = useRef(activeSequenceIndex);
   activeSeqIdxRef.current = activeSequenceIndex;
 
+  // Prevents stale HTML5 timeupdate events right after a sequence jump from skipping the next clip
+  const seqSeekLockRef = useRef<{ target: number; until: number } | null>(null);
+
   const [dragOver, setDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
@@ -245,6 +253,16 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
   const hasCustomSequence = clipSequence.length > 0;
   const effectiveNativeLoop = loopPlayback && !loopRange && !hasCustomSequence;
+
+  const seqTotalDuration = useMemo(() => {
+    if (!hasCustomSequence) return project?.duration || 0;
+    return computeSequenceLayout(clipSequence).totalDuration;
+  }, [hasCustomSequence, clipSequence, project?.duration]);
+
+  const displayCurrentTime = useMemo(() => {
+    if (!hasCustomSequence) return currentTime;
+    return sourceToSequenceTime(clipSequence, activeSequenceIndex, currentTime);
+  }, [hasCustomSequence, clipSequence, activeSequenceIndex, currentTime]);
 
   const activeSequenceClip = useMemo(() => {
     if (!hasCustomSequence) return null;
@@ -347,20 +365,52 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }
   }, [adjustments.speed, audio.volume, activeSpeedRamp, effectiveNativeLoop, muted, videoRef, project]);
 
-  const handleTimeUpdate = () => {
+  const jumpVideoTo = (targetTime: number, nextSeqIdx?: number) => {
     const vid = videoRef.current;
     if (!vid) return;
+    if (typeof nextSeqIdx === 'number') {
+      activeSeqIdxRef.current = nextSeqIdx;
+      onChangeActiveSequenceIndex(nextSeqIdx);
+    }
+    seqSeekLockRef.current = { target: targetTime, until: performance.now() + 500 };
+    vid.currentTime = targetTime;
+    if (blurVideoRef.current) blurVideoRef.current.currentTime = targetTime;
+    onTimeUpdate(targetTime);
+  };
+
+  const evaluatePlaybackTick = () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (vid.seeking) return;
+
     const t = vid.currentTime;
+    const lock = seqSeekLockRef.current;
+    if (lock) {
+      if (Math.abs(t - lock.target) <= 0.45) {
+        seqSeekLockRef.current = null;
+      } else if (performance.now() < lock.until) {
+        return;
+      } else {
+        seqSeekLockRef.current = null;
+      }
+    }
 
     if (blurVideoRef.current && Math.abs(blurVideoRef.current.currentTime - t) > 0.25) {
       blurVideoRef.current.currentTime = t;
     }
 
     if (loopRange && loopRange.end > loopRange.start + 0.05 && !vid.paused) {
-      if (t >= loopRange.end - 0.02 || t < loopRange.start - 0.05) {
-        vid.currentTime = loopRange.start;
-        if (blurVideoRef.current) blurVideoRef.current.currentTime = loopRange.start;
-        onTimeUpdate(loopRange.start);
+      if (hasCustomSequence) {
+        const curSeq = sourceToSequenceTime(clipSequence, activeSeqIdxRef.current, t);
+        if (curSeq >= loopRange.end - 0.02 || curSeq < loopRange.start - 0.05) {
+          const hit = sequenceTimeToSource(clipSequence, loopRange.start);
+          if (hit) {
+            jumpVideoTo(hit.sourceTime, hit.index);
+            return;
+          }
+        }
+      } else if (t >= loopRange.end - 0.02 || t < loopRange.start - 0.05) {
+        jumpVideoTo(loopRange.start);
         return;
       }
     }
@@ -369,9 +419,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       if (t >= tempSkipRange.start && t < tempSkipRange.end - 0.03) {
         if (project && tempSkipRange.end >= project.duration - 0.05) {
           if (loopPlayback) {
-            vid.currentTime = 0;
-            if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
-            onTimeUpdate(0);
+            jumpVideoTo(0);
             return;
           }
           vid.pause();
@@ -380,9 +428,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           onClearTempSkipRange();
           return;
         }
-        vid.currentTime = tempSkipRange.end + 0.01;
-        if (blurVideoRef.current) blurVideoRef.current.currentTime = tempSkipRange.end + 0.01;
-        onTimeUpdate(tempSkipRange.end + 0.01);
+        jumpVideoTo(tempSkipRange.end + 0.01);
         return;
       }
       if (t > tempSkipRange.end + 2.2) {
@@ -391,7 +437,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }
 
     // Sequenced playback across Cut/Copy/Paste rearranged clips
-    if (hasCustomSequence && !vid.paused && !loopRange && !tempSkipRange) {
+    if (hasCustomSequence && !vid.paused && !tempSkipRange) {
       const step = resolveSequencedPlaybackStep(
         clipSequence,
         activeSeqIdxRef.current,
@@ -401,11 +447,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         loopPlayback,
       );
       if (step.action === 'seek') {
-        activeSeqIdxRef.current = step.nextIndex;
-        onChangeActiveSequenceIndex(step.nextIndex);
-        vid.currentTime = step.targetTime;
-        if (blurVideoRef.current) blurVideoRef.current.currentTime = step.targetTime;
-        onTimeUpdate(step.targetTime);
+        jumpVideoTo(step.targetTime, step.nextIndex);
         return;
       }
       if (step.action === 'pause') {
@@ -423,9 +465,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       if (hit) {
         if (project && hit.end >= project.duration - 0.05) {
           if (loopPlayback) {
-            vid.currentTime = 0;
-            if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
-            onTimeUpdate(0);
+            jumpVideoTo(0);
             return;
           }
           vid.pause();
@@ -433,15 +473,25 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           onPlayStateChange(false);
           return;
         }
-        vid.currentTime = hit.end + 0.01;
-        if (blurVideoRef.current) blurVideoRef.current.currentTime = hit.end + 0.01;
-        onTimeUpdate(hit.end + 0.01);
+        jumpVideoTo(hit.end + 0.01);
         return;
       }
     }
 
     onTimeUpdate(t);
   };
+
+  // High-frequency 40ms tick while playing a custom sequence so clip boundaries switch cleanly
+  const evaluateTickRef = useRef(evaluatePlaybackTick);
+  evaluateTickRef.current = evaluatePlaybackTick;
+
+  useEffect(() => {
+    if (!isPlaying || !hasCustomSequence) return;
+    const id = window.setInterval(() => {
+      evaluateTickRef.current();
+    }, 40);
+    return () => window.clearInterval(id);
+  }, [isPlaying, hasCustomSequence]);
 
   const togglePlay = () => {
     const vid = videoRef.current;
@@ -455,10 +505,14 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
     if (vid.paused || vid.ended) {
       if (loopRange && loopRange.end > loopRange.start + 0.05) {
-        if (vid.currentTime < loopRange.start || vid.currentTime >= loopRange.end - 0.05) {
-          vid.currentTime = loopRange.start;
-          if (blurVideoRef.current) blurVideoRef.current.currentTime = loopRange.start;
-          onTimeUpdate(loopRange.start);
+        if (hasCustomSequence) {
+          const curSeq = sourceToSequenceTime(clipSequence, activeSeqIdxRef.current, vid.currentTime);
+          if (curSeq < loopRange.start || curSeq >= loopRange.end - 0.05) {
+            const hit = sequenceTimeToSource(clipSequence, loopRange.start);
+            if (hit) jumpVideoTo(hit.sourceTime, hit.index);
+          }
+        } else if (vid.currentTime < loopRange.start || vid.currentTime >= loopRange.end - 0.05) {
+          jumpVideoTo(loopRange.start);
         }
       } else if (hasCustomSequence) {
         const idx = Math.max(0, Math.min(clipSequence.length - 1, activeSeqIdxRef.current));
@@ -466,11 +520,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
         const atEndOfSequence =
           vid.ended || (idx === clipSequence.length - 1 && vid.currentTime >= currSeg.source_end - 0.08);
         if (atEndOfSequence) {
-          activeSeqIdxRef.current = 0;
-          onChangeActiveSequenceIndex(0);
-          vid.currentTime = clipSequence[0].source_start;
-          if (blurVideoRef.current) blurVideoRef.current.currentTime = clipSequence[0].source_start;
-          onTimeUpdate(clipSequence[0].source_start);
+          jumpVideoTo(clipSequence[0].source_start, 0);
         } else if (
           vid.currentTime < currSeg.source_start - 0.05 ||
           vid.currentTime >= currSeg.source_end - 0.05
@@ -482,17 +532,13 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             activeSeqIdxRef.current = matchIdx;
             onChangeActiveSequenceIndex(matchIdx);
           } else {
-            vid.currentTime = currSeg.source_start;
-            if (blurVideoRef.current) blurVideoRef.current.currentTime = currSeg.source_start;
-            onTimeUpdate(currSeg.source_start);
+            jumpVideoTo(currSeg.source_start, idx);
           }
         }
       } else {
         const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : project?.duration || 0;
         if (vid.ended || (mediaDur > 0 && vid.currentTime >= mediaDur - 0.1)) {
-          vid.currentTime = 0;
-          if (blurVideoRef.current) blurVideoRef.current.currentTime = 0;
-          onTimeUpdate(0);
+          jumpVideoTo(0);
         }
       }
 
@@ -518,10 +564,17 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const seekBy = (delta: number) => {
     const vid = videoRef.current;
     if (!vid || !project) return;
+    if (hasCustomSequence) {
+      const curSeq = sourceToSequenceTime(clipSequence, activeSeqIdxRef.current, vid.currentTime);
+      const nextSeq = Math.max(0, Math.min(seqTotalDuration, curSeq + delta));
+      const hit = sequenceTimeToSource(clipSequence, nextSeq);
+      if (hit) {
+        jumpVideoTo(hit.sourceTime, hit.index);
+        return;
+      }
+    }
     const next = Math.max(0, Math.min(project.duration, vid.currentTime + delta));
-    vid.currentTime = next;
-    if (blurVideoRef.current) blurVideoRef.current.currentTime = next;
-    onTimeUpdate(next);
+    jumpVideoTo(next);
   };
 
   const activeCue = useMemo(() => {
@@ -971,7 +1024,15 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               loop={effectiveNativeLoop}
               preload="auto"
               playsInline
-              onTimeUpdate={handleTimeUpdate}
+              onTimeUpdate={evaluatePlaybackTick}
+              onSeeked={() => {
+                const vid = videoRef.current;
+                if (!vid) return;
+                const lock = seqSeekLockRef.current;
+                if (lock && Math.abs(vid.currentTime - lock.target) <= 0.45) {
+                  seqSeekLockRef.current = null;
+                }
+              }}
               onPlay={() => {
                 onPlayStateChange(true);
                 blurVideoRef.current?.play().catch(() => {});
@@ -983,62 +1044,42 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
               onEnded={() => {
                 if (loopRange && loopRange.end > loopRange.start + 0.05) {
                   const vid = videoRef.current;
-                  if (vid) {
-                    vid.currentTime = loopRange.start;
+                  if (hasCustomSequence) {
+                    const hit = sequenceTimeToSource(clipSequence, loopRange.start);
+                    if (hit && vid) {
+                      jumpVideoTo(hit.sourceTime, hit.index);
+                      vid.play().catch(() => {});
+                      blurVideoRef.current?.play().catch(() => {});
+                      return;
+                    }
+                  } else if (vid) {
+                    jumpVideoTo(loopRange.start);
                     vid.play().catch(() => {});
+                    blurVideoRef.current?.play().catch(() => {});
+                    return;
                   }
-                  if (blurVideoRef.current) {
-                    blurVideoRef.current.currentTime = loopRange.start;
-                    blurVideoRef.current.play().catch(() => {});
-                  }
-                  onTimeUpdate(loopRange.start);
-                  return;
                 }
                 if (hasCustomSequence) {
                   const nextIdx = activeSeqIdxRef.current + 1;
                   const vid = videoRef.current;
                   if (nextIdx < clipSequence.length) {
-                    const target = clipSequence[nextIdx].source_start;
-                    activeSeqIdxRef.current = nextIdx;
-                    onChangeActiveSequenceIndex(nextIdx);
-                    if (vid) {
-                      vid.currentTime = target;
-                      vid.play().catch(() => {});
-                    }
-                    if (blurVideoRef.current) {
-                      blurVideoRef.current.currentTime = target;
-                      blurVideoRef.current.play().catch(() => {});
-                    }
-                    onTimeUpdate(target);
+                    jumpVideoTo(clipSequence[nextIdx].source_start, nextIdx);
+                    vid?.play().catch(() => {});
+                    blurVideoRef.current?.play().catch(() => {});
                     return;
                   }
                   if (loopPlayback) {
-                    const target = clipSequence[0].source_start;
-                    activeSeqIdxRef.current = 0;
-                    onChangeActiveSequenceIndex(0);
-                    if (vid) {
-                      vid.currentTime = target;
-                      vid.play().catch(() => {});
-                    }
-                    if (blurVideoRef.current) {
-                      blurVideoRef.current.currentTime = target;
-                      blurVideoRef.current.play().catch(() => {});
-                    }
-                    onTimeUpdate(target);
+                    jumpVideoTo(clipSequence[0].source_start, 0);
+                    vid?.play().catch(() => {});
+                    blurVideoRef.current?.play().catch(() => {});
                     return;
                   }
                 }
                 if (loopPlayback) {
                   const vid = videoRef.current;
-                  if (vid) {
-                    vid.currentTime = 0;
-                    vid.play().catch(() => {});
-                  }
-                  if (blurVideoRef.current) {
-                    blurVideoRef.current.currentTime = 0;
-                    blurVideoRef.current.play().catch(() => {});
-                  }
-                  onTimeUpdate(0);
+                  jumpVideoTo(0);
+                  vid?.play().catch(() => {});
+                  blurVideoRef.current?.play().catch(() => {});
                   return;
                 }
                 blurVideoRef.current?.pause();
@@ -1485,9 +1526,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       {/* Transport Controls Bar */}
       <div className="h-12 shrink-0 border-t border-studio-border bg-studio-panel/90 px-4 flex items-center justify-between gap-3 select-none">
         <div className="flex items-center gap-2 text-xs font-mono text-zinc-300 min-w-[140px]">
-          <span className="text-cyan-400 font-semibold">{formatTime(currentTime, true)}</span>
+          <span className="text-cyan-400 font-semibold">{formatTime(displayCurrentTime, true)}</span>
           <span className="text-zinc-600">/</span>
-          <span>{formatTime(project.duration, true)}</span>
+          <span>{formatTime(seqTotalDuration, true)}</span>
         </div>
 
         <div className="flex items-center gap-1.5">
