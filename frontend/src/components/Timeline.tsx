@@ -17,6 +17,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { ClipSequenceItem } from '../api/studioExtras';
 import {
   ManualSegment,
   ProjectMetadata,
@@ -27,7 +28,15 @@ import {
   SubtitleCue,
   TimeRange,
 } from '../types/editor';
-import { ClipClipboard } from '../utils/clipSequence';
+import {
+  buildSequencedWaveform,
+  ClipClipboard,
+  computeSequenceLayout,
+  projectSilencesToSequence,
+  projectSubtitlesToSequence,
+  sequenceTimeToSource,
+  sourceToSequenceTime,
+} from '../utils/clipSequence';
 import { formatTime } from '../utils/time';
 import { WaveformTrack } from './WaveformTrack';
 
@@ -38,6 +47,8 @@ interface TimelineProps {
   selectedSegmentId: string | null;
   selectedRange: TimeRange | null;
   clipboard: ClipClipboard | null;
+  clipSequence: ClipSequenceItem[];
+  activeSequenceIndex: number;
   naturalSnap: boolean;
   rippleView: boolean;
   cutRanges: TimeRange[];
@@ -47,6 +58,7 @@ interface TimelineProps {
   removalRegions: RemovalRegion[];
   splitParts: SplitPart[];
   onSeek: (time: number) => void;
+  onSeekSequence: (clipIndex: number, sourceTime: number) => void;
   onSelectSegment: (id: string | null) => void;
   onChangeSelectedRange: (range: TimeRange | null) => void;
   onToggleNaturalSnap: () => void;
@@ -92,6 +104,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   selectedSegmentId,
   selectedRange,
   clipboard,
+  clipSequence,
+  activeSequenceIndex,
   naturalSnap,
   rippleView,
   cutRanges,
@@ -101,6 +115,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   removalRegions,
   splitParts,
   onSeek,
+  onSeekSequence,
   onSelectSegment,
   onChangeSelectedRange,
   onToggleNaturalSnap,
@@ -129,10 +144,55 @@ export const Timeline: React.FC<TimelineProps> = ({
   const trackInnerRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragAction | null>(null);
 
-  const duration = Math.max(0.1, project.duration);
+  const sourceDuration = Math.max(0.1, project.duration);
+  const hasSequence = clipSequence.length > 0;
+
+  const seqLayout = useMemo(
+    () => (hasSequence ? computeSequenceLayout(clipSequence) : { items: [], totalDuration: sourceDuration }),
+    [hasSequence, clipSequence, sourceDuration],
+  );
+
+  const baseDuration = hasSequence ? Math.max(0.1, seqLayout.totalDuration) : sourceDuration;
+
+  const effectivePlayheadTime = useMemo(
+    () =>
+      hasSequence
+        ? sourceToSequenceTime(clipSequence, activeSequenceIndex, currentTime)
+        : currentTime,
+    [hasSequence, clipSequence, activeSequenceIndex, currentTime],
+  );
+
+  const sequencedPeaks = useMemo(
+    () =>
+      hasSequence
+        ? buildSequencedWaveform(project.waveform, sourceDuration, clipSequence, 360)
+        : project.waveform,
+    [hasSequence, project.waveform, sourceDuration, clipSequence],
+  );
+
+  const projectedSilences = useMemo(
+    () => (hasSequence ? projectSilencesToSequence(silences, clipSequence) : silences),
+    [hasSequence, silences, clipSequence],
+  );
+
+  const projectedSubtitles = useMemo(
+    () => projectSubtitlesToSequence(subtitles, clipSequence),
+    [subtitles, clipSequence],
+  );
+
+  const seekTimeline = (timelineTime: number) => {
+    if (hasSequence) {
+      const hit = sequenceTimeToSource(clipSequence, timelineTime);
+      if (hit) {
+        onSeekSequence(hit.index, hit.sourceTime);
+        return;
+      }
+    }
+    onSeek(Math.max(0, Math.min(sourceDuration, timelineTime)));
+  };
 
   const toDisplayTime = useMemo(() => {
-    if (!rippleView || cutRanges.length === 0) {
+    if (hasSequence || !rippleView || cutRanges.length === 0) {
       return (t: number) => t;
     }
     const sorted = [...cutRanges].sort((a, b) => a.start - b.start);
@@ -145,15 +205,17 @@ export const Timeline: React.FC<TimelineProps> = ({
       }
       return Math.max(0, t - removed);
     };
-  }, [rippleView, cutRanges]);
+  }, [hasSequence, rippleView, cutRanges]);
 
   const displayDuration = useMemo(() => {
-    if (!rippleView || cutRanges.length === 0) return duration;
-    return Math.max(0.1, toDisplayTime(duration));
-  }, [rippleView, cutRanges, duration, toDisplayTime]);
+    if (hasSequence || !rippleView || cutRanges.length === 0) return baseDuration;
+    return Math.max(0.1, toDisplayTime(baseDuration));
+  }, [hasSequence, rippleView, cutRanges, baseDuration, toDisplayTime]);
 
   const fromDisplayTime = (dt: number): number => {
-    if (!rippleView || cutRanges.length === 0) return dt;
+    if (hasSequence || !rippleView || cutRanges.length === 0) {
+      return Math.max(0, Math.min(baseDuration, dt));
+    }
     const sorted = [...cutRanges].sort((a, b) => a.start - b.start);
     let orig = dt;
     for (const r of sorted) {
@@ -161,7 +223,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (orig >= r.start) orig += len;
       else break;
     }
-    return Math.max(0, Math.min(duration, orig));
+    return Math.max(0, Math.min(baseDuration, orig));
   };
 
   useEffect(() => {
@@ -198,32 +260,32 @@ export const Timeline: React.FC<TimelineProps> = ({
       const t = timeFromClientX(e.clientX);
 
       if (drag.kind === 'scrub') {
-        onSeek(t);
+        seekTimeline(t);
       } else if (drag.kind === 'select') {
         if (Math.abs(t - drag.anchor) >= 0.08) {
           drag.moved = true;
           onChangeSelectedRange({ start: Math.min(drag.anchor, t), end: Math.max(drag.anchor, t) });
-          onSeek(t);
+          seekTimeline(t);
         }
       } else if (drag.kind === 'resize-left') {
         const nextStart = Math.max(0, Math.min(drag.fixedEnd - 0.1, t));
         onChangeSelectedRange({ start: nextStart, end: drag.fixedEnd });
-        onSeek(nextStart);
+        seekTimeline(nextStart);
       } else if (drag.kind === 'resize-right') {
-        const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.1, t));
+        const nextEnd = Math.min(baseDuration, Math.max(drag.fixedStart + 0.1, t));
         onChangeSelectedRange({ start: drag.fixedStart, end: nextEnd });
-        onSeek(nextEnd);
+        seekTimeline(nextEnd);
       } else if (drag.kind === 'fx-start') {
         const nextStart = Math.max(0, Math.min(drag.fixedEnd - 0.2, t));
         onUpdateStudioEffect(drag.fxId, { start: nextStart });
       } else if (drag.kind === 'fx-end') {
-        const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.2, t));
+        const nextEnd = Math.min(sourceDuration, Math.max(drag.fixedStart + 0.2, t));
         onUpdateStudioEffect(drag.fxId, { end: nextEnd });
       } else if (drag.kind === 'erase-start') {
         const nextStart = Math.max(0, Math.min(drag.fixedEnd - 0.2, t));
         onUpdateRemovalRegion(drag.regId, { start: nextStart });
       } else if (drag.kind === 'erase-end') {
-        const nextEnd = Math.min(duration, Math.max(drag.fixedStart + 0.2, t));
+        const nextEnd = Math.min(sourceDuration, Math.max(drag.fixedStart + 0.2, t));
         onUpdateRemovalRegion(drag.regId, { end: nextEnd });
       }
     };
@@ -237,13 +299,13 @@ export const Timeline: React.FC<TimelineProps> = ({
         if (shiftAnchor === null) {
           setShiftAnchor(t);
           onChangeSelectedRange(null);
-          onSeek(t);
+          seekTimeline(t);
         } else {
           const start = Math.min(shiftAnchor, t);
           const end = Math.max(shiftAnchor, t);
           setShiftAnchor(null);
           if (end - start >= 0.08) onChangeSelectedRange({ start, end });
-          onSeek(t);
+          seekTimeline(t);
         }
       }
 
@@ -257,9 +319,13 @@ export const Timeline: React.FC<TimelineProps> = ({
       window.removeEventListener('mouseup', handleWindowUp);
     };
   }, [
-    duration,
+    baseDuration,
+    sourceDuration,
     displayDuration,
+    hasSequence,
+    clipSequence,
     onSeek,
+    onSeekSequence,
     onChangeSelectedRange,
     onUpdateStudioEffect,
     onUpdateRemovalRegion,
@@ -280,14 +346,14 @@ export const Timeline: React.FC<TimelineProps> = ({
 
     setShiftAnchor(null);
     dragRef.current = { kind: 'scrub' };
-    onSeek(t);
+    seekTimeline(t);
   };
 
   const handleVideoTrackContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     const t = timeFromClientX(e.clientX);
-    const seg = manualSegments.find((s) => t >= s.start && t <= s.end) || null;
+    const seg = !hasSequence ? manualSegments.find((s) => t >= s.start && t <= s.end) || null : null;
     const inSelectedRange = Boolean(
       selectedRange && t >= selectedRange.start - 0.05 && t <= selectedRange.end + 0.05,
     );
@@ -299,7 +365,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleMarkIn = () => {
-    const t = Number(currentTime.toFixed(3));
+    const t = Number(effectivePlayheadTime.toFixed(3));
     if (selectedRange && t < selectedRange.end - 0.1) {
       onChangeSelectedRange({ start: t, end: selectedRange.end });
     } else if (shiftAnchor !== null && Math.abs(t - shiftAnchor) >= 0.1) {
@@ -312,7 +378,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleMarkOut = () => {
-    const t = Number(currentTime.toFixed(3));
+    const t = Number(effectivePlayheadTime.toFixed(3));
     if (selectedRange && t > selectedRange.start + 0.1) {
       onChangeSelectedRange({ start: selectedRange.start, end: t });
     } else if (shiftAnchor !== null && Math.abs(t - shiftAnchor) >= 0.1) {
@@ -331,8 +397,11 @@ export const Timeline: React.FC<TimelineProps> = ({
     return list;
   }, [displayDuration, zoom]);
 
-  const playheadPct = Math.min(100, Math.max(0, (toDisplayTime(currentTime) / displayDuration) * 100));
-  const selectedSeg = manualSegments.find((s) => s.id === selectedSegmentId);
+  const playheadPct = Math.min(
+    100,
+    Math.max(0, (toDisplayTime(effectivePlayheadTime) / displayDuration) * 100),
+  );
+  const selectedSeg = !hasSequence ? manualSegments.find((s) => s.id === selectedSegmentId) : undefined;
   const hasOverlayTracks = studioEffects.length > 0 || removalRegions.length > 0;
 
   const selectionCenterPct = selectedRange
@@ -412,18 +481,20 @@ export const Timeline: React.FC<TimelineProps> = ({
             Snap
           </button>
 
-          <button
-            onClick={onToggleRippleView}
-            title="Collapse deleted cuts visually so scrubbing matches exported pacing"
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
-              rippleView
-                ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50'
-                : 'bg-studio-elevated text-zinc-400 border-studio-border'
-            }`}
-          >
-            <FoldVertical className="w-3 h-3" />
-            Ripple
-          </button>
+          {!hasSequence && (
+            <button
+              onClick={onToggleRippleView}
+              title="Collapse deleted cuts visually so scrubbing matches exported pacing"
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
+                rippleView
+                  ? 'bg-indigo-500/20 text-indigo-200 border-indigo-400/50'
+                  : 'bg-studio-elevated text-zinc-400 border-studio-border'
+              }`}
+            >
+              <FoldVertical className="w-3 h-3" />
+              Ripple
+            </button>
+          )}
 
           {/* A-B Selection Actions: Cut (Move), Copy, Delete, Test */}
           {selectedRange && (
@@ -455,14 +526,16 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <Trash2 className="w-3 h-3" />
                 Delete
               </button>
-              <button
-                onClick={() => onTestCutRange(selectedRange)}
-                title="Preview cut transition before deleting"
-                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-700 text-cyan-300 border border-cyan-500/35 transition"
-              >
-                <Play className="w-3 h-3 fill-current" />
-                Test
-              </button>
+              {!hasSequence && (
+                <button
+                  onClick={() => onTestCutRange(selectedRange)}
+                  title="Preview cut transition before deleting"
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-700 text-cyan-300 border border-cyan-500/35 transition"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  Test
+                </button>
+              )}
               <button
                 onClick={() => onChangeSelectedRange(null)}
                 title="Clear selection (Esc)"
@@ -476,12 +549,12 @@ export const Timeline: React.FC<TimelineProps> = ({
           {/* Quick Paste Button when Clipboard has a Cut or Copied segment */}
           {!selectedRange && clipboard && (
             <button
-              onClick={() => onPasteAtTime(currentTime)}
-              title={`Paste ${clipboard.mode === 'cut' ? 'cut' : 'copied'} segment (${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)}) at ${formatTime(currentTime, true)} (Cmd+V)`}
+              onClick={() => onPasteAtTime(effectivePlayheadTime)}
+              title={`Paste ${clipboard.mode === 'cut' ? 'cut' : 'copied'} segment (${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)}) at ${formatTime(effectivePlayheadTime, true)} (Cmd+V)`}
               className="flex items-center gap-1 ml-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-teal-400 hover:bg-teal-300 text-zinc-950 transition shadow-sm"
             >
               <ClipboardPaste className="w-3.5 h-3.5" />
-              Paste at {formatTime(currentTime)}
+              Paste at {formatTime(effectivePlayheadTime)}
             </button>
           )}
 
@@ -599,18 +672,22 @@ export const Timeline: React.FC<TimelineProps> = ({
                   >
                     <Trash2 className="w-2.5 h-2.5" /> Delete
                   </button>
-                  <button
-                    onClick={() => onTestCutRange(selectedRange)}
-                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-cyan-300 flex items-center gap-0.5"
-                  >
-                    <Play className="w-2.5 h-2.5 fill-current" /> Test
-                  </button>
-                  <button
-                    onClick={() => onKeepOnlyRange(selectedRange)}
-                    className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5"
-                  >
-                    <Crop className="w-2.5 h-2.5" /> Keep
-                  </button>
+                  {!hasSequence && (
+                    <>
+                      <button
+                        onClick={() => onTestCutRange(selectedRange)}
+                        className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-cyan-300 flex items-center gap-0.5"
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" /> Test
+                      </button>
+                      <button
+                        onClick={() => onKeepOnlyRange(selectedRange)}
+                        className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5"
+                      >
+                        <Crop className="w-2.5 h-2.5" /> Keep
+                      </button>
+                    </>
+                  )}
                   <button
                     onClick={() => onChangeSelectedRange(null)}
                     className="p-0.5 text-zinc-400 hover:text-white"
@@ -627,53 +704,137 @@ export const Timeline: React.FC<TimelineProps> = ({
               onContextMenu={handleVideoTrackContextMenu}
             >
               <div className="relative w-full h-full rounded-lg overflow-hidden border border-zinc-700/80 bg-zinc-900">
-                <div className="absolute inset-0 flex opacity-70 pointer-events-none">
-                  {project.thumbnails.map((src, idx) => (
-                    <img
-                      key={idx}
-                      src={src}
-                      alt=""
-                      className="h-full flex-1 object-cover border-r border-zinc-950/60"
-                      draggable={false}
-                    />
-                  ))}
-                </div>
+                {hasSequence ? (
+                  /* Rearranged Sequence Filmstrip: each block renders its exact moved/copied video frames */
+                  seqLayout.items.map((row) => {
+                    const left = (row.outStart / baseDuration) * 100;
+                    const width = Math.max(0.4, (row.dur / baseDuration) * 100);
+                    const thumbs = project.thumbnails;
+                    const slotCount =
+                      thumbs.length > 0
+                        ? Math.max(1, Math.min(12, Math.round((row.dur / sourceDuration) * thumbs.length)))
+                        : 0;
+                    const isMoved = row.item.kind === 'moved';
+                    const isCopied = row.item.kind === 'copied';
+                    const isActiveClip = row.index === activeSequenceIndex;
 
-                {manualSegments.map((seg) => {
-                  const sDisp = toDisplayTime(seg.start);
-                  const eDisp = toDisplayTime(seg.end);
-                  if (rippleView && seg.deleted) return null;
-                  const left = (sDisp / displayDuration) * 100;
-                  const width = Math.max(0.2, ((eDisp - sDisp) / displayDuration) * 100);
-                  const isSelected = seg.id === selectedSegmentId;
-                  return (
-                    <div
-                      key={seg.id}
-                      onClick={(e) => {
-                        if (e.shiftKey || rangeToolActive) return;
-                        e.stopPropagation();
-                        onSelectSegment(seg.id);
-                      }}
-                      style={{ left: `${left}%`, width: `${width}%` }}
-                      className={`absolute top-0 bottom-0 border-r border-cyan-400/50 transition cursor-pointer ${
-                        seg.deleted ? 'cut-stripes' : ''
-                      } ${isSelected ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-400/10' : ''}`}
-                    />
-                  );
-                })}
+                    const clipCuts = row.item.ignore_cuts
+                      ? []
+                      : cutRanges
+                          .map((c) => ({
+                            s: Math.max(c.start, row.item.source_start),
+                            e: Math.min(c.end, row.item.source_end),
+                          }))
+                          .filter((c) => c.e - c.s >= 0.03);
 
-                {!rippleView &&
-                  cutRanges.map((cut, idx) => {
-                    const left = (cut.start / duration) * 100;
-                    const width = Math.max(0.25, ((cut.end - cut.start) / duration) * 100);
                     return (
                       <div
-                        key={idx}
+                        key={row.item.id}
                         style={{ left: `${left}%`, width: `${width}%` }}
-                        className="absolute top-0 bottom-0 cut-stripes border-x border-rose-500/80 pointer-events-none"
-                      />
+                        className={`absolute top-0 bottom-0 overflow-hidden box-border ${
+                          isMoved
+                            ? 'border-2 border-purple-400 z-[12] shadow-[inset_0_0_12px_rgba(192,132,252,0.35)]'
+                            : isCopied
+                            ? 'border-2 border-teal-400 z-[12] shadow-[inset_0_0_12px_rgba(45,212,191,0.35)]'
+                            : 'border-r-2 border-cyan-400/60'
+                        } ${isActiveClip ? 'ring-1 ring-inset ring-white/75' : ''}`}
+                      >
+                        {slotCount > 0 && (
+                          <div className="absolute inset-0 flex opacity-85 pointer-events-none">
+                            {Array.from({ length: slotCount }).map((_, j) => {
+                              const sampleT = row.item.source_start + ((j + 0.5) / slotCount) * row.dur;
+                              const thumbIdx = Math.max(
+                                0,
+                                Math.min(thumbs.length - 1, Math.floor((sampleT / sourceDuration) * thumbs.length)),
+                              );
+                              return (
+                                <img
+                                  key={j}
+                                  src={thumbs[thumbIdx]}
+                                  alt=""
+                                  className="h-full flex-1 object-cover border-r border-zinc-950/50"
+                                  draggable={false}
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {clipCuts.map((c, idx) => {
+                          const cLeft = ((c.s - row.item.source_start) / row.dur) * 100;
+                          const cWidth = Math.max(1, ((c.e - c.s) / row.dur) * 100);
+                          return (
+                            <div
+                              key={idx}
+                              style={{ left: `${cLeft}%`, width: `${cWidth}%` }}
+                              className="absolute top-0 bottom-0 cut-stripes border-x border-rose-500/80 pointer-events-none"
+                            />
+                          );
+                        })}
+
+                        {(isMoved || isCopied) && (
+                          <span
+                            className={`absolute top-0.5 left-1 px-1 py-0.2 rounded text-[8px] font-bold uppercase tracking-wide pointer-events-none shadow ${
+                              isMoved ? 'bg-purple-500 text-white' : 'bg-teal-400 text-zinc-950'
+                            }`}
+                          >
+                            {isMoved ? 'Moved' : 'Copy'}
+                          </span>
+                        )}
+                      </div>
                     );
-                  })}
+                  })
+                ) : (
+                  <>
+                    <div className="absolute inset-0 flex opacity-70 pointer-events-none">
+                      {project.thumbnails.map((src, idx) => (
+                        <img
+                          key={idx}
+                          src={src}
+                          alt=""
+                          className="h-full flex-1 object-cover border-r border-zinc-950/60"
+                          draggable={false}
+                        />
+                      ))}
+                    </div>
+
+                    {manualSegments.map((seg) => {
+                      const sDisp = toDisplayTime(seg.start);
+                      const eDisp = toDisplayTime(seg.end);
+                      if (rippleView && seg.deleted) return null;
+                      const left = (sDisp / displayDuration) * 100;
+                      const width = Math.max(0.2, ((eDisp - sDisp) / displayDuration) * 100);
+                      const isSelected = seg.id === selectedSegmentId;
+                      return (
+                        <div
+                          key={seg.id}
+                          onClick={(e) => {
+                            if (e.shiftKey || rangeToolActive) return;
+                            e.stopPropagation();
+                            onSelectSegment(seg.id);
+                          }}
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          className={`absolute top-0 bottom-0 border-r border-cyan-400/50 transition cursor-pointer ${
+                            seg.deleted ? 'cut-stripes' : ''
+                          } ${isSelected ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-400/10' : ''}`}
+                        />
+                      );
+                    })}
+
+                    {!rippleView &&
+                      cutRanges.map((cut, idx) => {
+                        const left = (cut.start / sourceDuration) * 100;
+                        const width = Math.max(0.25, ((cut.end - cut.start) / sourceDuration) * 100);
+                        return (
+                          <div
+                            key={idx}
+                            style={{ left: `${left}%`, width: `${width}%` }}
+                            className="absolute top-0 bottom-0 cut-stripes border-x border-rose-500/80 pointer-events-none"
+                          />
+                        );
+                      })}
+                  </>
+                )}
 
                 {shiftAnchor !== null && !selectedRange && (
                   <div
@@ -719,41 +880,42 @@ export const Timeline: React.FC<TimelineProps> = ({
                   </div>
                 )}
 
-                {splitParts.map((part, idx) =>
-                  idx > 0 ? (
-                    <div
-                      key={part.id}
-                      style={{ left: `${(toDisplayTime(part.start) / displayDuration) * 100}%` }}
-                      className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10 pointer-events-none"
-                    >
-                      <span className="absolute top-0.5 left-1 px-1 rounded bg-amber-400 text-zinc-950 text-[9px] font-bold whitespace-nowrap">
-                        P{part.index}
-                      </span>
-                    </div>
-                  ) : null,
-                )}
+                {!hasSequence &&
+                  splitParts.map((part, idx) =>
+                    idx > 0 ? (
+                      <div
+                        key={part.id}
+                        style={{ left: `${(toDisplayTime(part.start) / displayDuration) * 100}%` }}
+                        className="absolute top-0 bottom-0 w-0.5 bg-amber-400 z-10 pointer-events-none"
+                      >
+                        <span className="absolute top-0.5 left-1 px-1 rounded bg-amber-400 text-zinc-950 text-[9px] font-bold whitespace-nowrap">
+                          P{part.index}
+                        </span>
+                      </div>
+                    ) : null,
+                  )}
               </div>
             </div>
 
             {/* Waveform Track */}
             <div className="h-14 border-b border-studio-border relative px-1.5 py-1">
               <WaveformTrack
-                peaks={project.waveform}
-                duration={duration}
-                currentTime={currentTime}
-                silences={silences}
-                onSeek={onSeek}
-                onUpdateSilenceRange={onUpdateSilenceRange}
-                onToggleSilence={onToggleSilenceDelete}
+                peaks={sequencedPeaks}
+                duration={baseDuration}
+                currentTime={effectivePlayheadTime}
+                silences={projectedSilences}
+                onSeek={seekTimeline}
+                onUpdateSilenceRange={hasSequence ? undefined : onUpdateSilenceRange}
+                onToggleSilence={hasSequence ? undefined : onToggleSilenceDelete}
               />
             </div>
 
             {/* Subtitles Track */}
             <div className="h-10 border-b border-studio-border relative px-1.5 py-1">
               <div className="relative w-full h-full rounded-md bg-zinc-950/60 border border-zinc-800/70 overflow-hidden">
-                {subtitles.map((cue) => {
-                  const sDisp = toDisplayTime(cue.start);
-                  const eDisp = toDisplayTime(cue.end);
+                {projectedSubtitles.map((cue) => {
+                  const sDisp = toDisplayTime(cue.seqStart);
+                  const eDisp = toDisplayTime(cue.seqEnd);
                   const left = (sDisp / displayDuration) * 100;
                   const width = Math.max(0.6, ((eDisp - sDisp) / displayDuration) * 100);
                   return (
@@ -761,7 +923,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                       key={cue.id}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onSeek(cue.start);
+                        if (hasSequence) onSeekSequence(cue.clipIndex, cue.sourceStart);
+                        else onSeek(cue.sourceStart);
                       }}
                       style={{ left: `${left}%`, width: `${width}%` }}
                       title={cue.text}
@@ -779,7 +942,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               <div className="flex-1 relative px-1.5 py-1">
                 <div className="relative w-full h-full rounded-md bg-zinc-950/70 border border-zinc-800/80 overflow-hidden">
                   {studioEffects.map((fx) => {
-                    const endT = fx.end > fx.start ? fx.end : duration;
+                    const endT = fx.end > fx.start ? fx.end : sourceDuration;
                     const left = (toDisplayTime(fx.start) / displayDuration) * 100;
                     const width = Math.max(
                       1.2,
@@ -815,7 +978,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                   })}
 
                   {removalRegions.map((reg) => {
-                    const endT = reg.end > reg.start ? reg.end : duration;
+                    const endT = reg.end > reg.start ? reg.end : sourceDuration;
                     const left = (toDisplayTime(reg.start) / displayDuration) * 100;
                     const width = Math.max(
                       1.2,
@@ -908,24 +1071,28 @@ export const Timeline: React.FC<TimelineProps> = ({
               >
                 <Trash2 className="w-3.5 h-3.5" /> Delete Selected Scene
               </button>
-              <button
-                onClick={() => {
-                  onTestCutRange(selectedRange);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" /> Test Cut Transition
-              </button>
-              <button
-                onClick={() => {
-                  onKeepOnlyRange(selectedRange);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-200 flex items-center gap-2"
-              >
-                <Crop className="w-3.5 h-3.5" /> Keep Only This Scene
-              </button>
+              {!hasSequence && (
+                <>
+                  <button
+                    onClick={() => {
+                      onTestCutRange(selectedRange);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" /> Test Cut Transition
+                  </button>
+                  <button
+                    onClick={() => {
+                      onKeepOnlyRange(selectedRange);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-200 flex items-center gap-2"
+                  >
+                    <Crop className="w-3.5 h-3.5" /> Keep Only This Scene
+                  </button>
+                </>
+              )}
               <button
                 onClick={() => {
                   onChangeSelectedRange(null);
