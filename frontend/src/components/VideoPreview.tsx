@@ -4,7 +4,9 @@ import {
   Crosshair,
   Eraser,
   FastForward,
+  FolderOpen,
   Gauge,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Pause,
@@ -44,6 +46,19 @@ import {
 } from '../types/editor';
 import { formatTime } from '../utils/time';
 import { LiveFxCanvas } from './LiveFxCanvas';
+
+const IMAGE_EXT_RE = /\.(jpe?g|png|heic|heif|webp|gif|bmp|tiff?|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm|m4v|avi|mpg|mpeg|3gp)$/i;
+
+function isPhotoFile(file: File): boolean {
+  if (file.type.startsWith('image/')) return true;
+  return IMAGE_EXT_RE.test(file.name);
+}
+
+function isVideoFile(file: File): boolean {
+  if (file.type.startsWith('video/')) return true;
+  return VIDEO_EXT_RE.test(file.name);
+}
 
 interface VideoPreviewProps {
   project: ProjectMetadata | null;
@@ -209,6 +224,10 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [photoDropTip, setPhotoDropTip] = useState<{
+    filename: string;
+    isPhoto: boolean;
+  } | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [isDrawing, setIsDrawing] = useState(false);
   const [draftPoints, setDraftPoints] = useState<NormPoint[]>([]);
@@ -588,22 +607,43 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     );
   }, [removalRegions, currentTime]);
 
+  const handleIncomingFiles = (files: File[]) => {
+    if (files.length === 0) {
+      setPhotoDropTip({ filename: 'Apple Photos item', isPhoto: true });
+      return;
+    }
+    const videoFiles = files.filter((f) => isVideoFile(f) && !isPhotoFile(f));
+    const photoFiles = files.filter((f) => isPhotoFile(f));
+
+    if (videoFiles.length === 0) {
+      const sample = photoFiles[0] || files[0];
+      setPhotoDropTip({
+        filename: sample.name || 'image.jpeg',
+        isPhoto: photoFiles.length > 0,
+      });
+      return;
+    }
+
+    setPhotoDropTip(null);
+    if (videoFiles.length >= 2) {
+      onStitchFiles(videoFiles);
+    } else {
+      onUploadFile(videoFiles[0]);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files || []);
-    if (files.length >= 2) {
-      onStitchFiles(files);
-    } else if (files.length === 1) {
-      onUploadFile(files[0]);
-    }
+    handleIncomingFiles(files);
   };
 
   const isVerticalFrame = frameDimensions.height > frameDimensions.width;
 
   if (!project) {
     return (
-      <div className="flex-1 flex items-center justify-center p-6 bg-studio-bg">
+      <div className="flex-1 flex items-center justify-center p-6 bg-studio-bg overflow-y-auto">
         <input
           ref={fileInputRef}
           type="file"
@@ -612,8 +652,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
-            if (files.length >= 2) onStitchFiles(files);
-            else if (files.length === 1) onUploadFile(files[0]);
+            if (files.length > 0) handleIncomingFiles(files);
             e.target.value = '';
           }}
         />
@@ -625,7 +664,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
           onClick={() => !uploading && fileInputRef.current?.click()}
-          className={`w-full max-w-xl rounded-2xl border-2 border-dashed p-10 text-center cursor-pointer transition ${
+          className={`w-full max-w-xl rounded-2xl border-2 border-dashed p-8 sm:p-10 text-center cursor-pointer transition ${
             dragOver
               ? 'border-cyan-400 bg-cyan-400/10'
               : 'border-studio-border bg-studio-panel/80 hover:border-zinc-600'
@@ -648,6 +687,54 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
             </div>
           ) : (
             <div className="flex flex-col items-center gap-4">
+              {photoDropTip && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full p-3.5 rounded-xl bg-amber-500/10 border border-amber-400/50 text-left space-y-2 cursor-default"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                      <ImageIcon className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        {photoDropTip.isPhoto
+                          ? `That's a photo, not a video (${photoDropTip.filename})`
+                          : `Unsupported file (${photoDropTip.filename})`}
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => setPhotoDropTip(null)}
+                      aria-label="Dismiss tip"
+                      className="text-amber-300/80 hover:text-white p-0.5"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-zinc-200 leading-relaxed">
+                    Dragging a clip straight from <strong>Apple Photos</strong> sends its cover photo (<code>.jpeg</code>) instead of the real video.
+                  </p>
+                  <ul className="text-[11px] text-zinc-300 space-y-1 list-disc pl-4">
+                    <li>
+                      <strong>Fastest:</strong> Click <strong>Browse Photos → Videos</strong> below, then pick <strong>Media → Photos → Videos</strong> in the left sidebar.
+                    </li>
+                    <li>
+                      <strong>Or:</strong> Drag the video from Apple Photos onto your <strong>Desktop</strong> first, then drop that <code>.MOV</code> file here.
+                    </li>
+                  </ul>
+                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1.5 transition"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Browse Photos → Videos
+                    </button>
+                    <span className="text-[10px] text-zinc-400">
+                      For photos: use <strong>Before/After</strong> or <strong>Adjust → PiP</strong>
+                    </span>
+                  </div>
+                </div>
+              )}
+
               <div className="w-14 h-14 rounded-2xl bg-cyan-400/10 border border-cyan-400/30 flex items-center justify-center text-cyan-400">
                 <UploadCloud className="w-7 h-7" />
               </div>

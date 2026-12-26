@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Film,
+  Image as ImageIcon,
   Layers,
   Loader2,
   Plus,
@@ -31,6 +32,9 @@ interface ClipItem {
   id: string;
   file: File;
 }
+
+const IMAGE_EXT_RE = /\.(jpe?g|png|heic|heif|webp|gif|bmp|tiff?|avif)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm|m4v|avi|mpg|mpeg|3gp)$/i;
 
 const TRANSITIONS: Array<{ id: StitchTransition; label: string; desc: string }> = [
   { id: 'none', label: 'Instant Cut', desc: 'Clean direct join' },
@@ -62,6 +66,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
   const [uploadPct, setUploadPct] = useState(0);
   const [jobProgress, setJobProgress] = useState<JobProgress<ProjectMetadata> | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [photoTip, setPhotoTip] = useState<string | null>(null);
 
   useEffect(() => {
     if (open && initialFiles && initialFiles.length > 0) {
@@ -72,13 +77,39 @@ export const StitchModal: React.FC<StitchModalProps> = ({
         })),
       );
       setErrorMsg(null);
+      setPhotoTip(null);
     }
   }, [open, initialFiles]);
 
   if (!open) return null;
 
   const appendFiles = (fileList: FileList | File[]) => {
-    const incoming = Array.from(fileList).filter((f) => f.type.startsWith('video/') || /\.(mp4|mov|mkv|webm|m4v)$/i.test(f.name));
+    const all = Array.from(fileList);
+    if (all.length === 0) {
+      setPhotoTip(
+        'macOS did not send a video file from that drag. Click the box above and choose Media → Photos → Videos, or drag clips to Desktop first.',
+      );
+      return;
+    }
+
+    const incoming = all.filter(
+      (f) =>
+        (f.type.startsWith('video/') || VIDEO_EXT_RE.test(f.name)) &&
+        !f.type.startsWith('image/') &&
+        !IMAGE_EXT_RE.test(f.name),
+    );
+    const skippedPhotos = all.filter((f) => f.type.startsWith('image/') || IMAGE_EXT_RE.test(f.name));
+
+    if (skippedPhotos.length > 0) {
+      setPhotoTip(
+        `Skipped ${skippedPhotos.length} photo file(s) (${skippedPhotos[0].name}). Dragging from Apple Photos sends a .jpeg cover image — click above and pick Media → Photos → Videos, or drag the videos to Desktop first.`,
+      );
+    } else if (incoming.length === 0) {
+      setPhotoTip(`Unsupported file (${all[0].name}). Please add MP4, MOV, MKV, or WebM video clips.`);
+    } else {
+      setPhotoTip(null);
+    }
+
     if (incoming.length === 0) return;
     setClips((prev) => [
       ...prev,
@@ -122,6 +153,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
   const handleStartStitch = async () => {
     if (clips.length < 2 || isStitching) return;
     setErrorMsg(null);
+    setPhotoTip(null);
     setIsStitching(true);
     setUploadPct(0);
     setJobProgress(null);
@@ -205,7 +237,7 @@ export const StitchModal: React.FC<StitchModalProps> = ({
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
-              if (e.dataTransfer.files?.length) appendFiles(e.dataTransfer.files);
+              appendFiles(e.dataTransfer.files);
             }}
             onClick={() => !isStitching && inputRef.current?.click()}
             className={`p-5 rounded-xl border-2 border-dashed text-center cursor-pointer transition ${
@@ -222,6 +254,21 @@ export const StitchModal: React.FC<StitchModalProps> = ({
               Mixes vertical/horizontal, 30/60fps, and iPhone HDR clips automatically at full quality
             </div>
           </div>
+
+          {photoTip && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/50 flex items-start justify-between gap-2 text-[11px] text-amber-100">
+              <div className="flex items-start gap-2">
+                <ImageIcon className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{photoTip}</span>
+              </div>
+              <button
+                onClick={() => setPhotoTip(null)}
+                className="text-amber-300 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Ordered Clip Queue */}
           {clips.length > 0 && (
