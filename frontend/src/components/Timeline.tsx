@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ClipboardPaste,
+  Copy,
   Crop,
   Eraser,
   FoldVertical,
@@ -25,6 +27,7 @@ import {
   SubtitleCue,
   TimeRange,
 } from '../types/editor';
+import { ClipClipboard } from '../utils/clipSequence';
 import { formatTime } from '../utils/time';
 import { WaveformTrack } from './WaveformTrack';
 
@@ -34,6 +37,7 @@ interface TimelineProps {
   manualSegments: ManualSegment[];
   selectedSegmentId: string | null;
   selectedRange: TimeRange | null;
+  clipboard: ClipClipboard | null;
   naturalSnap: boolean;
   rippleView: boolean;
   cutRanges: TimeRange[];
@@ -52,6 +56,9 @@ interface TimelineProps {
   onDeleteRange: (range: TimeRange) => void;
   onKeepOnlyRange: (range: TimeRange) => void;
   onTestCutRange: (range: TimeRange) => void;
+  onCutRange: (range: TimeRange) => void;
+  onCopyRange: (range: TimeRange) => void;
+  onPasteAtTime: (time: number) => void;
   onToggleDeleteSegment: (id: string) => void;
   onUpdateSilenceRange: (id: string, cutStart: number, cutEnd: number) => void;
   onToggleSilenceDelete: (id: string) => void;
@@ -84,6 +91,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   manualSegments,
   selectedSegmentId,
   selectedRange,
+  clipboard,
   naturalSnap,
   rippleView,
   cutRanges,
@@ -102,6 +110,9 @@ export const Timeline: React.FC<TimelineProps> = ({
   onDeleteRange,
   onKeepOnlyRange,
   onTestCutRange,
+  onCutRange,
+  onCopyRange,
+  onPasteAtTime,
   onToggleDeleteSegment,
   onUpdateSilenceRange,
   onToggleSilenceDelete,
@@ -282,8 +293,8 @@ export const Timeline: React.FC<TimelineProps> = ({
     );
     if (seg && !inSelectedRange) onSelectSegment(seg.id);
 
-    const x = Math.min(e.clientX, window.innerWidth - 222);
-    const y = Math.min(e.clientY, window.innerHeight - 232);
+    const x = Math.min(e.clientX, window.innerWidth - 236);
+    const y = Math.min(e.clientY, window.innerHeight - 280);
     setContextMenu({ x, y, time: t, segment: seg, inSelectedRange });
   };
 
@@ -326,9 +337,9 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const selectionCenterPct = selectedRange
     ? Math.max(
-        12,
+        18,
         Math.min(
-          88,
+          82,
           (((toDisplayTime(selectedRange.start) + toDisplayTime(selectedRange.end)) / 2) /
             displayDuration) *
             100,
@@ -339,7 +350,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   return (
     <section
       className={`${
-        hasOverlayTracks ? 'h-76' : 'h-64'
+        hasOverlayTracks ? 'h-72' : 'h-60'
       } shrink-0 border-t border-studio-border bg-studio-panel flex flex-col select-none relative`}
     >
       {/* Timeline Toolbar */}
@@ -350,6 +361,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               setRangeToolActive((v) => !v);
               setShiftAnchor(null);
             }}
+            title="Select an A–B range to cut, copy, or delete (or hold Shift + Click/Drag anytime)"
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition ${
               rangeToolActive
                 ? 'bg-amber-400 text-zinc-950 border-amber-300 shadow-sm'
@@ -357,12 +369,13 @@ export const Timeline: React.FC<TimelineProps> = ({
             }`}
           >
             <MousePointerClick className="w-3.5 h-3.5" />
-            {rangeToolActive ? 'Select Range: ON' : 'Select Cut'}
+            {rangeToolActive ? 'Select Range: ON' : 'Select A–B'}
           </button>
 
           <div className="flex items-center bg-studio-bg rounded-md border border-studio-border p-0.5">
             <button
               onClick={handleMarkIn}
+              title="Mark start at playhead (I)"
               className="px-2 py-0.5 rounded text-[11px] font-medium text-zinc-300 hover:bg-studio-elevated hover:text-white transition"
             >
               In (I)
@@ -370,6 +383,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             <div className="w-px h-3.5 bg-studio-border" />
             <button
               onClick={handleMarkOut}
+              title="Mark end at playhead (O)"
               className="px-2 py-0.5 rounded text-[11px] font-medium text-zinc-300 hover:bg-studio-elevated hover:text-white transition"
             >
               Out (O)
@@ -378,6 +392,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
           <button
             onClick={onSplitAtPlayhead}
+            title="Split clip at playhead (S)"
             className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition"
           >
             <Scissors className="w-3.5 h-3.5 text-cyan-400" />
@@ -386,6 +401,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
           <button
             onClick={onToggleNaturalSnap}
+            title="Auto-snap manual cut edges to nearby silence or word boundaries"
             className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition ${
               naturalSnap
                 ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
@@ -393,7 +409,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             }`}
           >
             <Magnet className="w-3 h-3" />
-            Natural Snap
+            Snap
           </button>
 
           <button
@@ -406,33 +422,79 @@ export const Timeline: React.FC<TimelineProps> = ({
             }`}
           >
             <FoldVertical className="w-3 h-3" />
-            Ripple View
+            Ripple
           </button>
 
+          {/* A-B Selection Actions: Cut (Move), Copy, Delete, Test */}
           {selectedRange && (
             <div className="flex items-center gap-1 ml-1 pl-2 border-l border-studio-border">
               <span className="text-[11px] font-mono text-amber-300">
                 {formatTime(selectedRange.start, true)}–{formatTime(selectedRange.end, true)}
               </span>
               <button
-                onClick={() => onDeleteRange(selectedRange)}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-white transition"
+                onClick={() => onCutRange(selectedRange)}
+                title="Cut A–B segment to move it elsewhere with zero quality loss (Cmd+X)"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 border border-purple-400/60 transition"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Scene
+                <Scissors className="w-3 h-3" />
+                Cut
+              </button>
+              <button
+                onClick={() => onCopyRange(selectedRange)}
+                title="Copy A–B segment to duplicate it elsewhere with zero quality loss (Cmd+C)"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-teal-500/25 hover:bg-teal-500/40 text-teal-200 border border-teal-400/60 transition"
+              >
+                <Copy className="w-3 h-3" />
+                Copy
+              </button>
+              <button
+                onClick={() => onDeleteRange(selectedRange)}
+                title="Delete selected scene (Delete / Backspace)"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-white transition"
+              >
+                <Trash2 className="w-3 h-3" />
+                Delete
               </button>
               <button
                 onClick={() => onTestCutRange(selectedRange)}
+                title="Preview cut transition before deleting"
                 className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-700 text-cyan-300 border border-cyan-500/35 transition"
               >
                 <Play className="w-3 h-3 fill-current" />
-                Test Cut
+                Test
               </button>
               <button
                 onClick={() => onChangeSelectedRange(null)}
+                title="Clear selection (Esc)"
                 className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-studio-elevated"
               >
                 <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Quick Paste Button when Clipboard has a Cut or Copied segment */}
+          {!selectedRange && clipboard && (
+            <button
+              onClick={() => onPasteAtTime(currentTime)}
+              title={`Paste ${clipboard.mode === 'cut' ? 'cut' : 'copied'} segment (${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)}) at ${formatTime(currentTime, true)} (Cmd+V)`}
+              className="flex items-center gap-1 ml-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-teal-400 hover:bg-teal-300 text-zinc-950 transition shadow-sm"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              Paste at {formatTime(currentTime)}
+            </button>
+          )}
+
+          {!selectedRange && shiftAnchor !== null && (
+            <div className="flex items-center gap-1.5 ml-1 pl-2 border-l border-studio-border text-[11px] text-amber-300">
+              <span>
+                Start <strong className="font-mono">{formatTime(shiftAnchor, true)}</strong> — Shift+Click end (or press O)
+              </span>
+              <button
+                onClick={() => setShiftAnchor(null)}
+                className="p-0.5 rounded hover:bg-studio-elevated text-zinc-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
               </button>
             </div>
           )}
@@ -451,7 +513,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             </button>
           )}
 
-          {cutRanges.length > 0 && !selectedRange && shiftAnchor === null && !selectedSeg && (
+          {cutRanges.length > 0 && !selectedRange && shiftAnchor === null && !selectedSeg && !clipboard && (
             <button
               onClick={onRestoreAllCuts}
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-zinc-400 hover:text-zinc-200 hover:bg-studio-elevated transition"
@@ -467,11 +529,11 @@ export const Timeline: React.FC<TimelineProps> = ({
           <input
             type="range"
             min={1}
-            max={10}
+            max={6}
             step={0.5}
             value={zoom}
             onChange={(e) => setZoom(parseFloat(e.target.value))}
-            className="w-24 h-1.5"
+            className="w-24 h-1"
           />
           <ZoomIn className="w-3.5 h-3.5 text-zinc-400" />
           <span className="text-[11px] font-mono text-zinc-400 w-8 text-right">{zoom.toFixed(1)}x</span>
@@ -510,15 +572,30 @@ export const Timeline: React.FC<TimelineProps> = ({
                 </div>
               ))}
 
+              {/* Floating A–B Action Pill */}
               {selectedRange && (
                 <div
                   style={{ left: `${selectionCenterPct}%` }}
                   onMouseDown={(e) => e.stopPropagation()}
-                  className="absolute top-0.5 -translate-x-1/2 z-40 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-zinc-900/95 border border-amber-400/70 shadow-lg text-[10px]"
+                  className="absolute top-0.5 -translate-x-1/2 z-40 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-zinc-900/95 border border-amber-400/70 shadow-lg text-[10px] whitespace-nowrap"
                 >
                   <button
+                    onClick={() => onCutRange(selectedRange)}
+                    title="Cut to move (Cmd+X)"
+                    className="px-2 py-0.5 rounded-full bg-purple-500 hover:bg-purple-400 text-white font-semibold flex items-center gap-0.5"
+                  >
+                    <Scissors className="w-2.5 h-2.5" /> Cut
+                  </button>
+                  <button
+                    onClick={() => onCopyRange(selectedRange)}
+                    title="Copy to duplicate (Cmd+C)"
+                    className="px-2 py-0.5 rounded-full bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold flex items-center gap-0.5"
+                  >
+                    <Copy className="w-2.5 h-2.5" /> Copy
+                  </button>
+                  <button
                     onClick={() => onDeleteRange(selectedRange)}
-                    className="px-2 py-0.5 rounded-full bg-rose-500 hover:bg-rose-400 text-white font-semibold flex items-center gap-1"
+                    className="px-2 py-0.5 rounded-full bg-rose-500 hover:bg-rose-400 text-white font-semibold flex items-center gap-0.5"
                   >
                     <Trash2 className="w-2.5 h-2.5" /> Delete
                   </button>
@@ -532,7 +609,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                     onClick={() => onKeepOnlyRange(selectedRange)}
                     className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-zinc-200 flex items-center gap-0.5"
                   >
-                    <Crop className="w-2.5 h-2.5" /> Keep Only
+                    <Crop className="w-2.5 h-2.5" /> Keep
                   </button>
                   <button
                     onClick={() => onChangeSelectedRange(null)}
@@ -556,7 +633,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       key={idx}
                       src={src}
                       alt=""
-                      className="h-full flex-1 object-cover border-r border-black/30"
+                      className="h-full flex-1 object-cover border-r border-zinc-950/60"
                       draggable={false}
                     />
                   ))}
@@ -783,9 +860,9 @@ export const Timeline: React.FC<TimelineProps> = ({
             {/* Playhead Needle */}
             <div
               style={{ left: `${playheadPct}%` }}
-              className="absolute top-0 bottom-0 w-0.5 bg-white z-30 pointer-events-none shadow-[0_0_8px_rgba(255,255,255,0.8)]"
+              className="absolute top-0 bottom-0 w-0.5 bg-white z-30 pointer-events-none shadow-[0_0_8px_rgba(255,255,255,0.85)]"
             >
-              <div className="w-3 h-3 -ml-[5px] bg-cyan-400 rotate-45 -mt-1 rounded-[2px] border border-white" />
+              <div className="w-3 h-3 -ml-[5px] -mt-0.5 bg-white rounded-sm rotate-45 shadow" />
             </div>
           </div>
         </div>
@@ -796,46 +873,138 @@ export const Timeline: React.FC<TimelineProps> = ({
         <div
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed z-50 w-52 rounded-xl bg-studio-panel border border-studio-border shadow-2xl py-1.5 text-xs text-zinc-200"
+          className="fixed z-50 w-56 rounded-xl bg-studio-panel border border-studio-border shadow-2xl py-1.5 text-xs text-zinc-200"
         >
           <div className="px-3 py-1 text-[10px] font-mono text-zinc-500 border-b border-studio-border mb-1">
             At {formatTime(contextMenu.time, true)}
           </div>
-          {contextMenu.segment && (
-            <button
-              onClick={() => {
-                onToggleDeleteSegment(contextMenu.segment!.id);
-                setContextMenu(null);
-              }}
-              className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
-                contextMenu.segment.deleted
-                  ? 'hover:bg-emerald-500/20 text-emerald-300'
-                  : 'hover:bg-rose-500/20 text-rose-300'
-              }`}
-            >
-              {contextMenu.segment.deleted ? <RotateCcw className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
-              {contextMenu.segment.deleted ? 'Restore This Scene' : 'Delete This Segment'}
-            </button>
+
+          {selectedRange && contextMenu.inSelectedRange ? (
+            <>
+              <button
+                onClick={() => {
+                  onCutRange(selectedRange);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-purple-500/20 text-purple-200 flex items-center gap-2 font-medium"
+              >
+                <Scissors className="w-3.5 h-3.5 text-purple-300" /> Cut Segment (Move)
+              </button>
+              <button
+                onClick={() => {
+                  onCopyRange(selectedRange);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-teal-500/20 text-teal-200 flex items-center gap-2 font-medium"
+              >
+                <Copy className="w-3.5 h-3.5 text-teal-300" /> Copy Segment
+              </button>
+              <button
+                onClick={() => {
+                  onDeleteRange(selectedRange);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-rose-500/20 text-rose-300 flex items-center gap-2 font-medium"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete Selected Scene
+              </button>
+              <button
+                onClick={() => {
+                  onTestCutRange(selectedRange);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" /> Test Cut Transition
+              </button>
+              <button
+                onClick={() => {
+                  onKeepOnlyRange(selectedRange);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-200 flex items-center gap-2"
+              >
+                <Crop className="w-3.5 h-3.5" /> Keep Only This Scene
+              </button>
+              <button
+                onClick={() => {
+                  onChangeSelectedRange(null);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-zinc-400 flex items-center gap-2"
+              >
+                <X className="w-3.5 h-3.5" /> Clear Selection
+              </button>
+            </>
+          ) : (
+            <>
+              {clipboard && (
+                <button
+                  onClick={() => {
+                    onPasteAtTime(contextMenu.time);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-teal-500/20 text-teal-200 flex items-center gap-2 font-semibold"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5 text-teal-300" />
+                  Paste {clipboard.mode === 'cut' ? 'Cut' : 'Copied'} Clip Here
+                </button>
+              )}
+              {contextMenu.segment && (
+                <button
+                  onClick={() => {
+                    onToggleDeleteSegment(contextMenu.segment!.id);
+                    setContextMenu(null);
+                  }}
+                  className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
+                    contextMenu.segment.deleted
+                      ? 'hover:bg-emerald-500/20 text-emerald-300'
+                      : 'hover:bg-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  {contextMenu.segment.deleted ? (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  {contextMenu.segment.deleted ? 'Restore This Scene' : 'Delete This Segment'}
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  onSplitAtTime(contextMenu.time);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+              >
+                <Scissors className="w-3.5 h-3.5 text-cyan-400" /> Split Clip Here
+              </button>
+              <button
+                onClick={() => {
+                  setShiftAnchor(contextMenu.time);
+                  onChangeSelectedRange(null);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+              >
+                <Check className="w-3.5 h-3.5 text-amber-400" /> Mark A–B Start Here
+              </button>
+              {shiftAnchor !== null && Math.abs(contextMenu.time - shiftAnchor) >= 0.1 && (
+                <button
+                  onClick={() => {
+                    const start = Math.min(shiftAnchor, contextMenu.time);
+                    const end = Math.max(shiftAnchor, contextMenu.time);
+                    setShiftAnchor(null);
+                    onChangeSelectedRange({ start, end });
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-amber-500/20 text-amber-300 flex items-center gap-2"
+                >
+                  <Check className="w-3.5 h-3.5" /> Mark A–B End Here
+                </button>
+              )}
+            </>
           )}
-          <button
-            onClick={() => {
-              onSplitAtTime(contextMenu.time);
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
-          >
-            <Scissors className="w-3.5 h-3.5 text-cyan-400" /> Split Clip Here
-          </button>
-          <button
-            onClick={() => {
-              setShiftAnchor(contextMenu.time);
-              onChangeSelectedRange(null);
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
-          >
-            <Check className="w-3.5 h-3.5 text-amber-400" /> Mark Cut Start Here
-          </button>
         </div>
       )}
     </section>
