@@ -113,9 +113,15 @@ import {
 } from './types/editor';
 import {
   ClipClipboard,
+  computeSequenceLayout,
+  extractSlicesFromSequence,
   moveSequenceItem,
   pasteClipIntoSequence,
+  removeSeqRangeFromSequence,
   removeSequenceItem,
+  sequenceTimeToSource,
+  sourceToSequenceTime,
+  splitSequenceAtTime,
 } from './utils/clipSequence';
 import {
   applyRangeCutToSegments,
@@ -422,6 +428,19 @@ export default function App() {
     [words, silences, manualSegments, adjustments.min_keep_duration],
   );
 
+  const effectiveTimelineDuration = useMemo(() => {
+    if (!project) return 0;
+    if (clipSequence.length > 0) return computeSequenceLayout(clipSequence).totalDuration;
+    return project.duration;
+  }, [project, clipSequence]);
+
+  const effectiveTimelineTime = useMemo(() => {
+    if (clipSequence.length > 0) {
+      return sourceToSequenceTime(clipSequence, activeSequenceIndex, currentTime);
+    }
+    return currentTime;
+  }, [clipSequence, activeSequenceIndex, currentTime]);
+
   const effectiveDuration = useMemo(() => {
     if (!project) return 0;
     return computeEffectiveDurationWithRamps(
@@ -670,10 +689,10 @@ export default function App() {
   const handleAddSpeedRamp = useCallback(
     (speed: number, label: string, muteAudio: boolean) => {
       if (!project) return;
-      const start = selectedRange
+      const start = selectedRange && clipSequence.length === 0
         ? Number(selectedRange.start.toFixed(2))
         : Number(currentTime.toFixed(2));
-      const end = selectedRange
+      const end = selectedRange && clipSequence.length === 0
         ? Number(selectedRange.end.toFixed(2))
         : Number(Math.min(project.duration, start + 5.0).toFixed(2));
       if (end - start < 0.1) return;
@@ -689,7 +708,7 @@ export default function App() {
       setSpeedRamps((prev) => [...prev, item].sort((a, b) => a.start - b.start));
       flashToast(`Added ${label} (${start.toFixed(1)}s–${end.toFixed(1)}s)`);
     },
-    [project, selectedRange, currentTime, flashToast],
+    [project, selectedRange, clipSequence.length, currentTime, flashToast],
   );
 
   const handleToggleZoomPickMode = useCallback((enabled: boolean, repickId?: string | null) => {
@@ -723,10 +742,10 @@ export default function App() {
         return;
       }
 
-      const start = selectedRange
+      const start = selectedRange && clipSequence.length === 0
         ? Number(selectedRange.start.toFixed(2))
         : Number(currentTime.toFixed(2));
-      const end = selectedRange
+      const end = selectedRange && clipSequence.length === 0
         ? Number(selectedRange.end.toFixed(2))
         : Number(Math.min(project.duration, start + 4.0).toFixed(2));
       const cue: ZoomCue = {
@@ -744,7 +763,7 @@ export default function App() {
       setZoomPickMode(false);
       flashToast(`Added ${cue.label} at (${Math.round(pt.x * 100)}%, ${Math.round(pt.y * 100)}%)`);
     },
-    [project, repickingZoomId, selectedRange, currentTime, zoomCues.length, flashToast],
+    [project, repickingZoomId, selectedRange, clipSequence.length, currentTime, zoomCues.length, flashToast],
   );
 
   const handleAddProductTag = useCallback(
@@ -766,10 +785,10 @@ export default function App() {
       setUploadingPip(true);
       try {
         const res = await uploadPipImage(project.project_id, file);
-        const start = selectedRange
+        const start = selectedRange && clipSequence.length === 0
           ? Number(selectedRange.start.toFixed(2))
           : Number(currentTime.toFixed(2));
-        const end = selectedRange
+        const end = selectedRange && clipSequence.length === 0
           ? Number(selectedRange.end.toFixed(2))
           : Number(Math.min(project.duration, start + 5.0).toFixed(2));
         const item: PipOverlayItem = {
@@ -792,7 +811,7 @@ export default function App() {
         setUploadingPip(false);
       }
     },
-    [project, selectedRange, currentTime, flashToast],
+    [project, selectedRange, clipSequence.length, currentTime, flashToast],
   );
 
   const handleSaveVoiceover = useCallback(
@@ -878,75 +897,6 @@ export default function App() {
     [clipSequence, activeSequenceIndex],
   );
 
-  const handleCutRange = useCallback(
-    (range: TimeRange) => {
-      if (!project) return;
-      const start = naturalSnap
-        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
-        : range.start;
-      const end = naturalSnap
-        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
-        : range.end;
-      if (end - start < 0.05) return;
-      setClipboard({ mode: 'cut', start, end });
-      setSelectedRange(null);
-      setSelectedSegmentId(null);
-      flashToast(
-        `Cut ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to move losslessly`,
-      );
-    },
-    [project, naturalSnap, words, silences, flashToast],
-  );
-
-  const handleCopyRange = useCallback(
-    (range: TimeRange) => {
-      if (!project) return;
-      const start = naturalSnap
-        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
-        : range.start;
-      const end = naturalSnap
-        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
-        : range.end;
-      if (end - start < 0.05) return;
-      setClipboard({ mode: 'copy', start, end });
-      setSelectedRange(null);
-      setSelectedSegmentId(null);
-      flashToast(
-        `Copied ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to duplicate losslessly`,
-      );
-    },
-    [project, naturalSnap, words, silences, flashToast],
-  );
-
-  const handlePasteAtTime = useCallback(
-    (rawTime: number) => {
-      if (!project || !clipboard) return;
-      const prevIds = new Set(clipSequence.map((c) => c.id));
-      const nextSeq = pasteClipIntoSequence(clipSequence, clipboard, rawTime, project.duration);
-      setClipSequence(nextSeq);
-
-      const pastedIdx = nextSeq.findIndex(
-        (c) => !prevIds.has(c.id) && (c.kind === 'moved' || c.kind === 'copied'),
-      );
-      if (pastedIdx !== -1) {
-        setActiveSequenceIndex(pastedIdx);
-        const startT = nextSeq[pastedIdx].source_start;
-        const vid = videoRef.current;
-        if (vid) vid.currentTime = startT;
-        setCurrentTime(startT);
-      }
-
-      const modeLabel = clipboard.mode === 'cut' ? 'Moved' : 'Copied';
-      flashToast(
-        `${modeLabel} ${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)} to ${formatTime(rawTime, true)} (lossless, Cmd+Z to undo)`,
-      );
-      if (clipboard.mode === 'cut') {
-        setClipboard(null);
-      }
-    },
-    [project, clipboard, clipSequence, setClipSequence, flashToast],
-  );
-
   const handleSelectSequenceClip = useCallback((index: number, startTime: number) => {
     setActiveSequenceIndex(index);
     const vid = videoRef.current;
@@ -955,6 +905,122 @@ export default function App() {
     setRemovalPreviewUrl(null);
     setFxPreviewUrl(null);
   }, []);
+
+  const handleCutRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      if (clipSequence.length > 0) {
+        const slices = extractSlicesFromSequence(clipSequence, range.start, range.end, project.duration);
+        if (slices.length === 0) return;
+        setClipboard({
+          mode: 'cut',
+          start: range.start,
+          end: range.end,
+          slices,
+          cutSeqRange: { start: range.start, end: range.end },
+        });
+        setSelectedRange(null);
+        setSelectedSegmentId(null);
+        flashToast(
+          `Cut ${formatTime(range.start, true)}–${formatTime(range.end, true)} — move playhead & click Paste (Cmd+V) to move losslessly`,
+        );
+        return;
+      }
+
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
+      setClipboard({
+        mode: 'cut',
+        start,
+        end,
+        slices: [{ source_start: start, source_end: end }],
+        cutSeqRange: { start, end },
+      });
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      flashToast(
+        `Cut ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to move losslessly`,
+      );
+    },
+    [project, clipSequence, naturalSnap, words, silences, flashToast],
+  );
+
+  const handleCopyRange = useCallback(
+    (range: TimeRange) => {
+      if (!project) return;
+      if (clipSequence.length > 0) {
+        const slices = extractSlicesFromSequence(clipSequence, range.start, range.end, project.duration);
+        if (slices.length === 0) return;
+        setClipboard({
+          mode: 'copy',
+          start: range.start,
+          end: range.end,
+          slices,
+        });
+        setSelectedRange(null);
+        setSelectedSegmentId(null);
+        flashToast(
+          `Copied ${formatTime(range.start, true)}–${formatTime(range.end, true)} — move playhead & click Paste (Cmd+V) to duplicate losslessly`,
+        );
+        return;
+      }
+
+      const start = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
+        : range.start;
+      const end = naturalSnap
+        ? snapEdgeToNaturalBoundary(range.end, 'end', words, silences, project.duration)
+        : range.end;
+      if (end - start < 0.05) return;
+      setClipboard({
+        mode: 'copy',
+        start,
+        end,
+        slices: [{ source_start: start, source_end: end }],
+      });
+      setSelectedRange(null);
+      setSelectedSegmentId(null);
+      flashToast(
+        `Copied ${formatTime(start, true)}–${formatTime(end, true)} — move playhead & click Paste (Cmd+V) to duplicate losslessly`,
+      );
+    },
+    [project, clipSequence, naturalSnap, words, silences, flashToast],
+  );
+
+  const handlePasteAtTime = useCallback(
+    (seqTime: number) => {
+      if (!project || !clipboard) return;
+      const { nextSequence, insertedIndex } = pasteClipIntoSequence(
+        clipSequence,
+        clipboard,
+        seqTime,
+        project.duration,
+      );
+      setClipSequence(nextSequence);
+
+      if (nextSequence[insertedIndex]) {
+        setActiveSequenceIndex(insertedIndex);
+        const startT = nextSequence[insertedIndex].source_start;
+        const vid = videoRef.current;
+        if (vid) vid.currentTime = startT;
+        setCurrentTime(startT);
+      }
+
+      const modeLabel = clipboard.mode === 'cut' ? 'Moved' : 'Copied';
+      flashToast(
+        `${modeLabel} ${formatTime(clipboard.start, true)}–${formatTime(clipboard.end, true)} to ${formatTime(seqTime, true)} (lossless, Cmd+Z to undo)`,
+      );
+      if (clipboard.mode === 'cut') {
+        setClipboard(null);
+      }
+    },
+    [project, clipboard, clipSequence, setClipSequence, flashToast],
+  );
 
   const handleMoveSequenceClip = useCallback(
     (index: number, delta: -1 | 1) => {
@@ -980,12 +1046,17 @@ export default function App() {
     setClipSequence([]);
     setActiveSequenceIndex(0);
     setClipboard(null);
+    setSelectedRange(null);
     flashToast('Restored original clip order');
   }, [setClipSequence, flashToast]);
 
   const handleSplitAtTime = useCallback(
     (rawTime: number) => {
       if (!project) return;
+      if (clipSequence.length > 0) {
+        setClipSequence(splitSequenceAtTime(clipSequence, rawTime));
+        return;
+      }
       const t = Number(rawTime.toFixed(3));
       if (t <= 0.1 || t >= project.duration - 0.1) return;
       const targetIdx = manualSegments.findIndex((s) => t > s.start + 0.1 && t < s.end - 0.1);
@@ -998,16 +1069,25 @@ export default function App() {
       setManualSegments(updated);
       setSelectedSegmentId(right.id);
     },
-    [project, manualSegments, setManualSegments],
+    [project, clipSequence, setClipSequence, manualSegments, setManualSegments],
   );
 
   const handleSplitAtPlayhead = useCallback(() => {
-    handleSplitAtTime(currentTime);
-  }, [handleSplitAtTime, currentTime]);
+    handleSplitAtTime(effectiveTimelineTime);
+  }, [handleSplitAtTime, effectiveTimelineTime]);
 
   const handleDeleteRange = useCallback(
     (range: TimeRange) => {
       if (!project) return;
+      if (clipSequence.length > 0) {
+        const nextSeq = removeSeqRangeFromSequence(clipSequence, range.start, range.end, project.duration);
+        setClipSequence(nextSeq);
+        setActiveSequenceIndex((curr) => Math.max(0, Math.min(nextSeq.length - 1, curr)));
+        setSelectedRange(null);
+        setSelectedSegmentId(null);
+        return;
+      }
+
       const start = naturalSnap
         ? snapEdgeToNaturalBoundary(range.start, 'start', words, silences, project.duration)
         : range.start;
@@ -1025,7 +1105,7 @@ export default function App() {
           : prev,
       );
     },
-    [project, naturalSnap, words, silences, manualSegments, setManualSegments],
+    [project, clipSequence, setClipSequence, naturalSnap, words, silences, manualSegments, setManualSegments],
   );
 
   const handleKeepOnlyRange = useCallback(
@@ -1073,7 +1153,7 @@ export default function App() {
     let nextRange: TimeRange | null = null;
     if (selectedRange && selectedRange.end - selectedRange.start >= 0.1) {
       nextRange = { start: selectedRange.start, end: selectedRange.end };
-    } else if (selectedSegmentId) {
+    } else if (clipSequence.length === 0 && selectedSegmentId) {
       const seg = manualSegments.find((s) => s.id === selectedSegmentId);
       if (seg && seg.end - seg.start >= 0.1) {
         nextRange = { start: seg.start, end: seg.end };
@@ -1081,8 +1161,8 @@ export default function App() {
     }
 
     if (!nextRange) {
-      const start = Number(Math.max(0, currentTime).toFixed(3));
-      const end = Number(Math.min(project.duration, start + 5).toFixed(3));
+      const start = Number(Math.max(0, effectiveTimelineTime).toFixed(3));
+      const end = Number(Math.min(effectiveTimelineDuration, start + 5).toFixed(3));
       if (end - start < 0.1) return;
       nextRange = { start, end };
     }
@@ -1090,12 +1170,33 @@ export default function App() {
     setLoopRange(nextRange);
     setTempSkipRange(null);
     const vid = videoRef.current;
-    if (vid) {
-      vid.currentTime = nextRange.start;
-      vid.play().catch(() => {});
+    if (clipSequence.length > 0) {
+      const hit = sequenceTimeToSource(clipSequence, nextRange.start);
+      if (hit) {
+        setActiveSequenceIndex(hit.index);
+        if (vid) {
+          vid.currentTime = hit.sourceTime;
+          vid.play().catch(() => {});
+        }
+        setCurrentTime(hit.sourceTime);
+      }
+    } else {
+      if (vid) {
+        vid.currentTime = nextRange.start;
+        vid.play().catch(() => {});
+      }
+      setCurrentTime(nextRange.start);
     }
-    setCurrentTime(nextRange.start);
-  }, [project, loopRange, selectedRange, selectedSegmentId, manualSegments, currentTime]);
+  }, [
+    project,
+    loopRange,
+    selectedRange,
+    selectedSegmentId,
+    manualSegments,
+    clipSequence,
+    effectiveTimelineTime,
+    effectiveTimelineDuration,
+  ]);
 
   const handleToggleDeleteSegment = useCallback(
     (segId: string) => {
@@ -1168,7 +1269,7 @@ export default function App() {
             handleCutRange(selectedRange);
             return;
           }
-          if (selectedSegmentId) {
+          if (selectedSegmentId && clipSequence.length === 0) {
             const seg = manualSegments.find((s) => s.id === selectedSegmentId);
             if (seg) {
               e.preventDefault();
@@ -1182,7 +1283,7 @@ export default function App() {
             handleCopyRange(selectedRange);
             return;
           }
-          if (selectedSegmentId) {
+          if (selectedSegmentId && clipSequence.length === 0) {
             const seg = manualSegments.find((s) => s.id === selectedSegmentId);
             if (seg) {
               e.preventDefault();
@@ -1192,7 +1293,7 @@ export default function App() {
           }
         } else if (k === 'v' && clipboard) {
           e.preventDefault();
-          handlePasteAtTime(currentTime);
+          handlePasteAtTime(effectiveTimelineTime);
           return;
         }
       }
@@ -1235,24 +1336,36 @@ export default function App() {
         else vid.pause();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        handleSeek(Math.max(0, currentTime - (e.shiftKey ? 1 : frameStep)));
+        const nextT = Math.max(0, effectiveTimelineTime - (e.shiftKey ? 1 : frameStep));
+        if (clipSequence.length > 0) {
+          const hit = sequenceTimeToSource(clipSequence, nextT);
+          if (hit) handleSelectSequenceClip(hit.index, hit.sourceTime);
+        } else {
+          handleSeek(nextT);
+        }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        handleSeek(Math.min(project.duration, currentTime + (e.shiftKey ? 1 : frameStep)));
+        const nextT = Math.min(effectiveTimelineDuration, effectiveTimelineTime + (e.shiftKey ? 1 : frameStep));
+        if (clipSequence.length > 0) {
+          const hit = sequenceTimeToSource(clipSequence, nextT);
+          if (hit) handleSelectSequenceClip(hit.index, hit.sourceTime);
+        } else {
+          handleSeek(nextT);
+        }
       } else if (e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleSplitAtPlayhead();
       } else if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
-        const t = Number(currentTime.toFixed(3));
+        const t = Number(effectiveTimelineTime.toFixed(3));
         setSelectedRange((prev) =>
           prev && t < prev.end - 0.1
             ? { start: t, end: prev.end }
-            : { start: t, end: Math.min(project.duration, Number((t + 2).toFixed(3))) },
+            : { start: t, end: Math.min(effectiveTimelineDuration, Number((t + 2).toFixed(3))) },
         );
       } else if (e.key.toLowerCase() === 'o') {
         e.preventDefault();
-        const t = Number(currentTime.toFixed(3));
+        const t = Number(effectiveTimelineTime.toFixed(3));
         setSelectedRange((prev) =>
           prev && t > prev.start + 0.1
             ? { start: prev.start, end: t }
@@ -1262,7 +1375,7 @@ export default function App() {
         if (selectedRange) {
           e.preventDefault();
           handleDeleteRange(selectedRange);
-        } else if (selectedSegmentId) {
+        } else if (selectedSegmentId && clipSequence.length === 0) {
           e.preventDefault();
           handleToggleDeleteSegment(selectedSegmentId);
         }
@@ -1275,19 +1388,33 @@ export default function App() {
         e.preventDefault();
         setLoopPlayback((v) => !v);
       } else if (e.key.toLowerCase() === 'j') {
-        handleSeek(Math.max(0, currentTime - 5));
+        const nextT = Math.max(0, effectiveTimelineTime - 5);
+        if (clipSequence.length > 0) {
+          const hit = sequenceTimeToSource(clipSequence, nextT);
+          if (hit) handleSelectSequenceClip(hit.index, hit.sourceTime);
+        } else {
+          handleSeek(nextT);
+        }
       } else if (e.key.toLowerCase() === 'l') {
-        handleSeek(Math.min(project.duration, currentTime + 5));
+        const nextT = Math.min(effectiveTimelineDuration, effectiveTimelineTime + 5);
+        if (clipSequence.length > 0) {
+          const hit = sequenceTimeToSource(clipSequence, nextT);
+          if (hit) handleSelectSequenceClip(hit.index, hit.sourceTime);
+        } else {
+          handleSeek(nextT);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     project,
-    currentTime,
+    effectiveTimelineTime,
+    effectiveTimelineDuration,
     selectedRange,
     selectedSegmentId,
     manualSegments,
+    clipSequence,
     clipboard,
     wbPickMode,
     zoomPickMode,
@@ -1296,6 +1423,7 @@ export default function App() {
     showDictionaryModal,
     showBeforeAfterModal,
     handleSeek,
+    handleSelectSequenceClip,
     handleSplitAtPlayhead,
     handleDeleteRange,
     handleToggleDeleteSegment,
@@ -2236,7 +2364,7 @@ export default function App() {
                 isHdr={Boolean(project?.is_hdr)}
                 duration={project?.duration || 0}
                 currentTime={currentTime}
-                selectedRange={selectedRange}
+                selectedRange={clipSequence.length === 0 ? selectedRange : null}
                 hardwareEncoder={health?.hardware_encoder || null}
                 adjustments={adjustments}
                 reframeKeyframes={reframeKeyframes}
@@ -2314,11 +2442,11 @@ export default function App() {
             clipSequence={clipSequence}
             activeIndex={activeSequenceIndex}
             clipboard={clipboard}
-            currentTime={currentTime}
+            currentTime={effectiveTimelineTime}
             onSelectClip={handleSelectSequenceClip}
             onMoveClip={handleMoveSequenceClip}
             onRemoveClip={handleRemoveSequenceClip}
-            onPasteAtPlayhead={() => handlePasteAtTime(currentTime)}
+            onPasteAtPlayhead={() => handlePasteAtTime(effectiveTimelineTime)}
             onClearClipboard={() => setClipboard(null)}
             onResetSequence={handleResetSequence}
           />
@@ -2329,6 +2457,8 @@ export default function App() {
             selectedSegmentId={selectedSegmentId}
             selectedRange={selectedRange}
             clipboard={clipboard}
+            clipSequence={clipSequence}
+            activeSequenceIndex={activeSequenceIndex}
             naturalSnap={naturalSnap}
             rippleView={rippleView}
             cutRanges={cutRanges}
@@ -2338,6 +2468,7 @@ export default function App() {
             removalRegions={removalRegions}
             splitParts={splitParts}
             onSeek={handleSeek}
+            onSeekSequence={handleSelectSequenceClip}
             onSelectSegment={setSelectedSegmentId}
             onChangeSelectedRange={setSelectedRange}
             onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
