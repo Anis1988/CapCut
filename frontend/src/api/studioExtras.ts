@@ -129,6 +129,7 @@ export type StitchTransition =
   | 'circleopen';
 
 export type StitchOrientation = 'auto' | '9:16' | '16:9' | '1:1';
+export type StitchTrimFocus = 'smart' | 'middle' | 'start' | 'end';
 
 export type RevealMode = 'wipe_lr' | 'wipe_bounce' | 'split_lr';
 export type RevealAspectRatio = '9:16' | '16:9' | '1:1' | '4:5';
@@ -651,6 +652,9 @@ export function startStitchJob(
     orientation: StitchOrientation;
     resolution: ResolutionOption;
     projectName: string;
+    clipDuration?: number | null;
+    trimFocus?: StitchTrimFocus;
+    muteClips?: boolean;
   },
   onUploadProgress?: (pct: number) => void,
 ): Promise<{ job_id: string }> {
@@ -664,6 +668,15 @@ export function startStitchJob(
     form.append('orientation', payload.orientation);
     form.append('resolution', payload.resolution);
     form.append('project_name', payload.projectName);
+    if (payload.clipDuration && payload.clipDuration > 0.05) {
+      form.append('clip_duration', String(payload.clipDuration));
+    }
+    if (payload.trimFocus) {
+      form.append('trim_focus', payload.trimFocus);
+    }
+    if (payload.muteClips) {
+      form.append('mute_clips', 'true');
+    }
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/projects/jobs/stitch');

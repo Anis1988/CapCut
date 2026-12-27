@@ -103,7 +103,7 @@ CUSTOM_DICTIONARY_FILE = STORAGE_DIR / "custom_dictionary.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="4.9.0")
+app = FastAPI(title="CapCut Studio API", version="5.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -924,6 +924,9 @@ def start_stitch_project_job(
     orientation: str = Form("auto"),
     resolution: str = Form("source"),
     project_name: str = Form("Stitched_Video"),
+    clip_duration: float = Form(0.0),
+    trim_focus: str = Form("smart"),
+    mute_clips: bool = Form(False),
 ) -> dict:
     if len(files) < 2:
         raise HTTPException(status_code=400, detail="Please select at least 2 video clips to stitch.")
@@ -948,6 +951,8 @@ def start_stitch_project_job(
     safe_title = "".join(c if c.isalnum() or c in ("-", "_", " ") else "_" for c in project_name).strip()
     display_name = f"{safe_title or 'Stitched_Video'}.mp4"
     stitched_path = proj_dir / "source.mp4"
+    fixed_dur = float(clip_duration) if clip_duration and float(clip_duration) > 0.05 else None
+    safe_focus = trim_focus if trim_focus in ("smart", "middle", "start", "end") else "smart"
 
     def _run(job_id: str) -> dict:
         try:
@@ -958,6 +963,9 @@ def start_stitch_project_job(
                 transition_duration=transition_duration,
                 orientation=orientation,
                 resolution=resolution,
+                clip_duration=fixed_dur,
+                trim_focus=safe_focus,
+                mute_clips=bool(mute_clips),
                 job_id=job_id,
             )
             job_manager.update(
@@ -974,7 +982,12 @@ def start_stitch_project_job(
         finally:
             shutil.rmtree(clips_dir, ignore_errors=True)
 
-    rec = job_manager.launch("stitch", f"Stitching {len(clip_paths)} clips", _run)
+    stage_title = (
+        f"Creating {len(clip_paths)}×{fixed_dur:.1f}s montage"
+        if fixed_dur is not None
+        else f"Stitching {len(clip_paths)} clips"
+    )
+    rec = job_manager.launch("stitch", stage_title, _run)
     return {"job_id": rec.job_id}
 
 
