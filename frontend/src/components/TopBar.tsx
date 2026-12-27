@@ -9,6 +9,7 @@ import {
   Film,
   FolderOpen,
   Layers,
+  LayoutGrid,
   Palette,
   Redo2,
   Scissors,
@@ -36,6 +37,7 @@ interface TopBarProps {
   onApplyMaxQuality: () => void;
   onOpenProjects: () => void;
   onOpenStitch: () => void;
+  onOpenTemplates: () => void;
   onOpenBeforeAfter: () => void;
   onOpenStyles: () => void;
   onOpenDictionary: () => void;
@@ -69,6 +71,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onApplyMaxQuality,
   onOpenProjects,
   onOpenStitch,
+  onOpenTemplates,
   onOpenBeforeAfter,
   onOpenStyles,
   onOpenDictionary,
@@ -82,15 +85,17 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="h-14 shrink-0 border-b border-studio-border bg-studio-panel px-3 flex items-center justify-between gap-2 select-none">
-      {/* Left: Brand, Projects, Stitch, Before/After, Styles, Vocab, Guide */}
+      {/* Left: Brand, Projects, Templates, Stitch, Before/After, Styles, Vocab, Guide */}
       <div className="flex items-center gap-1.5 min-w-0">
         <div className="flex items-center gap-2 shrink-0 mr-0.5">
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-teal-500 flex items-center justify-center text-zinc-950 font-bold shadow-sm">
             <Scissors className="w-4 h-4 stroke-[2.5]" />
           </div>
-          <div className="leading-tight hidden sm:block">
-            <div className="text-sm font-semibold tracking-tight text-white">CapCut Studio</div>
-            <div className="text-[10px] text-zinc-400 flex items-center gap-1">
+          <div className="hidden sm:block">
+            <div className="text-sm font-semibold tracking-tight text-white leading-none">
+              CapCut Studio
+            </div>
+            <div className="text-[10px] text-zinc-400 mt-0.5 flex items-center gap-1">
               {health?.hardware_encoder ? (
                 <>
                   <Zap className="w-2.5 h-2.5 text-emerald-400" />
@@ -101,7 +106,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               ) : (
                 <>
                   <Cpu className="w-2.5 h-2.5 text-zinc-500" />
-                  <span>Local Studio</span>
+                  <span>Local AI</span>
                 </>
               )}
             </div>
@@ -118,11 +123,20 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         <button
-          onClick={onOpenStitch}
-          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-cyan-200 border border-cyan-500/35 transition shrink-0"
-          title="Combine multiple iPhone clips into one timeline with transitions"
+          onClick={onOpenTemplates}
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-gradient-to-r from-cyan-500/15 to-fuchsia-500/15 hover:from-cyan-500/25 hover:to-fuchsia-500/25 text-cyan-200 border border-cyan-400/40 transition shrink-0"
+          title="Top 10 CapCut Video Templates — apply viral looks, FX & captions in 1 click"
         >
-          <Layers className="w-3.5 h-3.5 text-cyan-400" />
+          <LayoutGrid className="w-3.5 h-3.5 text-cyan-300" />
+          <span className="hidden md:inline">Templates</span>
+        </button>
+
+        <button
+          onClick={onOpenStitch}
+          className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-amber-200 border border-amber-500/35 transition shrink-0"
+          title="1-Sec Product Video Montage or Multi-Clip Stitcher"
+        >
+          <Layers className="w-3.5 h-3.5 text-amber-400" />
           <span className="hidden md:inline">Stitch</span>
         </button>
 
@@ -132,7 +146,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="Create a Before & After animated slider wipe or side-by-side reveal"
         >
           <SplitSquareHorizontal className="w-3.5 h-3.5 text-fuchsia-400" />
-          <span className="hidden md:inline">Before/After</span>
+          <span className="hidden lg:inline">Before/After</span>
         </button>
 
         <button
@@ -141,7 +155,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="One-click Makeup & Nursing styles or save your own preset"
         >
           <Palette className="w-3.5 h-3.5 text-fuchsia-400" />
-          <span className="hidden lg:inline">Styles</span>
+          <span className="hidden xl:inline">Styles</span>
         </button>
 
         <button
@@ -150,7 +164,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="Custom Makeup Brands & Nursing/NCLEX Spell-Boost Dictionary"
         >
           <BookA className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="hidden xl:inline">Vocab</span>
+          <span className="hidden 2xl:inline">Vocab</span>
         </button>
 
         <button
@@ -159,7 +173,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="Open the simple plain-English feature guide"
         >
           <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-          <span className="hidden lg:inline">Guide</span>
+          <span className="hidden 2xl:inline">Guide</span>
         </button>
 
         {project && (
@@ -196,9 +210,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 key={r.value}
                 onClick={() => onAspectRatioChange(r.value)}
-                className={`px-2 py-1 text-[11px] rounded-md font-medium transition ${
+                className={`px-2 py-1 rounded-md text-[11px] font-medium transition ${
                   aspectRatio === r.value
-                    ? 'bg-studio-elevated text-cyan-400 border border-cyan-500/40'
+                    ? 'bg-cyan-400/20 text-cyan-300 border border-cyan-400/40'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -209,15 +223,15 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <button
             onClick={onToggleSafeZone}
-            title="Toggle TikTok / Reels / Shorts Safe-Zone Guide"
+            title="Show TikTok / Reels / Shorts UI safe-zone danger overlay"
             className={`px-2 py-1.5 rounded-lg text-[11px] font-medium border flex items-center gap-1 transition ${
               showSafeZone
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/45'
                 : 'bg-studio-bg text-zinc-400 border-studio-border hover:text-zinc-200'
             }`}
           >
             <Shield className="w-3.5 h-3.5" />
-            Safe Zone
+            Safe
           </button>
 
           <button
@@ -230,12 +244,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             }`}
           >
             <Crown className="w-3.5 h-3.5 text-amber-400" />
-            {isMaxQuality ? 'Max Quality: ON' : 'Max Quality'}
+            {isMaxQuality ? 'Max: ON' : 'Max'}
           </button>
         </div>
       )}
 
-      {/* Right: Undo/Redo, New, Export */}
+      {/* Right: Undo/Redo, New Video & Export */}
       <div className="flex items-center gap-1.5 shrink-0">
         {project && (
           <>
@@ -244,7 +258,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 onClick={onUndo}
                 disabled={!canUndo}
                 title="Undo (Cmd/Ctrl+Z)"
-                className="p-2 rounded-lg text-zinc-300 hover:bg-studio-elevated disabled:opacity-30 disabled:pointer-events-none transition"
+                className="p-1.5 rounded-lg text-zinc-300 hover:bg-studio-elevated disabled:opacity-30 transition"
               >
                 <Undo2 className="w-4 h-4" />
               </button>
@@ -252,20 +266,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 onClick={onRedo}
                 disabled={!canRedo}
                 title="Redo (Cmd/Ctrl+Shift+Z)"
-                className="p-2 rounded-lg text-zinc-300 hover:bg-studio-elevated disabled:opacity-30 disabled:pointer-events-none transition"
+                className="p-1.5 rounded-lg text-zinc-300 hover:bg-studio-elevated disabled:opacity-30 transition"
               >
                 <Redo2 className="w-4 h-4" />
               </button>
             </div>
-
             <button
               onClick={onNewUpload}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-studio-elevated hover:bg-zinc-800 text-zinc-200 border border-studio-border transition"
+              title="Back to Upload Page"
             >
               <Upload className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">New</span>
             </button>
-
             <button
               onClick={onOpenExport}
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-400 hover:bg-cyan-300 text-zinc-950 transition shadow-sm"

@@ -8,6 +8,7 @@ import {
   Gauge,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Loader2,
   MoveRight,
   Pause,
@@ -18,11 +19,11 @@ import {
   Rewind,
   Scissors,
   Sparkles,
-  Subtitles,
   UploadCloud,
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ClipSequenceItem,
@@ -73,6 +74,7 @@ interface VideoPreviewProps {
   uploading: boolean;
   uploadProgress: number;
   rebuildingPreview: boolean;
+  pendingTemplateName?: string | null;
   currentTime: number;
   isPlaying: boolean;
   loopPlayback: boolean;
@@ -105,14 +107,16 @@ interface VideoPreviewProps {
   onAddRemovalRegion: (points: NormPoint[]) => void;
   onClearRemovalPreview: () => void;
   onClearTempSkipRange: () => void;
+  onClearPendingTemplate?: () => void;
   onExitEraseDrawMode: () => void;
   onPickZoomPoint: (pt: NormPoint) => void;
   onExitZoomPickMode: () => void;
   onPickWhiteBalance: (wb: WhiteBalanceSettings) => void;
   onExitWbPickMode: () => void;
   onUploadFile: (file: File) => void;
-  onStitchFiles: (files: File[]) => void;
-  onOpenStitchModal: () => void;
+  onStitchFiles: (files: File[], mode?: 'full' | 'montage') => void;
+  onOpenStitchModal: (mode?: 'full' | 'montage') => void;
+  onOpenTemplatesModal: () => void;
   onRebuildPreview: () => void;
   onTimeUpdate: (time: number) => void;
   onPlayStateChange: (playing: boolean) => void;
@@ -180,6 +184,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   uploading,
   uploadProgress,
   rebuildingPreview,
+  pendingTemplateName,
   currentTime,
   isPlaying,
   loopPlayback,
@@ -212,6 +217,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onAddRemovalRegion,
   onClearRemovalPreview,
   onClearTempSkipRange,
+  onClearPendingTemplate,
   onExitEraseDrawMode,
   onPickZoomPoint,
   onExitZoomPickMode,
@@ -220,6 +226,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onUploadFile,
   onStitchFiles,
   onOpenStitchModal,
+  onOpenTemplatesModal,
   onRebuildPreview,
   onTimeUpdate,
   onPlayStateChange,
@@ -237,10 +244,11 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   const activeSeqIdxRef = useRef(activeSequenceIndex);
   activeSeqIdxRef.current = activeSequenceIndex;
 
-  // Prevents stale HTML5 timeupdate events right after a sequence jump from skipping the next clip
   const seqSeekLockRef = useRef<{ target: number; until: number } | null>(null);
 
   const [dragOver, setDragOver] = useState(false);
+  const [montageDragOver, setMontageDragOver] = useState(false);
+  const [stitchDragOver, setStitchDragOver] = useState(false);
   const [muted, setMuted] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [photoDropTip, setPhotoDropTip] = useState<{
@@ -436,7 +444,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
       }
     }
 
-    // Sequenced playback across Cut/Copy/Paste rearranged clips
     if (hasCustomSequence && !vid.paused && !tempSkipRange) {
       const step = resolveSequencedPlaybackStep(
         clipSequence,
@@ -481,7 +488,6 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     onTimeUpdate(t);
   };
 
-  // High-frequency 40ms tick while playing a custom sequence so clip boundaries switch cleanly
   const evaluateTickRef = useRef(evaluatePlaybackTick);
   evaluateTickRef.current = evaluatePlaybackTick;
 
@@ -733,7 +739,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     );
   }, [removalRegions, currentTime]);
 
-  const handleIncomingFiles = (files: File[]) => {
+  const handleIncomingFiles = (files: File[], preferredMultiMode: 'full' | 'montage' = 'full') => {
     if (files.length === 0) {
       setPhotoDropTip({ filename: 'Apple Photos item', isPhoto: true });
       return;
@@ -751,8 +757,8 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }
 
     setPhotoDropTip(null);
-    if (videoFiles.length >= 2) {
-      onStitchFiles(videoFiles);
+    if (videoFiles.length >= 2 || preferredMultiMode === 'montage') {
+      onStitchFiles(videoFiles, preferredMultiMode);
     } else {
       onUploadFile(videoFiles[0]);
     }
@@ -762,7 +768,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     e.preventDefault();
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files || []);
-    handleIncomingFiles(files);
+    handleIncomingFiles(files, 'full');
   };
 
   const isVerticalFrame = frameDimensions.height > frameDimensions.width;
@@ -778,128 +784,226 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
           className="hidden"
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
-            if (files.length > 0) handleIncomingFiles(files);
+            if (files.length > 0) handleIncomingFiles(files, 'full');
             e.target.value = '';
           }}
         />
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
-          onClick={() => !uploading && fileInputRef.current?.click()}
-          className={`w-full max-w-xl rounded-2xl border-2 border-dashed p-8 sm:p-10 text-center cursor-pointer transition ${
-            dragOver
-              ? 'border-cyan-400 bg-cyan-400/10'
-              : 'border-studio-border bg-studio-panel/80 hover:border-zinc-600'
-          }`}
-        >
-          {uploading ? (
-            <div className="flex flex-col items-center gap-3 py-6">
-              <Loader2 className="w-10 h-10 text-cyan-400 animate-spin" />
-              <div className="text-base font-medium text-white">
-                {uploadProgress < 100
-                  ? `Uploading video... ${uploadProgress}%`
-                  : 'Preparing Chrome & Safari preview, waveform & thumbnails...'}
+
+        <div className="w-full max-w-2xl space-y-4">
+          {pendingTemplateName && (
+            <div className="px-4 py-2.5 rounded-xl bg-fuchsia-500/15 border border-fuchsia-400/45 flex items-center justify-between gap-2 text-xs text-fuchsia-100">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-fuchsia-300 shrink-0" />
+                <span className="truncate">
+                  Template selected: <strong>{pendingTemplateName}</strong> — upload or stitch clips below to apply automatically.
+                </span>
               </div>
-              <div className="w-64 h-2 rounded-full bg-studio-bg overflow-hidden border border-studio-border">
-                <div
-                  style={{ width: `${Math.max(4, uploadProgress)}%` }}
-                  className="h-full bg-cyan-400 transition-all duration-150"
-                />
+              {onClearPendingTemplate && (
+                <button
+                  onClick={onClearPendingTemplate}
+                  className="text-fuchsia-300 hover:text-white p-0.5 shrink-0"
+                  title="Clear selected template"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {photoDropTip && (
+            <div className="w-full p-3.5 rounded-xl bg-amber-500/10 border border-amber-400/50 text-left space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                  <ImageIcon className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    {photoDropTip.isPhoto
+                      ? `That's a photo, not a video (${photoDropTip.filename})`
+                      : `Unsupported file (${photoDropTip.filename})`}
+                  </span>
+                </div>
+                <button
+                  onClick={() => setPhotoDropTip(null)}
+                  aria-label="Dismiss tip"
+                  className="text-amber-300/80 hover:text-white p-0.5"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-zinc-200 leading-relaxed">
+                Dragging a clip straight from <strong>Apple Photos</strong> sends its cover photo (<code>.jpeg</code>) instead of the real video.
+              </p>
+              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1.5 transition"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Browse Photos → Videos
+                </button>
+                <span className="text-[10px] text-zinc-400">
+                  Or drag the video to Desktop first, then drop the <code>.MOV</code> here.
+                </span>
               </div>
             </div>
-          ) : (
-            <div className="flex flex-col items-center gap-4">
-              {photoDropTip && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  className="w-full p-3.5 rounded-xl bg-amber-500/10 border border-amber-400/50 text-left space-y-2 cursor-default"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-                      <ImageIcon className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        {photoDropTip.isPhoto
-                          ? `That's a photo, not a video (${photoDropTip.filename})`
-                          : `Unsupported file (${photoDropTip.filename})`}
-                      </span>
-                    </div>
-                    <button
-                      onClick={() => setPhotoDropTip(null)}
-                      aria-label="Dismiss tip"
-                      className="text-amber-300/80 hover:text-white p-0.5"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-zinc-200 leading-relaxed">
-                    Dragging a clip straight from <strong>Apple Photos</strong> sends its cover photo (<code>.jpeg</code>) instead of the real video.
+          )}
+
+          {/* 1. Primary Normal Drop Zone */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={handleDrop}
+            onClick={() => !uploading && fileInputRef.current?.click()}
+            className={`w-full rounded-2xl border-2 border-dashed p-8 text-center cursor-pointer transition ${
+              dragOver
+                ? 'border-cyan-400 bg-cyan-400/10'
+                : 'border-studio-border bg-studio-panel/85 hover:border-cyan-400/50'
+            }`}
+          >
+            {uploading ? (
+              <div className="flex flex-col items-center gap-3 py-4">
+                <Loader2 className="w-10 h-10 text-cyan-400 animate-spin" />
+                <div className="text-base font-medium text-white">
+                  {uploadProgress < 100
+                    ? `Uploading video... ${uploadProgress}%`
+                    : 'Preparing Chrome & Safari preview, waveform & thumbnails...'}
+                </div>
+                <div className="w-64 h-2 rounded-full bg-studio-bg overflow-hidden border border-studio-border">
+                  <div
+                    style={{ width: `${Math.max(4, uploadProgress)}%` }}
+                    className="h-full bg-cyan-400 transition-all duration-150"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-3">
+                <div className="w-14 h-14 rounded-2xl bg-cyan-400/10 border border-cyan-400/35 flex items-center justify-center text-cyan-400">
+                  <UploadCloud className="w-7 h-7" />
+                </div>
+                <div>
+                  <h2 className="text-lg font-semibold text-white">
+                    Drop a Video Here — or Click to Browse
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    MP4, MOV, MKV, WebM · 100% local &amp; watermark-free on Apple Silicon
                   </p>
-                  <ul className="text-[11px] text-zinc-300 space-y-1 list-disc pl-4">
-                    <li>
-                      <strong>Fastest:</strong> Click <strong>Browse Photos → Videos</strong> below, then pick <strong>Media → Photos → Videos</strong> in the left sidebar.
-                    </li>
-                    <li>
-                      <strong>Or:</strong> Drag the video from Apple Photos onto your <strong>Desktop</strong> first, then drop that <code>.MOV</code> file here.
-                    </li>
-                  </ul>
-                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-                    <button
-                      onClick={() => fileInputRef.current?.click()}
-                      className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1.5 transition"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      Browse Photos → Videos
-                    </button>
-                    <span className="text-[10px] text-zinc-400">
-                      For photos: use <strong>Before/After</strong> or <strong>Adjust → PiP</strong>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 2. Clean 3-Card Mode Selector (1-Sec Video, Multi-Clip Stitcher, CapCut Templates) */}
+          {!uploading && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Featured: 1-Sec Product Video */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMontageDragOver(true);
+                }}
+                onDragLeave={() => setMontageDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMontageDragOver(false);
+                  handleIncomingFiles(Array.from(e.dataTransfer.files || []), 'montage');
+                }}
+                onClick={() => onOpenStitchModal('montage')}
+                className={`p-4 rounded-2xl border text-left cursor-pointer transition flex flex-col justify-between gap-3 ${
+                  montageDragOver
+                    ? 'border-amber-400 bg-amber-400/15 ring-2 ring-amber-400/40'
+                    : 'border-amber-400/45 bg-gradient-to-br from-amber-500/10 via-studio-panel to-studio-panel hover:border-amber-400 hover:bg-amber-500/15'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center text-amber-300">
+                      <Zap className="w-4 h-4" />
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] font-bold">
+                      10 clips → 10s
                     </span>
                   </div>
+                  <div>
+                    <div className="text-sm font-semibold text-white">1-Sec Product Video</div>
+                    <p className="text-[11px] text-zinc-400 leading-relaxed mt-1">
+                      Drop multiple 3s–5s product clips &amp; auto-trim every clip to its clearest 1-second shot.
+                    </p>
+                  </div>
                 </div>
-              )}
+                <div className="text-[11px] font-semibold text-amber-300">
+                  Select or Drop Clips →
+                </div>
+              </div>
 
-              <div className="w-14 h-14 rounded-2xl bg-cyan-400/10 border border-cyan-400/30 flex items-center justify-center text-cyan-400">
-                <UploadCloud className="w-7 h-7" />
-              </div>
-              <div>
-                <h2 className="text-lg font-semibold text-white">Drop 1 video — or multiple iPhone clips to stitch</h2>
-                <p className="text-sm text-zinc-400 mt-1">
-                  MP4, MOV, MKV, WebM — GPU-accelerated local FFmpeg, frei0r, Whisper &amp; OpenCV
-                </p>
-              </div>
-              <button
-                onClick={(e) => {
+              {/* Multi-Clip Stitcher */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
                   e.stopPropagation();
-                  onOpenStitchModal();
+                  setStitchDragOver(true);
                 }}
-                className="px-4 py-2 rounded-lg bg-cyan-400/15 hover:bg-cyan-400/25 text-cyan-200 border border-cyan-400/40 text-xs font-semibold flex items-center gap-1.5 transition"
+                onDragLeave={() => setStitchDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setStitchDragOver(false);
+                  handleIncomingFiles(Array.from(e.dataTransfer.files || []), 'full');
+                }}
+                onClick={() => onOpenStitchModal('full')}
+                className={`p-4 rounded-2xl border text-left cursor-pointer transition flex flex-col justify-between gap-3 ${
+                  stitchDragOver
+                    ? 'border-cyan-400 bg-cyan-400/15 ring-2 ring-cyan-400/40'
+                    : 'border-cyan-400/35 bg-gradient-to-br from-cyan-500/10 via-studio-panel to-studio-panel hover:border-cyan-400 hover:bg-cyan-500/15'
+                }`}
               >
-                <Layers className="w-3.5 h-3.5" />
-                Open Multi-Clip Stitcher (Combine Clips + Transitions)
-              </button>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full pt-2 text-left">
-                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
-                  <Sparkles className="w-4 h-4 text-amber-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Auto-Cut &amp; Retakes</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Fillers, silences &amp; retakes</div>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="w-9 h-9 rounded-xl bg-cyan-400/15 border border-cyan-400/35 flex items-center justify-center text-cyan-300">
+                      <Layers className="w-4 h-4" />
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-400/15 border border-cyan-400/35 text-cyan-200 text-[10px] font-semibold">
+                      Full Length
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-white">Multi-Clip Stitcher</div>
+                    <p className="text-[11px] text-zinc-400 leading-relaxed mt-1">
+                      Combine full iPhone clips in order with smooth dissolves, slides, or wipes.
+                    </p>
+                  </div>
                 </div>
-                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
-                  <Subtitles className="w-4 h-4 text-cyan-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Auto-Subtitles</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Karaoke &amp; Hormozi captions</div>
+                <div className="text-[11px] font-semibold text-cyan-300">
+                  Open Stitcher →
                 </div>
-                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
-                  <Scissors className="w-4 h-4 text-emerald-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Cut, Copy &amp; Zoom</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Lossless reorder &amp; PiP</div>
+              </div>
+
+              {/* CapCut Top 10 Templates */}
+              <div
+                onClick={onOpenTemplatesModal}
+                className="p-4 rounded-2xl border border-fuchsia-400/35 bg-gradient-to-br from-fuchsia-500/10 via-studio-panel to-studio-panel hover:border-fuchsia-400 hover:bg-fuchsia-500/15 text-left cursor-pointer transition flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="w-9 h-9 rounded-xl bg-fuchsia-400/15 border border-fuchsia-400/35 flex items-center justify-center text-fuchsia-300">
+                      <LayoutGrid className="w-4 h-4" />
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-fuchsia-400/15 border border-fuchsia-400/35 text-fuchsia-200 text-[10px] font-semibold">
+                      Top 10
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold text-white">CapCut Templates</div>
+                    <p className="text-[11px] text-zinc-400 leading-relaxed mt-1">
+                      Pick from the 10 most-used viral styles — Beat Sync, Product, GRWM, Film &amp; VHS.
+                    </p>
+                  </div>
                 </div>
-                <div className="p-2.5 rounded-xl bg-studio-bg border border-studio-border">
-                  <Eraser className="w-4 h-4 text-rose-400 mb-1" />
-                  <div className="text-xs font-medium text-zinc-200">Object Eraser</div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Circle &amp; remove any object</div>
+                <div className="text-[11px] font-semibold text-fuchsia-300">
+                  Browse 10 Templates →
                 </div>
               </div>
             </div>
