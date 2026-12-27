@@ -56,6 +56,7 @@ import {
 import { AdjustTab } from './components/AdjustTab';
 import { AudioTab } from './components/AudioTab';
 import { BeforeAfterModal } from './components/BeforeAfterModal';
+import { CapCutTemplatesModal } from './components/CapCutTemplatesModal';
 import { ClipSequenceTrack } from './components/ClipSequenceTrack';
 import { DictionaryModal } from './components/DictionaryModal';
 import { ExportModal } from './components/ExportModal';
@@ -68,12 +69,13 @@ import { ObjectEraseTab } from './components/ObjectEraseTab';
 import { RecentProjectsDrawer } from './components/RecentProjectsDrawer';
 import { SmartCutTab } from './components/SmartCutTab';
 import { SplitTab } from './components/SplitTab';
-import { StitchModal } from './components/StitchModal';
+import { StitchModal, StitchMode } from './components/StitchModal';
 import { StylePresetsModal } from './components/StylePresetsModal';
 import { SubtitlesTab } from './components/SubtitlesTab';
 import { Timeline } from './components/Timeline';
 import { TopBar } from './components/TopBar';
 import { VideoPreview } from './components/VideoPreview';
+import { CapCutTemplate } from './data/capcutTemplates';
 import { useEditorStore } from './store/useEditorStore';
 import {
   AsrEngine,
@@ -204,7 +206,12 @@ export default function App() {
 
   const [showProjectsDrawer, setShowProjectsDrawer] = useState(false);
   const [showStitchModal, setShowStitchModal] = useState(false);
+  const [stitchMode, setStitchMode] = useState<StitchMode>('full');
+  const [stitchClipDuration, setStitchClipDuration] = useState<number>(1.0);
   const [pendingStitchFiles, setPendingStitchFiles] = useState<File[]>([]);
+  const [showTemplatesModal, setShowTemplatesModal] = useState(false);
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null);
+  const [pendingTemplate, setPendingTemplate] = useState<CapCutTemplate | null>(null);
   const [showBeforeAfterModal, setShowBeforeAfterModal] = useState(false);
   const [showStylesModal, setShowStylesModal] = useState(false);
   const [showDictionaryModal, setShowDictionaryModal] = useState(false);
@@ -353,6 +360,7 @@ export default function App() {
       pipOverlays,
       loopPlayback,
       loopRange,
+      activeTemplateId,
       detectedLanguage,
       engineUsed,
       vadUsed,
@@ -390,6 +398,7 @@ export default function App() {
       pipOverlays,
       loopPlayback,
       loopRange,
+      activeTemplateId,
       detectedLanguage,
       engineUsed,
       vadUsed,
@@ -617,6 +626,71 @@ export default function App() {
     audio,
     subtitleStyle.animate_pop,
   ]);
+
+  const handleApplyCapCutTemplate = useCallback(
+    (tpl: CapCutTemplate, targetDurationOverride?: number) => {
+      const nextCodec =
+        tpl.adjustments.video_codec === 'hevc_10bit' && !health?.hevc_encoder
+          ? 'h264'
+          : tpl.adjustments.video_codec;
+
+      setAdjustments((prev) => ({
+        ...prev,
+        ...tpl.adjustments,
+        ...(nextCodec ? { video_codec: nextCodec } : {}),
+        use_hardware_encoding: Boolean(health?.hardware_encoder || health?.hevc_encoder),
+      }));
+
+      setSubtitleStyle((prev) => {
+        const merged = { ...prev, ...tpl.subtitleStyle };
+        if (
+          words.length > 0 &&
+          tpl.subtitleStyle.max_words_per_line &&
+          tpl.subtitleStyle.max_words_per_line !== prev.max_words_per_line
+        ) {
+          setSubtitles(rebuildSubtitleCuesFromWords(words, merged.max_words_per_line));
+        }
+        return merged;
+      });
+
+      setAudio((prev) => {
+        const {
+          music_filename: _ignoreFile,
+          music_original_name: _ignoreOrig,
+          ...safeAudioPatch
+        } = tpl.audio;
+        return {
+          ...prev,
+          ...safeAudioPatch,
+          denoise_mode:
+            safeAudioPatch.denoise_mode ||
+            (health?.deepfilternet ? 'neural' : health?.noisereduce ? 'studio' : 'ffmpeg'),
+        };
+      });
+
+      setWhiteBalance(tpl.whiteBalance || DEFAULT_WHITE_BALANCE);
+
+      const dur = targetDurationOverride ?? project?.duration ?? 0;
+      const mappedFx: StudioEffectItem[] = (tpl.studioEffects || []).map((fx, idx) => ({
+        ...fx,
+        id: `tplfx_${tpl.id}_${idx}_${Date.now()}`,
+        start: 0,
+        end: dur > 0 ? Number(dur.toFixed(2)) : 0,
+      }));
+
+      setVideoFx((prev) => ({
+        makeup: { ...DEFAULT_VIDEO_FX.makeup, ...(tpl.videoFx?.makeup || {}) },
+        background: { ...DEFAULT_VIDEO_FX.background, ...(tpl.videoFx?.background || {}) },
+        particles: { ...DEFAULT_VIDEO_FX.particles, ...(tpl.videoFx?.particles || {}) },
+        studio_effects: mappedFx.length > 0 ? mappedFx : [],
+      }));
+      setFxPreviewUrl(null);
+      setShowSafeZone(Boolean(tpl.showSafeZone));
+      setActiveTemplateId(tpl.id);
+      flashToast(`Applied CapCut Template: ${tpl.name}`);
+    },
+    [health, project?.duration, words, setSubtitles, flashToast],
+  );
 
   const handleApplyStylePreset = useCallback(
     (preset: StylePreset) => {
@@ -1339,6 +1413,10 @@ export default function App() {
           setRepickingZoomId(null);
           return;
         }
+        if (showTemplatesModal) {
+          setShowTemplatesModal(false);
+          return;
+        }
         if (showGuideModal) {
           setShowGuideModal(false);
           return;
@@ -1449,6 +1527,7 @@ export default function App() {
     clipboard,
     wbPickMode,
     zoomPickMode,
+    showTemplatesModal,
     showGuideModal,
     showStylesModal,
     showDictionaryModal,
@@ -1471,6 +1550,7 @@ export default function App() {
     setIsPlaying(false);
     setLoopPlayback(false);
     setLoopRange(null);
+    setActiveTemplateId(null);
     preMaxQualityRef.current = null;
     resetEditable(meta.duration);
     useEditorStore.temporal.getState().clear();
@@ -1515,6 +1595,11 @@ export default function App() {
     try {
       const meta = await uploadVideo(file, (pct) => setUploadProgress(pct));
       resetWorkspaceForMeta(meta);
+      if (pendingTemplate) {
+        const queued = pendingTemplate;
+        setPendingTemplate(null);
+        handleApplyCapCutTemplate(queued, meta.duration);
+      }
       refreshProjects();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Upload failed.');
@@ -1578,6 +1663,7 @@ export default function App() {
         if (Array.isArray(s.productTags)) setProductTags(s.productTags as ProductTagOverlay[]);
         if (Array.isArray(s.pipOverlays)) setPipOverlays(s.pipOverlays as PipOverlayItem[]);
         if (typeof s.loopPlayback === 'boolean') setLoopPlayback(s.loopPlayback);
+        if (typeof s.activeTemplateId === 'string') setActiveTemplateId(s.activeTemplateId);
         if (s.loopRange && typeof s.loopRange === 'object') {
           const lr = s.loopRange as TimeRange;
           if (typeof lr.start === 'number' && typeof lr.end === 'number' && lr.end > lr.start) {
@@ -2038,6 +2124,13 @@ export default function App() {
     }
   };
 
+  const openStitcher = (mode: StitchMode = 'full', files: File[] = [], clipDur = 1.0) => {
+    setStitchMode(mode);
+    setStitchClipDuration(clipDur);
+    setPendingStitchFiles(files);
+    setShowStitchModal(true);
+  };
+
   const activeFramePreviewUrl = fxPreviewUrl || removalPreviewUrl;
 
   return (
@@ -2077,10 +2170,8 @@ export default function App() {
           refreshProjects();
           setShowProjectsDrawer(true);
         }}
-        onOpenStitch={() => {
-          setPendingStitchFiles([]);
-          setShowStitchModal(true);
-        }}
+        onOpenTemplates={() => setShowTemplatesModal(true)}
+        onOpenStitch={() => openStitcher('full', [])}
         onOpenBeforeAfter={() => setShowBeforeAfterModal(true)}
         onOpenStyles={() => {
           refreshStylePresets();
@@ -2135,6 +2226,7 @@ export default function App() {
           uploading={uploading}
           uploadProgress={uploadProgress}
           rebuildingPreview={rebuildingPreview}
+          pendingTemplateName={pendingTemplate?.name || null}
           currentTime={currentTime}
           isPlaying={isPlaying}
           loopPlayback={loopPlayback}
@@ -2170,6 +2262,7 @@ export default function App() {
             setFxPreviewUrl(null);
           }}
           onClearTempSkipRange={() => setTempSkipRange(null)}
+          onClearPendingTemplate={() => setPendingTemplate(null)}
           onExitEraseDrawMode={() => setEraseDrawMode(false)}
           onPickZoomPoint={handlePickZoomPoint}
           onExitZoomPickMode={() => {
@@ -2183,14 +2276,9 @@ export default function App() {
           }}
           onExitWbPickMode={() => setWbPickMode(false)}
           onUploadFile={handleUploadFile}
-          onStitchFiles={(files) => {
-            setPendingStitchFiles(files);
-            setShowStitchModal(true);
-          }}
-          onOpenStitchModal={() => {
-            setPendingStitchFiles([]);
-            setShowStitchModal(true);
-          }}
+          onStitchFiles={(files, mode = 'full') => openStitcher(mode, files, 1.0)}
+          onOpenStitchModal={(mode = 'full') => openStitcher(mode, [], 1.0)}
+          onOpenTemplatesModal={() => setShowTemplatesModal(true)}
           onRebuildPreview={handleRebuildPreview}
           onTimeUpdate={setCurrentTime}
           onPlayStateChange={setIsPlaying}
@@ -2578,9 +2666,30 @@ export default function App() {
         onCleanupExports={handleCleanupProjectExports}
       />
 
+      <CapCutTemplatesModal
+        open={showTemplatesModal}
+        hasProject={Boolean(project)}
+        activeTemplateId={activeTemplateId}
+        onClose={() => setShowTemplatesModal(false)}
+        onApplyToCurrentVideo={(tpl) => handleApplyCapCutTemplate(tpl)}
+        onUseWithSingleVideo={(tpl) => {
+          setPendingTemplate(tpl);
+          setShowTemplatesModal(false);
+          flashToast(`Selected template "${tpl.name}" — drop or browse a video to apply automatically`);
+        }}
+        onUseWithOneSecMontage={(tpl) => {
+          setPendingTemplate(tpl);
+          setShowTemplatesModal(false);
+          openStitcher('montage', [], tpl.recommendedMontageSec || 1.0);
+        }}
+      />
+
       <StitchModal
         open={showStitchModal}
         initialFiles={pendingStitchFiles}
+        initialMode={stitchMode}
+        initialClipDuration={stitchClipDuration}
+        pendingTemplateName={pendingTemplate?.name || null}
         onClose={() => {
           setShowStitchModal(false);
           setPendingStitchFiles([]);
@@ -2589,8 +2698,14 @@ export default function App() {
           setShowStitchModal(false);
           setPendingStitchFiles([]);
           resetWorkspaceForMeta(meta);
+          if (pendingTemplate) {
+            const queued = pendingTemplate;
+            setPendingTemplate(null);
+            handleApplyCapCutTemplate(queued, meta.duration);
+          } else {
+            flashToast(`Created & opened: ${meta.filename} (${meta.duration.toFixed(1)}s)`);
+          }
           refreshProjects();
-          flashToast(`Stitched & opened: ${meta.filename}`);
         }}
       />
 
