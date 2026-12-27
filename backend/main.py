@@ -103,7 +103,7 @@ CUSTOM_DICTIONARY_FILE = STORAGE_DIR / "custom_dictionary.json"
 
 STREAM_CHUNK_MAX_BYTES = 2 * 1024 * 1024
 
-app = FastAPI(title="CapCut Studio API", version="5.0.0")
+app = FastAPI(title="CapCut Studio API", version="5.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -130,6 +130,18 @@ def _start_idle_watchdog() -> None:
 
 
 app.mount("/media", StaticFiles(directory=str(STORAGE_DIR)), name="media")
+
+
+class StitchedSegmentMeta(BaseModel):
+    id: str
+    index: int
+    label: str
+    start: float
+    end: float
+
+
+class ProjectMetadataV2(ProjectMetadata):
+    stitched_segments: list[StitchedSegmentMeta] = Field(default_factory=list)
 
 
 class ShutdownRequest(BaseModel):
@@ -323,12 +335,41 @@ def _probe_audio_duration(audio_path: Path) -> float:
         return 0.0
 
 
-def _build_project_meta(project_id: str, proj_dir: Path, video_path: Path, display_name: str) -> dict:
+def _normalize_stitched_segments(segments: Optional[list[dict]], actual_duration: float) -> list[dict]:
+    if not segments:
+        return []
+    dur = max(0.1, round(float(actual_duration), 3))
+    out: list[dict] = []
+    for idx, seg in enumerate(segments):
+        s = round(max(0.0, min(dur, float(seg.get("start", 0.0)))), 3)
+        e = round(max(s + 0.02, min(dur, float(seg.get("end", dur)))), 3)
+        if idx == len(segments) - 1:
+            e = dur
+        out.append(
+            {
+                "id": str(seg.get("id") or f"stitch_clip_{idx + 1}"),
+                "index": int(seg.get("index") or (idx + 1)),
+                "label": str(seg.get("label") or f"Clip {idx + 1}"),
+                "start": s,
+                "end": e,
+            }
+        )
+    return out
+
+
+def _build_project_meta(
+    project_id: str,
+    proj_dir: Path,
+    video_path: Path,
+    display_name: str,
+    stitched_segments: Optional[list[dict]] = None,
+) -> dict:
     info = probe_video(video_path)
     preview_filename, preview_transcoded, preview_note = ensure_browser_preview(video_path, proj_dir, info)
     waveform = extract_waveform(video_path, num_bars=360) if info["has_audio"] else [0.05] * 360
     thumb_files = generate_thumbnails(video_path, proj_dir / "thumbs", info["duration"], count=12)
     thumbnails = [f"/media/{project_id}/thumbs/{name}" for name in thumb_files]
+    norm_segments = _normalize_stitched_segments(stitched_segments, info["duration"])
     now = _utc_now()
     meta = {
         "project_id": project_id,
@@ -344,6 +385,7 @@ def _build_project_meta(project_id: str, proj_dir: Path, video_path: Path, displ
         "size_bytes": info["size_bytes"],
         "waveform": waveform,
         "thumbnails": thumbnails,
+        "stitched_segments": norm_segments,
         "video_codec": info.get("video_codec", ""),
         "audio_codec": info.get("audio_codec", ""),
         "pix_fmt": info.get("pix_fmt", ""),
@@ -856,7 +898,7 @@ def get_project_with_state(project_id: str) -> dict:
             saved_state = json.loads(state_path.read_text(encoding="utf-8"))
         except Exception:
             saved_state = None
-    return {"meta": ProjectMetadata(**meta).model_dump(), "state": saved_state}
+    return {"meta": ProjectMetadataV2(**meta).model_dump(), "state": saved_state}
 
 
 @app.put("/api/projects/{project_id}/state")
@@ -937,13 +979,16 @@ def start_stitch_project_job(
     clips_dir.mkdir(parents=True, exist_ok=True)
 
     clip_paths: list[Path] = []
+    clip_labels: list[str] = []
     try:
         for idx, up in enumerate(files):
-            ext = Path(up.filename or "clip.mp4").suffix.lower() or ".mp4"
+            orig_name = up.filename or f"clip_{idx + 1}.mp4"
+            ext = Path(orig_name).suffix.lower() or ".mp4"
             clip_path = clips_dir / f"clip_{idx:03d}{ext}"
             with clip_path.open("wb") as buffer:
                 shutil.copyfileobj(up.file, buffer)
             clip_paths.append(clip_path)
+            clip_labels.append(orig_name)
     except Exception as exc:
         shutil.rmtree(proj_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Failed to save clips: {exc}") from exc
@@ -956,7 +1001,7 @@ def start_stitch_project_job(
 
     def _run(job_id: str) -> dict:
         try:
-            stitch_video_clips(
+            stitch_res = stitch_video_clips(
                 clip_paths=clip_paths,
                 output_video=stitched_path,
                 transition=transition,
@@ -966,6 +1011,7 @@ def start_stitch_project_job(
                 clip_duration=fixed_dur,
                 trim_focus=safe_focus,
                 mute_clips=bool(mute_clips),
+                clip_labels=clip_labels,
                 job_id=job_id,
             )
             job_manager.update(
@@ -974,8 +1020,31 @@ def start_stitch_project_job(
                 stage="Building browser preview & waveform",
                 message="Finalizing stitched timeline...",
             )
-            meta = _build_project_meta(project_id, proj_dir, stitched_path, display_name)
-            return ProjectMetadata(**meta).model_dump()
+            meta = _build_project_meta(
+                project_id,
+                proj_dir,
+                stitched_path,
+                display_name,
+                stitched_segments=stitch_res.get("segments"),
+            )
+            # Pre-seed saved state so each stitched clip is selectable/editable right away & on reload
+            norm_segs = meta.get("stitched_segments") or []
+            if norm_segs:
+                initial_manual = [
+                    {
+                        "id": seg["id"],
+                        "start": seg["start"],
+                        "end": seg["end"],
+                        "deleted": False,
+                        "label": seg["label"],
+                    }
+                    for seg in norm_segs
+                ]
+                (proj_dir / "state.json").write_text(
+                    json.dumps({"manualSegments": initial_manual}),
+                    encoding="utf-8",
+                )
+            return ProjectMetadataV2(**meta).model_dump()
         except Exception:
             shutil.rmtree(proj_dir, ignore_errors=True)
             raise
@@ -1059,8 +1128,8 @@ def stream_project_video(project_id: str, request: Request) -> Response:
     )
 
 
-@app.post("/api/projects/{project_id}/rebuild-preview", response_model=ProjectMetadata)
-def rebuild_project_preview(project_id: str) -> ProjectMetadata:
+@app.post("/api/projects/{project_id}/rebuild-preview", response_model=ProjectMetadataV2)
+def rebuild_project_preview(project_id: str) -> ProjectMetadataV2:
     meta = _load_meta(project_id)
     proj_dir = _project_dir(project_id)
     video_path = proj_dir / meta["video_filename"]
@@ -1080,7 +1149,7 @@ def rebuild_project_preview(project_id: str) -> ProjectMetadata:
     meta["video_url"] = f"/api/projects/{project_id}/stream?v={uuid.uuid4().hex[:6]}"
     meta["updated_at"] = _utc_now()
     (proj_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    return ProjectMetadata(**meta)
+    return ProjectMetadataV2(**meta)
 
 
 @app.post("/api/projects/{project_id}/music")

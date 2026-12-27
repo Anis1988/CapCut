@@ -17,6 +17,7 @@ def test_one_second_product_montage() -> None:
         clips: list[Path] = []
         durations = [2.5, 3.5, 4.0, 3.0]
         colors = ["red", "green", "blue", "yellow"]
+        labels = ["serum.mp4", "blush.mp4", "mascara.mp4", "gloss.mp4"]
 
         for idx, (dur, color) in enumerate(zip(durations, colors)):
             p = tmp_dir / f"product_{idx}.mp4"
@@ -44,11 +45,19 @@ def test_one_second_product_montage() -> None:
             clip_duration=1.0,
             trim_focus="smart",
             mute_clips=True,
+            clip_labels=labels,
         )
         info = probe_video(out_mp4)
         assert res["clip_count"] == 4
         assert 3.8 <= info["duration"] <= 4.25, f"Expected ~4.0s montage, got {info['duration']}s"
-        print(f"[PASS] 1-Sec Product Montage (4 mixed clips -> {info['duration']}s, {info['width']}x{info['height']})")
+        segs = res.get("segments") or []
+        assert len(segs) == 4, f"Expected 4 selectable clip segments, got {len(segs)}"
+        assert segs[0]["label"] == "serum" and segs[0]["start"] == 0.0 and segs[0]["end"] == 1.0
+        assert segs[3]["label"] == "gloss" and segs[3]["start"] == 3.0 and segs[3]["end"] == 4.0
+        print(
+            f"[PASS] 1-Sec Product Montage ({len(segs)} selectable clips -> "
+            f"{info['duration']}s, {info['width']}x{info['height']})"
+        )
 
 
 if __name__ == "__main__":

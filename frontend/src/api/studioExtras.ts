@@ -1,6 +1,7 @@
 import {
   AsrEngine,
   AudioSettings,
+  ManualSegment,
   ProjectMetadata,
   ReframeKeyframe,
   RemovalRegion,
@@ -12,6 +13,19 @@ import {
   VideoFxSettings,
   WhisperModelSize,
 } from '../types/editor';
+
+export interface StitchedSegmentMeta {
+  id: string;
+  index: number;
+  label: string;
+  start: number;
+  end: number;
+}
+
+export type LabeledManualSegment = ManualSegment & { label?: string };
+export type ProjectMetadataWithSegments = ProjectMetadata & {
+  stitched_segments?: StitchedSegmentMeta[];
+};
 
 export type StylePresetCategory = 'makeup' | 'nursing' | 'custom';
 

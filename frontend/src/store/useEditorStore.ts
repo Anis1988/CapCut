@@ -35,7 +35,7 @@ export interface EditorStoreState extends EditableSlice {
     seq: ClipSequenceItem[] | ((prev: ClipSequenceItem[]) => ClipSequenceItem[]),
   ) => void;
   applyBatch: (patch: Partial<EditableSlice>) => void;
-  resetEditable: (duration: number) => void;
+  resetEditable: (duration: number, initialSegments?: ManualSegment[]) => void;
 }
 
 const EMPTY_EDITABLE: EditableSlice = {
@@ -85,10 +85,13 @@ export const useEditorStore = create<EditorStoreState>()(
             typeof clipSequence === 'function' ? clipSequence(s.clipSequence) : clipSequence,
         })),
       applyBatch: (patch) => set((s) => ({ ...s, ...patch })),
-      resetEditable: (duration) =>
+      resetEditable: (duration, initialSegments) =>
         set({
           ...EMPTY_EDITABLE,
-          manualSegments: [{ id: 'seg_0', start: 0, end: duration, deleted: false }],
+          manualSegments:
+            initialSegments && initialSegments.length > 0
+              ? initialSegments
+              : [{ id: 'seg_0', start: 0, end: duration, deleted: false }],
           clipSequence: [],
         }),
     }),

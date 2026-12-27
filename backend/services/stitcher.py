@@ -86,7 +86,6 @@ def _pick_clip_trim_window(
         start = max(0.0, (dur - want) / 2.0)
         return round(start, 4), round(start + want, 4)
 
-    # Smart Auto Best Product Moment: sample inner span to skip handheld start/stop shake
     margin = min(0.35, dur * 0.14)
     lo = min(max(0.0, margin), max(0.0, dur - want))
     hi = max(lo, dur - want - margin)
@@ -114,13 +113,11 @@ def _pick_clip_trim_window(
                     frame = cv2.resize(frame, (max(32, int(w * scale)), max(32, int(h * scale))))
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 gh, gw = gray.shape[:2]
-                # Focus on central 65% where the product is framed
                 cy1, cy2 = int(gh * 0.17), max(int(gh * 0.83), int(gh * 0.17) + 8)
                 cx1, cx2 = int(gw * 0.17), max(int(gw * 0.83), int(gw * 0.17) + 8)
                 roi = gray[cy1:cy2, cx1:cx2]
                 sharpness = float(cv2.Laplacian(roi, cv2.CV_64F).var())
                 mean_luma = float(np.mean(roi))
-                # Penalize pitch-black or blown-out frames; gently prefer middle-of-clip framing
                 exposure_ok = 1.0 - min(0.65, abs(mean_luma - 128.0) / 160.0)
                 center_bias = 1.0 - 0.18 * abs(frac - 0.5)
                 score = sharpness * exposure_ok * center_bias
@@ -136,6 +133,13 @@ def _pick_clip_trim_window(
     return round(start, 4), round(start + want, 4)
 
 
+def _clean_clip_label(name: str, index: int) -> str:
+    stem = Path(name).stem.strip()
+    if not stem:
+        return f"Clip {index}"
+    return stem[:32]
+
+
 def stitch_video_clips(
     clip_paths: list[Path],
     output_video: Path,
@@ -146,12 +150,15 @@ def stitch_video_clips(
     clip_duration: Optional[float] = None,
     trim_focus: str = "smart",
     mute_clips: bool = False,
+    clip_labels: Optional[list[str]] = None,
     job_id: Optional[str] = None,
 ) -> dict:
     """
     Stitches multiple video clips into a single high-quality master file with optional transitions.
     When `clip_duration` is set (e.g. 1.0s for a 1-Sec Product Montage), automatically extracts
     the sharpest `clip_duration`-second segment from every clip so N clips become an N-second video.
+    Also returns exact non-overlapping `segments` boundaries so every clip can be selected,
+    edited, or deleted individually on the timeline right after stitching.
     """
     if len(clip_paths) < 2:
         raise ValueError("Provide at least 2 clips to stitch together.")
@@ -254,10 +261,16 @@ def stitch_video_clips(
             )
 
     n = len(infos)
+    boundaries: list[float] = [0.0]
+
     if not use_xfade:
         concat_in = "".join(f"[v{i}][a{i}]" for i in range(n))
         filter_parts.append(f"{concat_in}concat=n={n}:v=1:a=1[vout][aout]")
-        total_dur = sum(seg_durations)
+        running = 0.0
+        for sd in seg_durations:
+            running += sd
+            boundaries.append(running)
+        total_dur = running
     else:
         v_prev = "v0"
         a_prev = "a0"
@@ -276,15 +289,33 @@ def stitch_video_clips(
                 filter_parts.append(
                     f"[{a_prev}][a{idx}]acrossfade=d={d:.4f}:c1=tri:c2=tri[{a_out}]"
                 )
+                boundaries.append(offset + d / 2.0)
                 running_dur = running_dur + seg_dur - d
             else:
                 filter_parts.append(f"[{v_prev}][v{idx}]concat=n=2:v=1:a=0[{v_out}]")
                 filter_parts.append(f"[{a_prev}][a{idx}]concat=n=2:v=0:a=1[{a_out}]")
+                boundaries.append(running_dur)
                 running_dur += seg_dur
             v_prev = v_out
             a_prev = a_out
 
+        boundaries.append(running_dur)
         total_dur = running_dur
+
+    segments: list[dict] = []
+    for idx in range(n):
+        raw_name = clip_labels[idx] if clip_labels and idx < len(clip_labels) else clip_paths[idx].name
+        s_t = round(max(0.0, boundaries[idx]), 3)
+        e_t = round(max(s_t + 0.05, boundaries[idx + 1]), 3)
+        segments.append(
+            {
+                "id": f"stitch_clip_{idx + 1}",
+                "index": idx + 1,
+                "label": _clean_clip_label(raw_name, idx + 1),
+                "start": s_t,
+                "end": e_t,
+            }
+        )
 
     filter_script = output_video.with_suffix(".stitch.filter.txt")
     filter_script.write_text(";\n".join(filter_parts), encoding="utf-8")
@@ -352,4 +383,5 @@ def stitch_video_clips(
         "height": out_h,
         "fps": norm_fps,
         "clip_duration": fixed_clip_dur,
+        "segments": segments,
     }
