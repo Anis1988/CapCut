@@ -38,9 +38,11 @@ import {
   computeEffectiveDurationWithRamps,
   DEFAULT_WHITE_BALANCE,
   deleteStylePreset,
+  LabeledManualSegment,
   listStylePresets,
   PipOverlayItem,
   ProductTagOverlay,
+  ProjectMetadataWithSegments,
   saveStylePreset,
   SpeedRampSegment,
   startExportJobWithMotion,
@@ -155,6 +157,18 @@ interface MaxQualitySnapshot {
   adjustments: VideoAdjustments;
   audio: AudioSettings;
   subtitleAnimatePop: boolean;
+}
+
+function buildInitialSegmentsFromMeta(meta: ProjectMetadata): LabeledManualSegment[] | undefined {
+  const segs = (meta as ProjectMetadataWithSegments).stitched_segments;
+  if (!Array.isArray(segs) || segs.length === 0) return undefined;
+  return segs.map((s, idx) => ({
+    id: s.id || `stitch_clip_${idx + 1}`,
+    start: s.start,
+    end: s.end,
+    deleted: false,
+    label: s.label || `Clip ${idx + 1}`,
+  }));
 }
 
 export default function App() {
@@ -678,7 +692,7 @@ export default function App() {
         end: dur > 0 ? Number(dur.toFixed(2)) : 0,
       }));
 
-      setVideoFx((prev) => ({
+      setVideoFx(() => ({
         makeup: { ...DEFAULT_VIDEO_FX.makeup, ...(tpl.videoFx?.makeup || {}) },
         background: { ...DEFAULT_VIDEO_FX.background, ...(tpl.videoFx?.background || {}) },
         particles: { ...DEFAULT_VIDEO_FX.particles, ...(tpl.videoFx?.particles || {}) },
@@ -1010,6 +1024,55 @@ export default function App() {
     setRemovalPreviewUrl(null);
     setFxPreviewUrl(null);
   }, []);
+
+  const handleRestartFromStart = useCallback(() => {
+    setLoopRange(null);
+    setTempSkipRange(null);
+  }, []);
+
+  const handlePlayFromStartShortcut = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid || !project) return;
+    setLoopRange(null);
+    setTempSkipRange(null);
+    setRemovalPreviewUrl(null);
+    setFxPreviewUrl(null);
+    if (clipSequence.length > 0) {
+      const startT = clipSequence[0].source_start;
+      setActiveSequenceIndex(0);
+      vid.currentTime = startT;
+      setCurrentTime(startT);
+    } else {
+      vid.currentTime = 0;
+      setCurrentTime(0);
+    }
+    vid.play().catch(() => {});
+  }, [project, clipSequence]);
+
+  const handlePlaySegment = useCallback((seg: ManualSegment) => {
+    const vid = videoRef.current;
+    setLoopRange(null);
+    setTempSkipRange(null);
+    setRemovalPreviewUrl(null);
+    setFxPreviewUrl(null);
+    if (vid) {
+      vid.currentTime = seg.start;
+      vid.play().catch(() => {});
+    }
+    setCurrentTime(seg.start);
+  }, []);
+
+  const handleEditSegmentRange = useCallback(
+    (seg: ManualSegment) => {
+      setSelectedRange({ start: seg.start, end: seg.end });
+      setSelectedSegmentId(null);
+      handleSeek(seg.start);
+      flashToast(
+        `Editing clip (${formatTime(seg.start, true)}–${formatTime(seg.end, true)}) — drag amber edges to trim, or add Zoom, Speed Ramp, Tag, Cut, or Copy`,
+      );
+    },
+    [handleSeek, flashToast],
+  );
 
   const handleCutRange = useCallback(
     (range: TimeRange) => {
@@ -1437,7 +1500,10 @@ export default function App() {
 
       if (!project) return;
       const frameStep = 1 / Math.max(24, Math.min(60, project.fps || 30));
-      if (e.code === 'Space') {
+      if (e.key === 'Home' || (e.key === '0' && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+        e.preventDefault();
+        handlePlayFromStartShortcut();
+      } else if (e.code === 'Space') {
         e.preventDefault();
         const vid = videoRef.current;
         if (!vid) return;
@@ -1532,6 +1598,7 @@ export default function App() {
     showStylesModal,
     showDictionaryModal,
     showBeforeAfterModal,
+    handlePlayFromStartShortcut,
     handleSeek,
     handleSelectSequenceClip,
     handleSplitAtPlayhead,
@@ -1552,7 +1619,7 @@ export default function App() {
     setLoopRange(null);
     setActiveTemplateId(null);
     preMaxQualityRef.current = null;
-    resetEditable(meta.duration);
+    resetEditable(meta.duration, buildInitialSegmentsFromMeta(meta));
     useEditorStore.temporal.getState().clear();
     setHighlights([]);
     setSplitParts([]);
@@ -1614,6 +1681,9 @@ export default function App() {
       const { meta, state } = await loadProject(projectId);
       skipNextAutoSaveRef.current = true;
       resetWorkspaceForMeta(meta);
+      const fallbackSegs = buildInitialSegmentsFromMeta(meta) || [
+        { id: 'seg_0', start: 0, end: meta.duration, deleted: false },
+      ];
       if (state && typeof state === 'object') {
         const s = state as Record<string, unknown>;
         applyBatch({
@@ -1623,7 +1693,7 @@ export default function App() {
           manualSegments:
             Array.isArray(s.manualSegments) && s.manualSegments.length > 0
               ? (s.manualSegments as ManualSegment[])
-              : [{ id: 'seg_0', start: 0, end: meta.duration, deleted: false }],
+              : fallbackSegs,
           subtitles: Array.isArray(s.subtitles) ? (s.subtitles as SubtitleCue[]) : [],
           removalRegions: Array.isArray(s.removalRegions)
             ? (s.removalRegions as RemovalRegion[]).map((r) => ({
@@ -2263,6 +2333,7 @@ export default function App() {
           }}
           onClearTempSkipRange={() => setTempSkipRange(null)}
           onClearPendingTemplate={() => setPendingTemplate(null)}
+          onRestartFromStart={handleRestartFromStart}
           onExitEraseDrawMode={() => setEraseDrawMode(false)}
           onPickZoomPoint={handlePickZoomPoint}
           onExitZoomPickMode={() => {
@@ -2596,6 +2667,10 @@ export default function App() {
             onSeek={handleSeek}
             onSeekSequence={handleSelectSequenceClip}
             onSelectSegment={setSelectedSegmentId}
+            onPlaySegment={handlePlaySegment}
+            onEditSegmentRange={handleEditSegmentRange}
+            onMoveSequenceClip={handleMoveSequenceClip}
+            onRemoveSequenceClip={handleRemoveSequenceClip}
             onChangeSelectedRange={setSelectedRange}
             onToggleNaturalSnap={() => setNaturalSnap((v) => !v)}
             onToggleRippleView={() => setRippleView((v) => !v)}
@@ -2698,10 +2773,15 @@ export default function App() {
           setShowStitchModal(false);
           setPendingStitchFiles([]);
           resetWorkspaceForMeta(meta);
+          const clipCount = (meta as ProjectMetadataWithSegments).stitched_segments?.length || 0;
           if (pendingTemplate) {
             const queued = pendingTemplate;
             setPendingTemplate(null);
             handleApplyCapCutTemplate(queued, meta.duration);
+          } else if (clipCount > 1) {
+            flashToast(
+              `Loaded ${clipCount} selectable clips (${meta.duration.toFixed(1)}s) — click any #1–#${clipCount} clip on the timeline to edit or delete it`,
+            );
           } else {
             flashToast(`Created & opened: ${meta.filename} (${meta.duration.toFixed(1)}s)`);
           }
