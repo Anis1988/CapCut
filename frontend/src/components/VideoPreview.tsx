@@ -18,6 +18,7 @@ import {
   Repeat,
   Rewind,
   Scissors,
+  SkipBack,
   Sparkles,
   UploadCloud,
   Volume2,
@@ -108,6 +109,7 @@ interface VideoPreviewProps {
   onClearRemovalPreview: () => void;
   onClearTempSkipRange: () => void;
   onClearPendingTemplate?: () => void;
+  onRestartFromStart?: () => void;
   onExitEraseDrawMode: () => void;
   onPickZoomPoint: (pt: NormPoint) => void;
   onExitZoomPickMode: () => void;
@@ -218,6 +220,7 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
   onClearRemovalPreview,
   onClearTempSkipRange,
   onClearPendingTemplate,
+  onRestartFromStart,
   onExitEraseDrawMode,
   onPickZoomPoint,
   onExitZoomPickMode,
@@ -498,6 +501,34 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
     }, 40);
     return () => window.clearInterval(id);
   }, [isPlaying, hasCustomSequence]);
+
+  const restartFromBeginning = () => {
+    const vid = videoRef.current;
+    if (!vid || !project) return;
+    if (removalPreviewUrl) onClearRemovalPreview();
+    if (tempSkipRange) onClearTempSkipRange();
+    if (videoError) {
+      setVideoError(null);
+      vid.load();
+    }
+    onRestartFromStart?.();
+    if (hasCustomSequence && clipSequence.length > 0) {
+      jumpVideoTo(clipSequence[0].source_start, 0);
+    } else {
+      jumpVideoTo(0);
+    }
+    const playPromise = vid.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err: DOMException) => {
+        if (err?.name === 'AbortError') {
+          onPlayStateChange(false);
+          return;
+        }
+        setVideoError(err?.message || 'Browser could not play this video stream.');
+        onPlayStateChange(false);
+      });
+    }
+  };
 
   const togglePlay = () => {
     const vid = videoRef.current;
@@ -1629,13 +1660,21 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({
 
       {/* Transport Controls Bar */}
       <div className="h-12 shrink-0 border-t border-studio-border bg-studio-panel/90 px-4 flex items-center justify-between gap-3 select-none">
-        <div className="flex items-center gap-2 text-xs font-mono text-zinc-300 min-w-[140px]">
+        <div className="flex items-center gap-2 text-xs font-mono text-zinc-300 min-w-[130px]">
           <span className="text-cyan-400 font-semibold">{formatTime(displayCurrentTime, true)}</span>
           <span className="text-zinc-600">/</span>
           <span>{formatTime(seqTotalDuration, true)}</span>
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            onClick={restartFromBeginning}
+            title="Start video from the beginning 00:00 (Home or 0)"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-studio-elevated hover:bg-zinc-800 text-cyan-300 border border-cyan-500/35 transition"
+          >
+            <SkipBack className="w-3.5 h-3.5 fill-current" />
+            <span className="hidden sm:inline">Start</span>
+          </button>
           <button
             onClick={() => seekBy(-5)}
             title="Back 5s (J)"

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
   Copy,
   Crop,
@@ -11,13 +13,14 @@ import {
   Play,
   RotateCcw,
   Scissors,
+  SlidersHorizontal,
   Trash2,
   Wand2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { ClipSequenceItem } from '../api/studioExtras';
+import { ClipSequenceItem, LabeledManualSegment } from '../api/studioExtras';
 import {
   ManualSegment,
   ProjectMetadata,
@@ -60,6 +63,10 @@ interface TimelineProps {
   onSeek: (time: number) => void;
   onSeekSequence: (clipIndex: number, sourceTime: number) => void;
   onSelectSegment: (id: string | null) => void;
+  onPlaySegment?: (seg: ManualSegment) => void;
+  onEditSegmentRange?: (seg: ManualSegment) => void;
+  onMoveSequenceClip?: (index: number, delta: -1 | 1) => void;
+  onRemoveSequenceClip?: (id: string) => void;
   onChangeSelectedRange: (range: TimeRange | null) => void;
   onToggleNaturalSnap: () => void;
   onToggleRippleView: () => void;
@@ -93,7 +100,8 @@ interface ContextMenuState {
   x: number;
   y: number;
   time: number;
-  segment: ManualSegment | null;
+  segment: LabeledManualSegment | null;
+  seqIndex: number | null;
   inSelectedRange: boolean;
 }
 
@@ -117,6 +125,10 @@ export const Timeline: React.FC<TimelineProps> = ({
   onSeek,
   onSeekSequence,
   onSelectSegment,
+  onPlaySegment,
+  onEditSegmentRange,
+  onMoveSequenceClip,
+  onRemoveSequenceClip,
   onChangeSelectedRange,
   onToggleNaturalSnap,
   onToggleRippleView,
@@ -146,6 +158,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const sourceDuration = Math.max(0.1, project.duration);
   const hasSequence = clipSequence.length > 0;
+  const labeledSegments = manualSegments as LabeledManualSegment[];
 
   const seqLayout = useMemo(
     () => (hasSequence ? computeSequenceLayout(clipSequence) : { items: [], totalDuration: sourceDuration }),
@@ -353,15 +366,25 @@ export const Timeline: React.FC<TimelineProps> = ({
     e.preventDefault();
     e.stopPropagation();
     const t = timeFromClientX(e.clientX);
-    const seg = !hasSequence ? manualSegments.find((s) => t >= s.start && t <= s.end) || null : null;
+    const seg = !hasSequence ? labeledSegments.find((s) => t >= s.start && t <= s.end) || null : null;
+    const seqRow = hasSequence
+      ? seqLayout.items.find((row) => t >= row.outStart - 0.02 && t <= row.outEnd + 0.02) || null
+      : null;
     const inSelectedRange = Boolean(
       selectedRange && t >= selectedRange.start - 0.05 && t <= selectedRange.end + 0.05,
     );
     if (seg && !inSelectedRange) onSelectSegment(seg.id);
 
-    const x = Math.min(e.clientX, window.innerWidth - 236);
-    const y = Math.min(e.clientY, window.innerHeight - 280);
-    setContextMenu({ x, y, time: t, segment: seg, inSelectedRange });
+    const x = Math.min(e.clientX, window.innerWidth - 244);
+    const y = Math.min(e.clientY, window.innerHeight - 300);
+    setContextMenu({
+      x,
+      y,
+      time: t,
+      segment: seg,
+      seqIndex: seqRow ? seqRow.index : null,
+      inSelectedRange,
+    });
   };
 
   const handleMarkIn = () => {
@@ -401,7 +424,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     100,
     Math.max(0, (toDisplayTime(effectivePlayheadTime) / displayDuration) * 100),
   );
-  const selectedSeg = !hasSequence ? manualSegments.find((s) => s.id === selectedSegmentId) : undefined;
+  const selectedSegIdx = !hasSequence
+    ? labeledSegments.findIndex((s) => s.id === selectedSegmentId)
+    : -1;
+  const selectedSeg = selectedSegIdx >= 0 ? labeledSegments[selectedSegIdx] : undefined;
   const hasOverlayTracks = studioEffects.length > 0 || removalRegions.length > 0;
 
   const selectionCenterPct = selectedRange
@@ -415,6 +441,28 @@ export const Timeline: React.FC<TimelineProps> = ({
         ),
       )
     : 50;
+
+  const selectedSegCenterPct = selectedSeg
+    ? Math.max(
+        22,
+        Math.min(
+          78,
+          (((toDisplayTime(selectedSeg.start) + toDisplayTime(selectedSeg.end)) / 2) /
+            displayDuration) *
+            100,
+        ),
+      )
+    : 50;
+
+  const triggerEditSegment = (seg: LabeledManualSegment) => {
+    if (onEditSegmentRange) {
+      onEditSegmentRange(seg);
+    } else {
+      onChangeSelectedRange({ start: seg.start, end: seg.end });
+      onSelectSegment(null);
+      onSeek(seg.start);
+    }
+  };
 
   return (
     <section
@@ -572,18 +620,67 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
           )}
 
+          {/* Selected Stitched / Split Clip Toolbar Controls */}
           {!selectedRange && shiftAnchor === null && selectedSeg && (
-            <button
-              onClick={() => onToggleDeleteSegment(selectedSeg.id)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition ${
-                selectedSeg.deleted
-                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                  : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-              }`}
-            >
-              {selectedSeg.deleted ? <RotateCcw className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
-              {selectedSeg.deleted ? 'Restore Segment' : 'Delete Segment'}
-            </button>
+            <div className="flex items-center gap-1 ml-1 pl-2 border-l border-studio-border">
+              <span className="text-[11px] font-semibold text-cyan-300 max-w-[130px] truncate">
+                #{selectedSegIdx + 1}
+                {selectedSeg.label ? ` · ${selectedSeg.label}` : ''}
+              </span>
+              {onPlaySegment && (
+                <button
+                  onClick={() => onPlaySegment(selectedSeg)}
+                  title="Play this clip from its start"
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-studio-elevated hover:bg-zinc-700 text-cyan-300 border border-cyan-500/35 transition"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  Play
+                </button>
+              )}
+              <button
+                onClick={() => triggerEditSegment(selectedSeg)}
+                title="Select this clip as an A–B range to trim edges or apply Zoom, Speed Ramp, or Product Tag"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-amber-400/20 hover:bg-amber-400/35 text-amber-200 border border-amber-400/50 transition"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                Edit
+              </button>
+              <button
+                onClick={() => onCutRange({ start: selectedSeg.start, end: selectedSeg.end })}
+                title="Cut this clip to move it elsewhere (Cmd+X)"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-purple-500/20 hover:bg-purple-500/35 text-purple-200 border border-purple-400/50 transition"
+              >
+                <Scissors className="w-3 h-3" />
+                Cut
+              </button>
+              <button
+                onClick={() => onCopyRange({ start: selectedSeg.start, end: selectedSeg.end })}
+                title="Copy this clip to duplicate it (Cmd+C)"
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-teal-500/20 hover:bg-teal-500/35 text-teal-200 border border-teal-400/50 transition"
+              >
+                <Copy className="w-3 h-3" />
+                Copy
+              </button>
+              <button
+                onClick={() => onToggleDeleteSegment(selectedSeg.id)}
+                title="Delete or restore this clip (Delete / Backspace)"
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold border transition ${
+                  selectedSeg.deleted
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45 hover:bg-emerald-500/30'
+                    : 'bg-rose-500 hover:bg-rose-400 text-white border-rose-400'
+                }`}
+              >
+                {selectedSeg.deleted ? <RotateCcw className="w-3 h-3" /> : <Trash2 className="w-3 h-3" />}
+                {selectedSeg.deleted ? 'Restore' : 'Delete'}
+              </button>
+              <button
+                onClick={() => onSelectSegment(null)}
+                title="Clear selection (Esc)"
+                className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-studio-elevated"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
 
           {cutRanges.length > 0 && !selectedRange && shiftAnchor === null && !selectedSeg && !clipboard && (
@@ -696,6 +793,71 @@ export const Timeline: React.FC<TimelineProps> = ({
                   </button>
                 </div>
               )}
+
+              {/* Floating Quick-Action Pill for Any Selected Stitched / Split Clip */}
+              {!selectedRange && selectedSeg && labeledSegments.length > 1 && (
+                <div
+                  style={{ left: `${selectedSegCenterPct}%` }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className="absolute top-0.5 -translate-x-1/2 z-40 flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-zinc-900/95 border border-cyan-400/80 shadow-lg text-[10px] whitespace-nowrap"
+                >
+                  <span className="px-1 font-bold text-cyan-300">#{selectedSegIdx + 1}</span>
+                  {onPlaySegment && (
+                    <button
+                      onClick={() => onPlaySegment(selectedSeg)}
+                      title="Play this clip"
+                      className="px-1.5 py-0.5 rounded-full bg-studio-elevated hover:bg-zinc-700 text-cyan-300 flex items-center gap-0.5"
+                    >
+                      <Play className="w-2.5 h-2.5 fill-current" /> Play
+                    </button>
+                  )}
+                  <button
+                    onClick={() => triggerEditSegment(selectedSeg)}
+                    title="Open trim handles & edit this clip"
+                    className="px-2 py-0.5 rounded-full bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold flex items-center gap-0.5"
+                  >
+                    <SlidersHorizontal className="w-2.5 h-2.5" /> Edit
+                  </button>
+                  <button
+                    onClick={() => onCutRange({ start: selectedSeg.start, end: selectedSeg.end })}
+                    title="Cut to move (Cmd+X)"
+                    className="px-2 py-0.5 rounded-full bg-purple-500 hover:bg-purple-400 text-white font-semibold flex items-center gap-0.5"
+                  >
+                    <Scissors className="w-2.5 h-2.5" /> Cut
+                  </button>
+                  <button
+                    onClick={() => onCopyRange({ start: selectedSeg.start, end: selectedSeg.end })}
+                    title="Copy clip (Cmd+C)"
+                    className="px-2 py-0.5 rounded-full bg-teal-500 hover:bg-teal-400 text-zinc-950 font-semibold flex items-center gap-0.5"
+                  >
+                    <Copy className="w-2.5 h-2.5" /> Copy
+                  </button>
+                  <button
+                    onClick={() => onToggleDeleteSegment(selectedSeg.id)}
+                    className={`px-2 py-0.5 rounded-full font-semibold flex items-center gap-0.5 ${
+                      selectedSeg.deleted
+                        ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950'
+                        : 'bg-rose-500 hover:bg-rose-400 text-white'
+                    }`}
+                  >
+                    {selectedSeg.deleted ? (
+                      <>
+                        <RotateCcw className="w-2.5 h-2.5" /> Restore
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="w-2.5 h-2.5" /> Delete
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => onSelectSegment(null)}
+                    className="p-0.5 text-zinc-400 hover:text-white"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Video Filmstrip Track */}
@@ -731,13 +893,19 @@ export const Timeline: React.FC<TimelineProps> = ({
                       <div
                         key={row.item.id}
                         style={{ left: `${left}%`, width: `${width}%` }}
-                        className={`absolute top-0 bottom-0 overflow-hidden box-border ${
+                        onClick={(e) => {
+                          if (e.shiftKey || rangeToolActive) return;
+                          e.stopPropagation();
+                          onSeekSequence(row.index, row.item.source_start);
+                        }}
+                        title={`Clip #${row.index + 1} (${row.dur.toFixed(1)}s) — click to select or right-click to edit/delete`}
+                        className={`absolute top-0 bottom-0 overflow-hidden box-border cursor-pointer ${
                           isMoved
                             ? 'border-2 border-purple-400 z-[12] shadow-[inset_0_0_12px_rgba(192,132,252,0.35)]'
                             : isCopied
                             ? 'border-2 border-teal-400 z-[12] shadow-[inset_0_0_12px_rgba(45,212,191,0.35)]'
                             : 'border-r-2 border-cyan-400/60'
-                        } ${isActiveClip ? 'ring-1 ring-inset ring-white/75' : ''}`}
+                        } ${isActiveClip ? 'ring-1 ring-inset ring-white/80' : ''}`}
                       >
                         {slotCount > 0 && (
                           <div className="absolute inset-0 flex opacity-85 pointer-events-none">
@@ -798,26 +966,65 @@ export const Timeline: React.FC<TimelineProps> = ({
                       ))}
                     </div>
 
-                    {manualSegments.map((seg) => {
+                    {labeledSegments.map((seg, segIdx) => {
                       const sDisp = toDisplayTime(seg.start);
                       const eDisp = toDisplayTime(seg.end);
                       if (rippleView && seg.deleted) return null;
                       const left = (sDisp / displayDuration) * 100;
                       const width = Math.max(0.2, ((eDisp - sDisp) / displayDuration) * 100);
                       const isSelected = seg.id === selectedSegmentId;
+                      const showClipBadge = labeledSegments.length > 1;
+                      const segDur = Math.max(0, seg.end - seg.start);
+
                       return (
                         <div
                           key={seg.id}
-                          onClick={(e) => {
-                            if (e.shiftKey || rangeToolActive) return;
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || e.shiftKey || rangeToolActive) return;
                             e.stopPropagation();
+                            setContextMenu(null);
+                            setShiftAnchor(null);
+                            onChangeSelectedRange(null);
                             onSelectSegment(seg.id);
+                            onSeek(seg.start);
                           }}
                           style={{ left: `${left}%`, width: `${width}%` }}
-                          className={`absolute top-0 bottom-0 border-r border-cyan-400/50 transition cursor-pointer ${
-                            seg.deleted ? 'cut-stripes' : ''
-                          } ${isSelected ? 'ring-2 ring-inset ring-cyan-400 bg-cyan-400/10' : ''}`}
-                        />
+                          title={
+                            showClipBadge
+                              ? `Clip #${segIdx + 1}${seg.label ? ` (${seg.label})` : ''} · ${formatTime(seg.start, true)}–${formatTime(seg.end, true)} (${segDur.toFixed(1)}s) — Click to select, edit, or delete`
+                              : undefined
+                          }
+                          className={`absolute top-0 bottom-0 transition cursor-pointer overflow-hidden ${
+                            showClipBadge
+                              ? 'border-r-2 border-cyan-400/75 hover:bg-cyan-400/10'
+                              : 'border-r border-cyan-400/50'
+                          } ${seg.deleted ? 'cut-stripes' : ''} ${
+                            isSelected
+                              ? 'ring-2 ring-inset ring-cyan-300 bg-cyan-400/20 z-[15]'
+                              : ''
+                          }`}
+                        >
+                          {showClipBadge && (
+                            <div className="absolute top-0.5 left-1 right-1 flex items-center gap-1 pointer-events-none">
+                              <span
+                                className={`px-1 py-0.2 rounded text-[8px] font-bold leading-tight shadow shrink-0 ${
+                                  seg.deleted
+                                    ? 'bg-rose-500 text-white'
+                                    : isSelected
+                                    ? 'bg-cyan-300 text-zinc-950'
+                                    : 'bg-zinc-950/80 text-cyan-200 border border-cyan-400/40'
+                                }`}
+                              >
+                                {seg.deleted ? `DEL #${segIdx + 1}` : `#${segIdx + 1}`}
+                              </span>
+                              {seg.label && width >= 11 && !seg.deleted && (
+                                <span className="px-1 rounded bg-zinc-950/70 text-[8px] text-zinc-200 truncate">
+                                  {seg.label}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
 
@@ -1040,6 +1247,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         >
           <div className="px-3 py-1 text-[10px] font-mono text-zinc-500 border-b border-studio-border mb-1">
             At {formatTime(contextMenu.time, true)}
+            {contextMenu.segment?.label ? ` · ${contextMenu.segment.label}` : ''}
           </div>
 
           {selectedRange && contextMenu.inSelectedRange ? (
@@ -1117,26 +1325,118 @@ export const Timeline: React.FC<TimelineProps> = ({
                   Paste {clipboard.mode === 'cut' ? 'Cut' : 'Copied'} Clip Here
                 </button>
               )}
-              {contextMenu.segment && (
-                <button
-                  onClick={() => {
-                    onToggleDeleteSegment(contextMenu.segment!.id);
-                    setContextMenu(null);
-                  }}
-                  className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
-                    contextMenu.segment.deleted
-                      ? 'hover:bg-emerald-500/20 text-emerald-300'
-                      : 'hover:bg-rose-500/20 text-rose-300'
-                  }`}
-                >
-                  {contextMenu.segment.deleted ? (
-                    <RotateCcw className="w-3.5 h-3.5" />
-                  ) : (
-                    <Trash2 className="w-3.5 h-3.5" />
+
+              {/* Sequence Clip Quick Actions */}
+              {hasSequence && contextMenu.seqIndex !== null && seqLayout.items[contextMenu.seqIndex] && (
+                <>
+                  <button
+                    onClick={() => {
+                      const row = seqLayout.items[contextMenu.seqIndex!];
+                      onChangeSelectedRange({ start: row.outStart, end: row.outEnd });
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-amber-500/20 text-amber-200 flex items-center gap-2 font-medium"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" /> Edit / Select This Clip
+                  </button>
+                  {onMoveSequenceClip && contextMenu.seqIndex > 0 && (
+                    <button
+                      onClick={() => {
+                        onMoveSequenceClip(contextMenu.seqIndex!, -1);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5 text-cyan-400" /> Move Clip Earlier
+                    </button>
                   )}
-                  {contextMenu.segment.deleted ? 'Restore This Scene' : 'Delete This Segment'}
-                </button>
+                  {onMoveSequenceClip && contextMenu.seqIndex < seqLayout.items.length - 1 && (
+                    <button
+                      onClick={() => {
+                        onMoveSequenceClip(contextMenu.seqIndex!, 1);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated flex items-center gap-2"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5 text-cyan-400" /> Move Clip Later
+                    </button>
+                  )}
+                  {onRemoveSequenceClip && seqLayout.items.length > 1 && (
+                    <button
+                      onClick={() => {
+                        onRemoveSequenceClip(seqLayout.items[contextMenu.seqIndex!].item.id);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-rose-500/20 text-rose-300 flex items-center gap-2 font-medium"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete This Clip
+                    </button>
+                  )}
+                </>
               )}
+
+              {/* Stitched / Split Segment Quick Actions */}
+              {contextMenu.segment && (
+                <>
+                  {onPlaySegment && (
+                    <button
+                      onClick={() => {
+                        onPlaySegment(contextMenu.segment!);
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-studio-elevated text-cyan-300 flex items-center gap-2"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" /> Play This Clip
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      triggerEditSegment(contextMenu.segment!);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-amber-500/20 text-amber-200 flex items-center gap-2 font-medium"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" /> Edit / Trim This Clip
+                  </button>
+                  <button
+                    onClick={() => {
+                      onCutRange({ start: contextMenu.segment!.start, end: contextMenu.segment!.end });
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-purple-500/20 text-purple-200 flex items-center gap-2"
+                  >
+                    <Scissors className="w-3.5 h-3.5 text-purple-300" /> Cut Clip (Move)
+                  </button>
+                  <button
+                    onClick={() => {
+                      onCopyRange({ start: contextMenu.segment!.start, end: contextMenu.segment!.end });
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-teal-500/20 text-teal-200 flex items-center gap-2"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-teal-300" /> Copy Clip
+                  </button>
+                  <button
+                    onClick={() => {
+                      onToggleDeleteSegment(contextMenu.segment!.id);
+                      setContextMenu(null);
+                    }}
+                    className={`w-full px-3 py-1.5 text-left flex items-center gap-2 font-medium ${
+                      contextMenu.segment.deleted
+                        ? 'hover:bg-emerald-500/20 text-emerald-300'
+                        : 'hover:bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {contextMenu.segment.deleted ? (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    {contextMenu.segment.deleted ? 'Restore This Clip' : 'Delete This Clip'}
+                  </button>
+                </>
+              )}
+
               <button
                 onClick={() => {
                   onSplitAtTime(contextMenu.time);
